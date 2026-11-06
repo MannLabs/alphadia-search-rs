@@ -1,4 +1,6 @@
-use super::algorithm::{add_rt_log_prior, candidate_cycle_limits, find_local_maxima};
+use super::algorithm::{
+    add_rt_log_prior, candidate_cycle_limits, detection_at_apex, find_local_maxima,
+};
 use super::parameters::SelectionParameters;
 use numpy::ndarray::arr1;
 use pyo3::types::{PyDict, PyDictMethods};
@@ -181,4 +183,21 @@ fn test_rt_log_prior_moves_the_best_peak_towards_the_predicted_rt() {
 
     let (indices, _) = find_local_maxima(&score, 0);
     assert_eq!(indices[0], 5);
+}
+
+#[test]
+fn detection_at_apex_counts_fragments_with_signal_next_to_the_apex() {
+    use numpy::ndarray::arr2;
+    let xic = arr2(&[
+        [0.0, 0.0, 5.0, 0.0, 0.0],
+        [0.0, 3.0, 0.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0, 0.0, 9.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]);
+    let (share, count) = detection_at_apex(&xic, 2, &[4.0, 3.0, 2.0, 1.0]);
+    assert_eq!(count, 2.0);
+    assert!((share - 0.7).abs() < 1e-6);
+    let (share_edge, count_edge) = detection_at_apex(&xic, 0, &[4.0, 3.0, 2.0, 1.0]);
+    assert_eq!(count_edge, 2.0);
+    assert!((share_edge - 0.5).abs() < 1e-6);
 }

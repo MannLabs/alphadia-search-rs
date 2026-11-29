@@ -495,7 +495,12 @@ fn test_speclib_flat_creation_sorting() {
             fragment_number.readonly(),
             fragment_position.readonly(),
             fragment_type.readonly(),
-        );
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         // Verify precursor_idx is now sorted
         let precursor_1 = speclib.get_precursor(0);
@@ -589,7 +594,12 @@ fn test_speclib_flat_fragment_mz_sorting() {
             fragment_number_arr.readonly(),
             fragment_position_arr.readonly(),
             fragment_type_arr.readonly(),
-        );
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let precursor = speclib.get_precursor_filtered(0, false, false, false, usize::MAX);
 
@@ -772,18 +782,30 @@ fn test_filter_sort_fragments_keeps_short_ions_without_the_filter() {
 
 /// Library with 3 precursors. They are given in the order 30, 10, 20 to test the sorting.
 /// Precursor 10 has 2 fragments, precursor 20 has 1 fragment and precursor 30 has 3 fragments.
+/// Precursors 10 and 30 are in channel 0, precursor 20 is in channel 4.
 fn three_precursor_library() -> SpecLibFlat {
-    SpecLibFlat::from_vecs(
+    three_precursor_library_with_fragment_mz(vec![100.0, 110.0, 200.0, 300.0, 310.0, 320.0])
+}
+
+/// `three_precursor_library` with the search fragment m/z `fragment_mz`.
+fn three_precursor_library_with_fragment_mz(fragment_mz: Vec<f32>) -> SpecLibFlat {
+    SpecLibFlat::from_columns(
         vec![30, 10, 20],
         vec![700.0, 300.0, 500.0],
         vec![700.0, 300.0, 500.0],
         vec![1.0, 0.0, 0.5],
         vec![1.0, 0.0, 0.5],
         vec![7, 8, 9],
+        PrecursorAnnotations {
+            charge: vec![3, 1, 2],
+            decoy: vec![1, 0, 0],
+            elution_group_idx: vec![5, 5, 6],
+            channel: vec![0, 0, 4],
+        },
         vec![3, 0, 2],
         vec![6, 2, 3],
         vec![100.0, 110.0, 200.0, 300.0, 310.0, 320.0],
-        vec![100.0, 110.0, 200.0, 300.0, 310.0, 320.0],
+        fragment_mz,
         vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         vec![1; 6],
         vec![1, 1, 2, 1, 1, 2],
@@ -799,49 +821,148 @@ fn three_precursor_library() -> SpecLibFlat {
             FragmentType::Y,
         ],
     )
+    .unwrap()
+}
+
+#[test]
+fn test_from_columns_sorts_the_precursor_annotations() {
+    // Given / When the three-precursor library is built from columns in the order 30, 10, 20
+    let library = three_precursor_library();
+
+    // Then the annotations are sorted together with the precursors
+    assert_eq!(library.precursor_idx(), vec![10, 20, 30]);
+    assert_eq!(library.data.precursor_charge, vec![1, 2, 3]);
+    assert_eq!(library.data.precursor_decoy, vec![0, 0, 1]);
+    assert_eq!(library.data.precursor_elution_group_idx, vec![5, 6, 5]);
+    assert_eq!(library.data.precursor_channel, vec![0, 4, 0]);
+}
+
+#[test]
+fn test_from_columns_with_a_repeated_precursor_idx_is_an_error() {
+    // Given precursor columns in which precursor 10 occurs twice
+    let result = SpecLibFlat::from_columns(
+        vec![10, 10],
+        vec![300.0; 2],
+        vec![300.0; 2],
+        vec![0.0; 2],
+        vec![0.0; 2],
+        vec![8; 2],
+        PrecursorAnnotations::unknown(&[10, 10]),
+        vec![0, 0],
+        vec![0, 0],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+
+    // When / Then the library is not built
+    assert_eq!(result.err().unwrap(), "precursor_idx 10 is not unique");
+}
+
+#[test]
+fn test_from_columns_with_a_fragment_range_outside_the_fragments_is_an_error() {
+    // Given a precursor whose fragments stop after the last fragment
+    let result = SpecLibFlat::from_columns(
+        vec![10],
+        vec![300.0],
+        vec![300.0],
+        vec![0.0],
+        vec![0.0],
+        vec![8],
+        PrecursorAnnotations::unknown(&[10]),
+        vec![0],
+        vec![2],
+        vec![100.0],
+        vec![100.0],
+        vec![1.0],
+        vec![1],
+        vec![1],
+        vec![0],
+        vec![1],
+        vec![0],
+        vec![FragmentType::B],
+    );
+
+    // When / Then the library is not built
+    assert_eq!(
+        result.err().unwrap(),
+        "flat_frag_stop_idx 2 is larger than the number of fragments 1"
+    );
 }
 
 #[test]
 fn test_normalize_rt_maps_library_range_to_run_range() {
     // Given a library with normalized RTs 0.0, 0.5 and 1.0
-    let mut library = three_precursor_library();
+    let library = three_precursor_library();
 
     // When the RTs are scaled to a run from 100 s to 300 s
-    library.normalize_rt(100.0, 300.0);
+    let run_library = library.normalize_rt(100.0, 300.0);
 
     // Then the minimum and the maximum become the run limits and the search RT is the library RT
-    assert_eq!(library.precursor_rt_library, vec![100.0, 200.0, 300.0]);
-    assert_eq!(library.precursor_rt, library.precursor_rt_library);
+    assert_eq!(run_library.precursor_rt_library, vec![100.0, 200.0, 300.0]);
+    assert_eq!(run_library.precursor_rt, run_library.precursor_rt_library);
+    // And the original library is not changed
+    assert_eq!(library.precursor_rt_library, vec![0.0, 0.5, 1.0]);
 }
 
 #[test]
 fn test_normalize_rt_with_one_rt_value_gives_run_stop() {
     // Given a library in which all precursors have the same RT
-    let mut library = three_precursor_library();
-    library.precursor_rt_library = vec![0.3; 3];
+    let library = SpecLibFlat {
+        precursor_rt_library: vec![0.3; 3],
+        ..three_precursor_library()
+    };
 
     // When the RTs are scaled
-    library.normalize_rt(100.0, 300.0);
+    let run_library = library.normalize_rt(100.0, 300.0);
 
     // Then all RTs are the run stop, as np.interp gives for an empty range
-    assert_eq!(library.precursor_rt_library, vec![300.0; 3]);
+    assert_eq!(run_library.precursor_rt_library, vec![300.0; 3]);
 }
 
 #[test]
-fn test_filter_precursor_mz_removes_precursors_and_their_fragments() {
+fn test_filter_precursor_mz_removes_precursors_and_shares_the_columns() {
     // Given a library with precursor m/z 300, 500 and 700
-    let mut library = three_precursor_library();
+    let library = three_precursor_library();
 
     // When the m/z range is from 300 to 500, limits included
-    library.filter_precursor_mz(300.0, 500.0);
+    let filtered = library.filter_precursor_mz(300.0, 500.0);
 
-    // Then precursor 30 and its 3 fragments are removed and the fragments have no gaps
-    assert_eq!(library.precursor_idx, vec![10, 20]);
-    assert_eq!(library.flat_frag_start_idx, vec![0, 2]);
-    assert_eq!(library.flat_frag_stop_idx, vec![2, 3]);
-    assert_eq!(library.fragment_mz_library, vec![100.0, 110.0, 200.0]);
-    assert_eq!(library.fragment_number, vec![1, 2, 3]);
-    assert_eq!(library.fragment_mz, library.fragment_mz_library);
+    // Then precursor 30 and its 3 fragments are removed
+    assert_eq!(filtered.precursor_idx(), vec![10, 20]);
+    assert_eq!(filtered.num_fragments(), 3);
+    assert_eq!(filtered.get_precursor(1).fragment_mz, vec![200.0]);
+    // And the view shares the columns of the library
+    assert!(Arc::ptr_eq(&filtered.data, &library.data));
+    assert_eq!(library.num_precursors(), 3);
+}
+
+#[test]
+fn test_filter_channels_keeps_the_given_channels() {
+    // Given a library with precursors 10 and 30 in channel 0 and precursor 20 in channel 4
+    let library = three_precursor_library();
+
+    // When only channel 4 is kept
+    let filtered = library.filter_channels(&[4]);
+
+    // Then only precursor 20 is left
+    assert_eq!(filtered.precursor_idx(), vec![20]);
+}
+
+#[test]
+fn test_num_targets_counts_the_targets_of_the_view() {
+    // Given a library with the decoy 30 and the targets 10 and 20
+    let library = three_precursor_library();
+
+    // When / Then the library has 2 targets and the subset of 20 and 30 has 1
+    assert_eq!(library.num_targets(), 2);
+    assert_eq!(library.subset_by_idx(&[20, 30]).unwrap().num_targets(), 1);
 }
 
 #[test]
@@ -853,16 +974,12 @@ fn test_subset_by_idx_keeps_the_given_precursors() {
     let subset = library.subset_by_idx(&[30, 10]).unwrap();
 
     // Then the subset has the precursors in ascending order with their fragments
-    assert_eq!(subset.precursor_idx, vec![10, 30]);
-    assert_eq!(subset.flat_frag_start_idx, vec![0, 2]);
-    assert_eq!(subset.flat_frag_stop_idx, vec![2, 5]);
-    assert_eq!(
-        subset.fragment_mz_library,
-        vec![100.0, 110.0, 300.0, 310.0, 320.0]
-    );
+    assert_eq!(subset.precursor_idx(), vec![10, 30]);
+    assert_eq!(subset.num_fragments(), 5);
     let precursor = subset.get_precursor(1);
     assert_eq!(precursor.precursor_idx, 30);
     assert_eq!(precursor.fragment_intensity, vec![4.0, 5.0, 6.0]);
+    assert!(Arc::ptr_eq(&subset.data, &library.data));
 }
 
 #[test]
@@ -878,6 +995,45 @@ fn test_subset_by_idx_with_unknown_precursor_is_an_error() {
         result.err().unwrap(),
         "1 of 2 precursors are not in the spectral library"
     );
+}
+
+#[test]
+fn test_subset_by_idx_keeps_the_search_fragment_mz() {
+    // Given a library whose search fragment m/z is the library m/z plus 1
+    let library =
+        three_precursor_library_with_fragment_mz(vec![101.0, 111.0, 201.0, 301.0, 311.0, 321.0]);
+
+    // When the subset of precursors 20 and 30 is made
+    let subset = library.subset_by_idx(&[20, 30]).unwrap();
+
+    // Then the precursors keep their search fragment m/z and their library fragment m/z
+    assert_eq!(subset.get_precursor(0).fragment_mz, vec![201.0]);
+    assert_eq!(
+        subset.get_precursor(1).fragment_mz,
+        vec![301.0, 311.0, 321.0]
+    );
+    assert_eq!(
+        subset.get_precursor(1).fragment_mz_library,
+        vec![300.0, 310.0, 320.0]
+    );
+}
+
+#[test]
+fn test_with_calibration_without_estimators_gives_the_library_values() {
+    // Given a library whose search values differ from the library values
+    let library = SpecLibFlat {
+        precursor_rt: vec![9.0; 3],
+        precursor_mz: vec![9.0; 3],
+        ..three_precursor_library_with_fragment_mz(vec![1.0; 6])
+    };
+
+    // When the library is calibrated without estimators
+    let calibrated = library.with_calibration(None, None, None).unwrap();
+
+    // Then the search values are the library values
+    assert_eq!(calibrated.precursor_rt, vec![0.0, 0.5, 1.0]);
+    assert_eq!(calibrated.precursor_mz, vec![300.0, 500.0, 700.0]);
+    assert_eq!(calibrated.get_precursor(0).fragment_mz, vec![100.0, 110.0]);
 }
 
 /// Path in the temporary directory that is unique for this test process and `name`.
@@ -906,10 +1062,14 @@ fn write_three_precursor_hdf(path: &std::path::Path) {
     write_column(&precursors, "mz_library", &[700.0f64, 300.0, 500.0]);
     write_column(&precursors, "rt_library", &[1.0f64, 0.0, 0.5]);
     write_column(&precursors, "nAA", &[7i64, 8, 9]);
+    write_column(&precursors, "charge", &[3i64, 1, 2]);
+    write_column(&precursors, "decoy", &[1i8, 0, 0]);
+    write_column(&precursors, "elution_group_idx", &[5i64, 5, 6]);
+    write_column(&precursors, "channel", &[0i64, 0, 4]);
     write_column(&precursors, "flat_frag_start_idx", &[3i64, 0, 2]);
     write_column(&precursors, "flat_frag_stop_idx", &[6i64, 2, 3]);
     // A column that the reader does not use
-    write_column(&precursors, "decoy", &[0i8, 0, 1]);
+    write_column(&precursors, "mobility_library", &[0.0f64; 3]);
 
     let fragments = library.create_group("fragment_df").unwrap();
     write_column(
@@ -938,7 +1098,7 @@ fn write_three_precursor_hdf(path: &std::path::Path) {
 }
 
 #[test]
-fn test_read_flat_hdf_gives_the_same_library_as_from_vecs() {
+fn test_read_flat_hdf_gives_the_same_library_as_from_columns() {
     // Given an alphabase-like flat HDF file of the three-precursor library
     let path = temp_hdf_path("same_library");
     write_three_precursor_hdf(&path);
@@ -947,25 +1107,42 @@ fn test_read_flat_hdf_gives_the_same_library_as_from_vecs() {
     let library = read_flat_hdf(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
 
-    // Then the library is the same as the library from vectors
+    // Then the library is the same as the library from columns
     let expected = three_precursor_library();
-    assert_eq!(library.precursor_idx, expected.precursor_idx);
-    assert_eq!(library.precursor_mz_library, expected.precursor_mz_library);
+    let (data, expected_data) = (&library.data, &expected.data);
+    assert_eq!(data.precursor_idx, expected_data.precursor_idx);
+    assert_eq!(
+        data.precursor_mz_library,
+        expected_data.precursor_mz_library
+    );
+    assert_eq!(
+        data.precursor_rt_library,
+        expected_data.precursor_rt_library
+    );
+    assert_eq!(data.precursor_naa, expected_data.precursor_naa);
+    assert_eq!(data.precursor_charge, expected_data.precursor_charge);
+    assert_eq!(data.precursor_decoy, expected_data.precursor_decoy);
+    assert_eq!(
+        data.precursor_elution_group_idx,
+        expected_data.precursor_elution_group_idx
+    );
+    assert_eq!(data.precursor_channel, expected_data.precursor_channel);
+    assert_eq!(data.flat_frag_start_idx, expected_data.flat_frag_start_idx);
+    assert_eq!(data.flat_frag_stop_idx, expected_data.flat_frag_stop_idx);
+    assert_eq!(data.fragment_mz_library, expected_data.fragment_mz_library);
+    assert_eq!(data.fragment_intensity, expected_data.fragment_intensity);
+    assert_eq!(
+        data.fragment_cardinality,
+        expected_data.fragment_cardinality
+    );
+    assert_eq!(data.fragment_charge, expected_data.fragment_charge);
+    assert_eq!(data.fragment_loss_type, expected_data.fragment_loss_type);
+    assert_eq!(data.fragment_number, expected_data.fragment_number);
+    assert_eq!(data.fragment_position, expected_data.fragment_position);
+    assert_eq!(data.fragment_type, expected_data.fragment_type);
     assert_eq!(library.precursor_mz, expected.precursor_mz);
-    assert_eq!(library.precursor_rt_library, expected.precursor_rt_library);
     assert_eq!(library.precursor_rt, expected.precursor_rt);
-    assert_eq!(library.precursor_naa, expected.precursor_naa);
-    assert_eq!(library.flat_frag_start_idx, expected.flat_frag_start_idx);
-    assert_eq!(library.flat_frag_stop_idx, expected.flat_frag_stop_idx);
-    assert_eq!(library.fragment_mz_library, expected.fragment_mz_library);
-    assert_eq!(library.fragment_mz, expected.fragment_mz);
-    assert_eq!(library.fragment_intensity, expected.fragment_intensity);
-    assert_eq!(library.fragment_cardinality, expected.fragment_cardinality);
-    assert_eq!(library.fragment_charge, expected.fragment_charge);
-    assert_eq!(library.fragment_loss_type, expected.fragment_loss_type);
-    assert_eq!(library.fragment_number, expected.fragment_number);
-    assert_eq!(library.fragment_position, expected.fragment_position);
-    assert_eq!(library.fragment_type, expected.fragment_type);
+    assert!(library.fragment_mz.is_none());
 }
 
 #[test]
@@ -999,7 +1176,7 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
     // Then all precursors and fragments are read with the values that alphabase loads
     assert_eq!(library.num_precursors(), 50);
     assert_eq!(library.num_fragments(), 600);
-    assert_eq!(library.precursor_idx, (0..50).collect::<Vec<usize>>());
+    assert_eq!(library.precursor_idx(), (0..50).collect::<Vec<usize>>());
 
     let precursor = library.get_precursor(0);
     assert_relative_eq!(precursor.mz_library, 365.870_83, epsilon = 1e-3);
@@ -1007,9 +1184,9 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
     assert_eq!(precursor.naa, 9);
     assert_eq!(precursor.fragment_mz_library.len(), 12);
 
+    let data = &library.data;
     assert_relative_eq!(
-        library
-            .precursor_mz_library
+        data.precursor_mz_library
             .iter()
             .map(|&mz| mz as f64)
             .sum::<f64>(),
@@ -1017,15 +1194,14 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
         epsilon = 1e-2
     );
     assert_relative_eq!(
-        library
-            .fragment_intensity
+        data.fragment_intensity
             .iter()
             .map(|&i| i as f64)
             .sum::<f64>(),
         536.216_8,
         epsilon = 1e-3
     );
-    assert_eq!(library.fragment_mz_library[0], 58.028_74);
-    assert_eq!(library.fragment_charge[..2], [1, 2]);
-    assert_eq!(library.fragment_type[..3], [98, 98, 121]);
+    assert_eq!(data.fragment_mz_library[0], 58.028_74);
+    assert_eq!(data.fragment_charge[..2], [1, 2]);
+    assert_eq!(data.fragment_type[..3], [98, 98, 121]);
 }

@@ -181,17 +181,26 @@ impl PeakGroupQuantification {
                 },
                 &precursor.fragment_mz,
             );
+            // A fragment without any signal within `tolerance_ppm` over the candidate's cycles has no observed
+            // m/z and no mass error: it stays unquantified (intensity 0, dropped below), as before. So the set of
+            // quantified fragments does not depend on the window of the intensity trace.
+            let seen = dense_xic_mz_obs.dense_xic.sum_axis(Axis(1));
             trace
                 .dense_xic
                 .rows()
                 .into_iter()
-                .map(|row| {
-                    background_subtracted_sum(
-                        row.as_slice().unwrap_or(&[]),
-                        cycle_center - trace_start,
-                        self.params.quant_half_cycles,
-                        self.params.background_inner_cycles,
-                    )
+                .zip(seen.iter())
+                .map(|(row, &s)| {
+                    if s <= 0.0 {
+                        0.0
+                    } else {
+                        background_subtracted_sum(
+                            row.as_slice().unwrap_or(&[]),
+                            cycle_center - trace_start,
+                            self.params.quant_half_cycles,
+                            self.params.background_inner_cycles,
+                        )
+                    }
                 })
                 .collect::<Vec<f32>>()
         } else {

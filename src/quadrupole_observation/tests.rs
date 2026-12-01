@@ -265,3 +265,75 @@ fn test_memory_footprint() {
         + 3 * std::mem::size_of::<Vec<u32>>(); // 3 Vec overheads
     assert!(memory_bytes >= expected_min_size);
 }
+
+/// An observation over the global m/z index holding the given (m/z, cycle, intensity) peaks.
+fn observation_from_peaks(peaks: &[(f32, u16, f32)], num_cycles: usize) -> QuadrupoleObservation {
+    let mz_index = MZIndex::global();
+    let mut binned: Vec<(usize, u16, f32)> = peaks
+        .iter()
+        .map(|&(mz, cycle, intensity)| (mz_index.find_closest_index(mz), cycle, intensity))
+        .collect();
+    binned.sort_by_key(|&(mz_idx, cycle, _)| (mz_idx, cycle));
+    let mut obs = QuadrupoleObservation::new_with_capacity(
+        [400.0, 410.0],
+        num_cycles,
+        mz_index.len(),
+        binned.len(),
+    );
+    let mut next = 0;
+    for mz_idx in 0..mz_index.len() {
+        while next < binned.len() && binned[next].0 == mz_idx {
+            obs.add_peak_data(binned[next].1, binned[next].2);
+            next += 1;
+        }
+        obs.finalize_slice();
+    }
+    obs
+}
+
+#[test]
+fn test_nearest_peaks_takes_one_peak_within_its_own_uncertainty() {
+    use crate::peak_mode::PeakMode;
+    // sigma 8 ppm at 2 ions, 2 ppm from 400 ions on; accepted within 2.5 sigma
+    let mode = PeakMode::new(&[(2.0, 8.0), (400.0, 2.0)], 2.5);
+    let mz = 500.0f32;
+    let at = |ppm: f32| mz * (1.0 + ppm * 1e-6);
+    let obs = observation_from_peaks(
+        &[
+            // cycle 0: two peaks in the window - the nearer one is taken, they are not added
+            (at(3.0), 0, 100.0),
+            (at(12.0), 0, 500.0),
+            // cycle 1: a 2-ion peak 12 ppm off is inside its uncertainty (2.5 x 8 = 20 ppm)
+            (at(12.0), 1, 2.0),
+            // cycle 2: a 400-ion peak 12 ppm off is not (2.5 x 2 = 5 ppm)
+            (at(12.0), 2, 400.0),
+            // cycle 3: outside the mass tolerance of the search
+            (at(25.0), 3, 1.0),
+        ],
+        5,
+    );
+    let (intensity, peak_mz) = obs.nearest_peaks(MZIndex::global(), 0, 5, 20.0, mz, &mode);
+    assert_eq!(intensity, vec![100.0, 2.0, 0.0, 0.0, 0.0]);
+    assert!((peak_mz[0] - at(3.0)).abs() / mz * 1e6 < 1.0);
+    assert!((peak_mz[1] - at(12.0)).abs() / mz * 1e6 < 1.0);
+    assert_eq!(peak_mz[2], 0.0);
+
+    // a cycle range that does not start at 0
+    let (intensity, _) = obs.nearest_peaks(MZIndex::global(), 1, 3, 20.0, mz, &mode);
+    assert_eq!(intensity, vec![2.0, 0.0]);
+}
+
+#[test]
+fn test_peak_mode_sigma_table() {
+    use crate::peak_mode::PeakMode;
+    let mode = PeakMode::new(&[(2.0, 12.0), (20.0, 10.0), (200.0, 5.0)], 2.5);
+    // the table's entries, held outside the table
+    assert_eq!(mode.sigma_ppm(2.0), 12.0);
+    assert_eq!(mode.sigma_ppm(0.5), 12.0);
+    assert_eq!(mode.sigma_ppm(5000.0), 5.0);
+    // linear in log(ions) between the entries: half-way from 20 to 200 ions is sqrt(20 x 200)
+    assert!((mode.sigma_ppm((20.0f32 * 200.0).sqrt()) - 7.5).abs() < 1e-3);
+    // the search tolerance is the limit
+    assert_eq!(mode.tolerance_ppm(200.0, 50.0), 12.5);
+    assert_eq!(mode.tolerance_ppm(2.0, 20.0), 20.0);
+}

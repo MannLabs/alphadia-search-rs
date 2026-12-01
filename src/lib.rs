@@ -16,6 +16,7 @@ mod kernel;
 mod mz_index;
 pub mod optimization_context;
 pub mod peak_group_quantification;
+pub mod peak_mode;
 pub mod peak_group_scoring;
 pub mod peak_group_selection;
 mod precursor;

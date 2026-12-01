@@ -1,4 +1,5 @@
 use crate::mz_index::MZIndex;
+use crate::peak_mode::{peak_mode, PeakMode};
 use numpy::ndarray::ArrayViewMut1;
 
 #[cfg(test)]
@@ -66,6 +67,53 @@ impl QuadrupoleObservation {
         self.slice_starts.push(self.cycle_indices.len() as u32);
     }
 
+    /// Peak mode (see `crate::peak_mode`): per cycle the ONE peak of this observation nearest to `mz`, if it lies
+    /// within its own position uncertainty. Returns (intensity, m/z) per cycle of the range, 0 where there is none.
+    pub fn nearest_peaks(
+        &self,
+        mz_index: &MZIndex,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        mz: f32,
+        mode: &PeakMode,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let n = cycle_stop_idx - cycle_start_idx;
+        let mut best_intensity = vec![0.0f32; n];
+        let mut best_mz = vec![0.0f32; n];
+        let mut best_offset = vec![f32::INFINITY; n];
+
+        let delta_mz = mz * mass_tolerance * 1e-6;
+        for mz_idx in mz_index.mz_range_indices(mz - delta_mz, mz + delta_mz) {
+            let peak_mz = mz_index.mz[mz_idx];
+            let offset_ppm = (peak_mz - mz).abs() / mz * 1e6;
+
+            let start = self.slice_starts[mz_idx] as usize;
+            let stop = self.slice_starts[mz_idx + 1] as usize;
+            let cycle_indices = &self.cycle_indices[start..stop];
+            let intensities = &self.intensities[start..stop];
+
+            let start_pos = cycle_indices.partition_point(|&c| (c as usize) < cycle_start_idx);
+            for i in start_pos..cycle_indices.len() {
+                let cycle_idx = cycle_indices[i] as usize;
+                if cycle_idx >= cycle_stop_idx {
+                    break;
+                }
+                let intensity = intensities[i];
+                let j = cycle_idx - cycle_start_idx;
+                if intensity > 0.0
+                    && offset_ppm < best_offset[j]
+                    && offset_ppm <= mode.tolerance_ppm(intensity, mass_tolerance)
+                {
+                    best_offset[j] = offset_ppm;
+                    best_intensity[j] = intensity;
+                    best_mz[j] = peak_mz;
+                }
+            }
+        }
+        (best_intensity, best_mz)
+    }
+
     /// Optimized fill_xic_slice method using direct array access
     pub fn fill_xic_slice(
         &self,
@@ -76,6 +124,21 @@ impl QuadrupoleObservation {
         mass_tolerance: f32,
         mz: f32,
     ) {
+        if let Some(mode) = peak_mode() {
+            let (intensity, _) = self.nearest_peaks(
+                mz_index,
+                cycle_start_idx,
+                cycle_stop_idx,
+                mass_tolerance,
+                mz,
+                mode,
+            );
+            for (j, value) in intensity.iter().enumerate() {
+                dense_xic[j] += value;
+            }
+            return;
+        }
+
         let delta_mz = mz * mass_tolerance * 1e-6;
         let lower_mz = mz - delta_mz;
         let upper_mz = mz + delta_mz;
@@ -159,6 +222,27 @@ impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
         mass_tolerance: f32,
         mz: f32,
     ) {
+        if let Some(mode) = peak_mode() {
+            let (intensity, peak_mz) = self.nearest_peaks(
+                mz_index,
+                cycle_start_idx,
+                cycle_stop_idx,
+                mass_tolerance,
+                mz,
+                mode,
+            );
+            // several observations (overlapping isolation windows) can hold the precursor: their peaks add up and
+            // the m/z is their intensity-weighted mean, as in the sample mode
+            for j in 0..intensity.len() {
+                if intensity[j] > 0.0 {
+                    let total = dense_xic[j] + intensity[j];
+                    dense_mz[j] = (dense_mz[j] * dense_xic[j] + peak_mz[j] * intensity[j]) / total;
+                    dense_xic[j] = total;
+                }
+            }
+            return;
+        }
+
         let delta_mz = mz * mass_tolerance * 1e-6;
         let lower_mz = mz - delta_mz;
         let upper_mz = mz + delta_mz;

@@ -1,7 +1,12 @@
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
+use crate::dense_xic_observation::DenseXICObservation;
+use crate::peak_group_scoring::apex_coincidence::{
+    calculate_apex_coincidence_features, cycle_range, ApexCoincidenceFeatures,
+};
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
 use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureCollection};
@@ -11,7 +16,7 @@ use crate::peak_group_scoring::ion_coverage::{
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
 use crate::peak_group_scoring::observation::PeakGroupObservation;
 use crate::precursor::Precursor;
-use crate::traits::DIADataTrait;
+use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 use crate::SpecLibFlat;
 
 use super::ScoringParameters;
@@ -25,8 +30,21 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
 ) -> CandidateFeatureCollection {
     let start_time = Instant::now();
 
+    let peaks_per_cycle: Vec<Vec<u32>> = if params
+        .feature_set
+        .has_block(FeatureBlockId::ApexCoincidence)
+    {
+        dia_data
+            .quadrupole_observations()
+            .iter()
+            .map(|observation| observation.peaks_per_cycle())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // Parallel iteration over candidates to score each one
-    let (mut scored_candidates, ion_evidence): (Vec<_>, Vec<Vec<IonEvidence>>) = candidates
+    let scored: Vec<ScoredCandidate> = candidates
         .par_iter()
         .filter_map(|candidate| {
             // Find precursor by idx (not array position)
@@ -37,7 +55,13 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
                 false, // Scoring uses the short ions
                 params.top_k_fragments,
             ) {
-                Some(precursor) => score_candidate_generic(params, dia_data, &precursor, candidate),
+                Some(precursor) => Some(score_candidate_generic(
+                    params,
+                    dia_data,
+                    &peaks_per_cycle,
+                    &precursor,
+                    candidate,
+                )),
                 None => {
                     eprintln!(
                         "Warning: Candidate precursor_idx {} not found in library. Skipping.",
@@ -47,12 +71,27 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
                 }
             }
         })
-        .unzip();
+        .collect();
+
+    let mut scored_candidates = Vec::with_capacity(scored.len());
+    let mut ion_evidence = Vec::with_capacity(scored.len());
+    let mut apex_scans = Vec::with_capacity(scored.len());
+    for candidate in scored {
+        scored_candidates.push(candidate.feature);
+        ion_evidence.push(candidate.ion_evidence);
+        apex_scans.push(candidate.apex_scan);
+    }
 
     if params.feature_set.has_block(FeatureBlockId::IonCoverage) {
         set_ion_fisher_lib(params, &mut scored_candidates, &ion_evidence);
     }
     drop(ion_evidence);
+    if params
+        .feature_set
+        .has_block(FeatureBlockId::ApexCoincidence)
+    {
+        set_scan_context(&mut scored_candidates, &apex_scans);
+    }
 
     let feature_collection =
         CandidateFeatureCollection::from_vec(params.feature_set, scored_candidates);
@@ -96,14 +135,50 @@ fn set_ion_fisher_lib(
         });
 }
 
-/// Scores one candidate with the blocks of the feature set. The ion evidence feeds the noise model of
-/// `ion_fisher_lib` and is empty if the feature set has no ion-coverage block.
+/// One scored candidate and what the features over all candidates need of it.
+struct ScoredCandidate {
+    feature: CandidateFeature,
+    /// feeds the noise model of `ion_fisher_lib`; empty if the feature set has no ion-coverage block
+    ion_evidence: Vec<IonEvidence>,
+    /// the candidate's apex scan; `None` if the feature set has no apex-coincidence block
+    apex_scan: Option<ApexScan>,
+}
+
+/// `scan_log_candidates` and `claim_rarity` need all candidates: they count the candidates with their apex in the same
+/// scan and the candidates that match the same peak, targets and decoys alike.
+fn set_scan_context(scored_candidates: &mut [CandidateFeature], apex_scans: &[Option<ApexScan>]) {
+    let mut candidates_per_scan: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut candidates_per_peak: HashMap<u64, u32> = HashMap::new();
+    for scan in apex_scans.iter().flatten() {
+        *candidates_per_scan.entry(scan.scan).or_insert(0) += 1;
+        for &peak in &scan.matched_peaks {
+            *candidates_per_peak.entry(peak).or_insert(0) += 1;
+        }
+    }
+    scored_candidates
+        .par_iter_mut()
+        .zip(apex_scans.par_iter())
+        .for_each(|(feature, scan)| {
+            if let (Some(apex_coincidence), Some(scan)) = (&mut feature.apex_coincidence, scan) {
+                apex_coincidence.scan_log_candidates =
+                    (candidates_per_scan[&scan.scan] as f32).log10();
+                apex_coincidence.claim_rarity = scan
+                    .matched_peaks
+                    .iter()
+                    .map(|peak| 1.0 / candidates_per_peak[peak] as f32)
+                    .sum();
+            }
+        });
+}
+
+/// Scores one candidate with the blocks of the feature set.
 fn score_candidate_generic<T: DIADataTrait + Sync>(
     params: &ScoringParameters,
     dia_data: &T,
+    peaks_per_cycle: &[Vec<u32>],
     precursor: &Precursor,
     candidate: &Candidate,
-) -> Option<(CandidateFeature, Vec<IonEvidence>)> {
+) -> ScoredCandidate {
     let observation =
         PeakGroupObservation::new(dia_data, precursor, candidate, params.mass_tolerance);
 
@@ -140,12 +215,89 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             )
         });
 
+    let (apex_coincidence, apex_scan) = if feature_set.has_block(FeatureBlockId::ApexCoincidence) {
+        let (features, scan) =
+            score_apex_coincidence(params, dia_data, peaks_per_cycle, precursor, candidate);
+        (Some(features), scan)
+    } else {
+        (None, None)
+    };
+
     let feature = CandidateFeature {
         precursor_idx: candidate.precursor_idx,
         rank: candidate.rank,
         core,
         ion_coverage,
         library_agreement,
+        apex_coincidence,
     };
-    Some((feature, ion_evidence))
+    ScoredCandidate {
+        feature,
+        ion_evidence,
+        apex_scan,
+    }
+}
+
+/// What the features over all candidates need of one candidate's apex scan.
+struct ApexScan {
+    /// the first observation that isolates the precursor, and the apex cycle
+    scan: (usize, usize),
+    /// one key per fragment with a peak in the apex scan: the observation, the m/z index of the peak and the cycle
+    matched_peaks: Vec<u64>,
+}
+
+/// Key of one peak: observation, m/z index (below 2^24) and cycle (below 2^16).
+fn peak_key(observation: usize, mz_idx: usize, cycle: usize) -> u64 {
+    ((observation as u64) << 40) | ((mz_idx as u64) << 16) | cycle as u64
+}
+
+/// The apex-coincidence block reads the fragment XICs over more cycles than the candidate has: the cycles away from
+/// the peak give the chance rates. `peaks_per_cycle` holds the peak counts of every observation.
+fn score_apex_coincidence<T: DIADataTrait>(
+    params: &ScoringParameters,
+    dia_data: &T,
+    peaks_per_cycle: &[Vec<u32>],
+    precursor: &Precursor,
+    candidate: &Candidate,
+) -> (ApexCoincidenceFeatures, Option<ApexScan>) {
+    let apex = candidate.cycle_center;
+    let (cycle_start, cycle_stop) = cycle_range(apex, dia_data.rt_index().rt.len());
+    let observations = dia_data.get_valid_observations(precursor.mz);
+    if apex >= cycle_stop || observations.is_empty() {
+        return (ApexCoincidenceFeatures::default(), None);
+    }
+    let observation = DenseXICObservation::new(
+        dia_data,
+        precursor.mz,
+        cycle_start,
+        cycle_stop,
+        params.mass_tolerance,
+        &precursor.fragment_mz,
+    );
+    let mut features = calculate_apex_coincidence_features(
+        &observation.dense_xic,
+        apex - cycle_start,
+        &precursor.fragment_intensity,
+    );
+    let scan_peaks: u32 = observations
+        .iter()
+        .filter_map(|&observation| peaks_per_cycle[observation].get(apex))
+        .sum();
+    features.scan_log_peaks = (scan_peaks as f32 + 1.0).log10();
+    let matched_peaks = precursor
+        .fragment_mz
+        .iter()
+        .filter_map(|&mz| {
+            observations.iter().find_map(|&observation| {
+                dia_data.quadrupole_observations()[observation]
+                    .first_peak_in_cycle(dia_data.mz_index(), apex, params.mass_tolerance, mz)
+                    .map(|mz_idx| peak_key(observation, mz_idx, apex))
+            })
+        })
+        .collect();
+    let scan = ApexScan {
+        scan: (observations[0], apex),
+        matched_peaks,
+    };
+    (features, Some(scan))
 }

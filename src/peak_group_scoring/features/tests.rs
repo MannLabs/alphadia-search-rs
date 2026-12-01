@@ -2,7 +2,7 @@ use super::*;
 use pyo3::types::PyDict;
 
 const NUM_CALIBRATION_FEATURES: usize = 20;
-const NUM_FULL_FEATURES: usize = 37;
+const NUM_FULL_FEATURES: usize = 48;
 
 /// Core fields hold their 1-based column position, so that a column at the wrong position shows its own value.
 fn numbered_core() -> CoreFeatures {
@@ -38,6 +38,7 @@ fn numbered_calibration_feature() -> CandidateFeature {
         core: numbered_core(),
         ion_coverage: None,
         library_agreement: None,
+        apex_coincidence: None,
     }
 }
 
@@ -67,6 +68,19 @@ fn numbered_full_feature() -> CandidateFeature {
             lib_cosine_over_50: 35.0,
             ent_sim: 36.0,
             ent_sim_corrweighted: 37.0,
+        }),
+        apex_coincidence: Some(ApexCoincidenceFeatures {
+            apex_coincidence: 38.0,
+            apex_surprise: 39.0,
+            apex_fraction: 40.0,
+            apex_lib_share: 41.0,
+            apex_lib_excess: 42.0,
+            apex_num_persistent: 43.0,
+            apex_num_near: 44.0,
+            flank_hit_rate: 45.0,
+            scan_log_peaks: 46.0,
+            scan_log_candidates: 47.0,
+            claim_rarity: 48.0,
         }),
     }
 }
@@ -130,7 +144,8 @@ fn test_full_feature_names_are_core_ion_coverage_and_library_agreement() {
         [
             CoreFeatures::NAMES,
             IonCoverageFeatures::NAMES,
-            LibraryAgreementFeatures::NAMES
+            LibraryAgreementFeatures::NAMES,
+            ApexCoincidenceFeatures::NAMES
         ]
         .concat()
     );

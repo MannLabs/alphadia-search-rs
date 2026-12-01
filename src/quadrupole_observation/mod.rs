@@ -130,6 +130,35 @@ impl QuadrupoleObservation {
 
 // Implement the QuadrupoleObservationTrait for QuadrupoleObservation
 impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
+    fn peaks_per_cycle(&self) -> Vec<u32> {
+        let mut peaks = vec![0u32; self.num_cycles];
+        for &cycle in &self.cycle_indices {
+            if let Some(count) = peaks.get_mut(cycle as usize) {
+                *count += 1;
+            }
+        }
+        peaks
+    }
+
+    fn first_peak_in_cycle(
+        &self,
+        mz_index: &crate::mz_index::MZIndex,
+        cycle_idx: usize,
+        mass_tolerance: f32,
+        mz: f32,
+    ) -> Option<usize> {
+        let delta_mz = mz * mass_tolerance * 1e-6;
+        mz_index
+            .mz_range_indices(mz - delta_mz, mz + delta_mz)
+            .find(|&mz_idx| {
+                let start = self.slice_starts[mz_idx] as usize;
+                let stop = self.slice_starts[mz_idx + 1] as usize;
+                self.cycle_indices[start..stop]
+                    .binary_search(&(cycle_idx as u16))
+                    .is_ok()
+            })
+    }
+
     fn fill_xic_slice(
         &self,
         mz_index: &crate::mz_index::MZIndex,

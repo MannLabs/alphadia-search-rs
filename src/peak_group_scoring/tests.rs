@@ -1589,6 +1589,8 @@ fn test_apply_cross_candidate_features_sets_the_whole_window_share_block() {
         ms1: None,
         detection: None,
         fragment_isotope: None,
+        apex_coincidence: None,
+        scan_context: None,
     };
     let mut features = vec![candidate(), candidate()];
     let contexts = vec![
@@ -1609,6 +1611,59 @@ fn test_apply_cross_candidate_features_sets_the_whole_window_share_block() {
     assert_close(low.apex_window_signal_frac, 0.1);
     assert_close(low.apex_window_signal_frac_rank, 0.0);
     assert_close(high.apex_window_signal_frac_rank, 1.0);
+}
+
+#[test]
+fn test_apply_cross_candidate_features_sets_the_scan_context_block() {
+    use super::cross_candidate::{apply_cross_candidate_features, CandidateContext};
+    use super::feature_set::FeatureSet;
+    use super::features::CandidateFeature;
+    use super::ion_coverage::IonCoverageFeatures;
+    use super::scan_context::{ApexScanEvidence, ScanContextFeatures};
+    // given: two candidates share an apex scan and one peak, a third has no apex scan
+    let candidate = || CandidateFeature {
+        precursor_idx: 0,
+        rank: 0,
+        core: Default::default(),
+        ion_coverage: Some(IonCoverageFeatures::default()),
+        library_agreement: None,
+        window_share: None,
+        ms1: None,
+        detection: None,
+        fragment_isotope: None,
+        apex_coincidence: None,
+        scan_context: None,
+    };
+    let context = |apex_scan: Option<ApexScanEvidence>| CandidateContext {
+        window_share: Some(window_share_entry(0, 5, 0.1)),
+        apex_scan,
+        ..Default::default()
+    };
+    let mut features = vec![candidate(), candidate(), candidate()];
+    let contexts = vec![
+        context(Some(ApexScanEvidence {
+            scan: (0, 5),
+            matched_peaks: vec![(0, 1, 5), (0, 2, 5)],
+        })),
+        context(Some(ApexScanEvidence {
+            scan: (0, 5),
+            matched_peaks: vec![(0, 1, 5)],
+        })),
+        context(None),
+    ];
+
+    // when
+    apply_cross_candidate_features(FeatureSet::Full, 12, &mut features, contexts);
+
+    // then
+    let first = features[0].scan_context.unwrap();
+    assert_close(first.scan_log_candidates, 2f32.log10());
+    assert_close(first.claim_rarity, 0.5 + 1.0);
+    assert_close(features[1].scan_context.unwrap().claim_rarity, 0.5);
+    assert_eq!(
+        features[2].scan_context,
+        Some(ScanContextFeatures::default())
+    );
 }
 
 #[test]
@@ -1635,7 +1690,8 @@ pub(crate) mod feature_sets {
     use crate::dia_data::{AlphaRawView, DIAData};
     use crate::dia_data_builder::DIADataBuilder;
     use crate::peak_group_scoring::detection::DetectionFeatures;
-    use crate::peak_group_scoring::features::CandidateFeatureCollection;
+    use crate::peak_group_scoring::feature_block::FeatureBlock;
+    use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureCollection};
     use crate::peak_group_scoring::fragment_isotope::{ISOTOPE_SPACING, MAX_LOG_RATIO_ERROR};
     use crate::peak_group_scoring::ms1::Ms1Features;
     use crate::peak_group_scoring::{FeatureSet, PeakGroupScoring, ScoringParameters};
@@ -1855,6 +1911,8 @@ pub(crate) mod feature_sets {
         assert_eq!(apex.library_agreement, None);
         assert_eq!(apex.window_share, None);
         assert_eq!(apex.fragment_isotope, None);
+        assert_eq!(apex.apex_coincidence, None);
+        assert_eq!(apex.scan_context, None);
         assert_eq!(apex.core.num_over_80, FRAGMENTS.len() as f32);
     }
 
@@ -1871,6 +1929,9 @@ pub(crate) mod feature_sets {
         assert!(ion_coverage.lib_share_over_50 > 0.99);
         assert!(ion_coverage.ion_fisher_lib > 0.0);
         assert!(library_agreement.ent_sim > 0.99);
+        assert!(apex.apex_coincidence.unwrap().apex_lib_excess > 0.0);
+        assert!(apex.scan_context.unwrap().scan_log_candidates >= 0.0);
+        assert!(apex.scan_context.unwrap().claim_rarity > 0.0);
     }
 
     #[test]
@@ -2185,12 +2246,17 @@ pub(crate) mod feature_sets {
         let with = score_with_detection(FeatureSet::Full, true);
 
         // then
-        let num_other = FeatureSet::Full.feature_names().len() - 3;
+        let names = FeatureSet::Full.feature_names();
+        let other_blocks = |feature: &CandidateFeature| -> Vec<f32> {
+            names
+                .iter()
+                .zip(feature.values(FeatureSet::Full).unwrap())
+                .filter(|(name, _)| !DetectionFeatures::NAMES.contains(name))
+                .map(|(_, value)| value)
+                .collect()
+        };
         for (a, b) in without.iter().zip(with.iter()) {
-            assert_eq!(
-                a.values(FeatureSet::Full).unwrap()[..num_other],
-                b.values(FeatureSet::Full).unwrap()[..num_other]
-            );
+            assert_eq!(other_blocks(a), other_blocks(b));
         }
     }
 
@@ -2520,6 +2586,8 @@ fn test_apply_cross_candidate_features_fits_noise_model_on_non_best_candidates()
         ms1: None,
         detection: None,
         fragment_isotope: None,
+        apex_coincidence: None,
+        scan_context: None,
     };
     let evidence = vec![
         vec![fragment(90, true, true), fragment(0, false, false)],
@@ -2532,6 +2600,7 @@ fn test_apply_cross_candidate_features_fits_noise_model_on_non_best_candidates()
         .map(|ion_evidence| CandidateContext {
             ion_evidence: ion_evidence.clone(),
             window_share: Some(window_share_entry(0, 0, 0.0)),
+            apex_scan: None,
         })
         .collect();
 

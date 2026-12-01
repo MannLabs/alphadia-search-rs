@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use crate::peak_group_scoring::feature_set::{FeatureBlockId, FeatureSet};
 use crate::peak_group_scoring::features::CandidateFeature;
 use crate::peak_group_scoring::ion_coverage::{num_ion_classes, IonEvidence, IonNoiseModel};
+use crate::peak_group_scoring::scan_context::{ApexScanEvidence, ScanContextModel};
 use crate::peak_group_scoring::window_share::{
     window_share_features, WindowShareEntry, WINDOW_SHARE_CYCLE_RADIUS,
 };
@@ -29,6 +30,9 @@ pub struct CandidateContext {
     pub ion_evidence: Vec<IonEvidence>,
     /// window-share block: where the candidate's share is compared (12 bytes)
     pub window_share: Option<WindowShareEntry>,
+    /// scan-context block: the apex scan and the peaks that the fragments match there; also empty if no observation
+    /// isolates the precursor
+    pub apex_scan: Option<ApexScanEvidence>,
 }
 
 /// Computes the cross-candidate fields of every block of `feature_set`. `features` and `contexts` are in the same
@@ -50,6 +54,10 @@ pub fn apply_cross_candidate_features(
 
     if feature_set.has_block(FeatureBlockId::WindowShare) {
         set_window_share(features, &contexts);
+    }
+
+    if feature_set.has_block(FeatureBlockId::ScanContext) {
+        set_scan_context(features, &contexts);
     }
 }
 
@@ -93,4 +101,26 @@ fn set_window_share(features: &mut [CandidateFeature], contexts: &[CandidateCont
     for (feature, block) in features.iter_mut().zip(blocks) {
         feature.window_share = Some(block);
     }
+}
+
+/// The scan-context model counts the candidates per apex scan and per matched peak over targets and decoys alike.
+/// A candidate without an apex scan gets the missing values.
+fn set_scan_context(features: &mut [CandidateFeature], contexts: &[CandidateContext]) {
+    let model = ScanContextModel::fit(
+        contexts
+            .iter()
+            .filter_map(|context| context.apex_scan.as_ref()),
+    );
+    features
+        .par_iter_mut()
+        .zip(contexts.par_iter())
+        .for_each(|(feature, context)| {
+            feature.scan_context = Some(
+                context
+                    .apex_scan
+                    .as_ref()
+                    .map(|apex_scan| model.features(apex_scan))
+                    .unwrap_or_default(),
+            );
+        });
 }

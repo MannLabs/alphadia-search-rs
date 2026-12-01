@@ -2,7 +2,7 @@ use super::*;
 use pyo3::types::PyDict;
 
 const NUM_CALIBRATION_FEATURES: usize = 20;
-const NUM_FULL_FEATURES: usize = 65;
+const NUM_FULL_FEATURES: usize = 70;
 
 /// Core fields hold their 1-based column position, so that a column at the wrong position shows its own value.
 fn numbered_core() -> CoreFeatures {
@@ -42,6 +42,8 @@ fn numbered_calibration_feature() -> CandidateFeature {
         window_share: None,
         ms1: None,
         detection: None,
+        apex_coincidence: None,
+        scan_context: None,
     }
 }
 
@@ -108,6 +110,15 @@ fn numbered_full_feature() -> CandidateFeature {
             mminus1_count: 48.0,
             mminus1_intensity_share: 49.0,
         }),
+        apex_coincidence: Some(ApexCoincidenceFeatures {
+            apex_coincidence: 66.0,
+            apex_lib_excess: 67.0,
+            flank_hit_rate: 68.0,
+        }),
+        scan_context: Some(ScanContextFeatures {
+            scan_log_candidates: 69.0,
+            claim_rarity: 70.0,
+        }),
     }
 }
 
@@ -160,8 +171,7 @@ fn test_calibration_feature_names_are_the_core_block() {
 }
 
 #[test]
-fn test_full_feature_names_are_core_ion_coverage_library_agreement_fragment_isotope_window_share_ms1_and_detection(
-) {
+fn test_full_feature_names_are_the_names_of_its_blocks_in_order() {
     // given / when
     let names = FeatureSet::Full.feature_names();
 
@@ -175,7 +185,9 @@ fn test_full_feature_names_are_core_ion_coverage_library_agreement_fragment_isot
             FragmentIsotopeFeatures::NAMES,
             WindowShareFeatures::NAMES,
             Ms1Features::NAMES,
-            DetectionFeatures::NAMES
+            DetectionFeatures::NAMES,
+            ApexCoincidenceFeatures::NAMES,
+            ScanContextFeatures::NAMES
         ]
         .concat()
     );
@@ -184,7 +196,7 @@ fn test_full_feature_names_are_core_ion_coverage_library_agreement_fragment_isot
 }
 
 #[test]
-fn test_calibration_leaves_out_all_blocks_but_core() {
+fn test_calibration_leaves_out_the_features_of_the_other_blocks() {
     // given / when
     let names = FeatureSet::Calibration.feature_names();
 
@@ -196,6 +208,8 @@ fn test_calibration_leaves_out_all_blocks_but_core() {
         WindowShareFeatures::NAMES,
         Ms1Features::NAMES,
         DetectionFeatures::NAMES,
+        ApexCoincidenceFeatures::NAMES,
+        ScanContextFeatures::NAMES,
     ]
     .concat()
     {
@@ -246,6 +260,14 @@ fn test_block_column_names_are_the_field_names() {
         value_of("det_faint_miss"),
         feature.detection.unwrap().det_faint_miss
     );
+    assert_eq!(
+        value_of("flank_hit_rate"),
+        feature.apex_coincidence.unwrap().flank_hit_rate
+    );
+    assert_eq!(
+        value_of("claim_rarity"),
+        feature.scan_context.unwrap().claim_rarity
+    );
 }
 
 #[test]
@@ -254,10 +276,19 @@ fn test_full_appends_the_ms1_and_detection_blocks_after_the_window_share_block()
     let names = FeatureSet::Full.feature_names();
 
     // then: the columns before them keep their positions
-    let num_before = NUM_FULL_FEATURES - 13;
+    let num_before = [
+        CoreFeatures::NAMES,
+        IonCoverageFeatures::NAMES,
+        LibraryAgreementFeatures::NAMES,
+        FragmentIsotopeFeatures::NAMES,
+        WindowShareFeatures::NAMES,
+    ]
+    .concat()
+    .len();
+    let num_after = num_before + Ms1Features::NAMES.len() + DetectionFeatures::NAMES.len();
     assert_eq!(names[num_before - 1], "apex_window_signal_frac_zscore");
     assert_eq!(
-        names[num_before..],
+        names[num_before..num_after],
         [
             "ms1_signal_at_apex",
             "ms1_isotope_correlation",

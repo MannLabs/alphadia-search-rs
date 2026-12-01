@@ -4,6 +4,7 @@
 
 use pyo3::prelude::*;
 
+use crate::peak_group_scoring::apex_coincidence::ApexCoincidenceFeatures;
 use crate::peak_group_scoring::core::CoreFeatures;
 use crate::peak_group_scoring::detection::DetectionFeatures;
 use crate::peak_group_scoring::feature_block::FeatureBlock;
@@ -11,6 +12,7 @@ use crate::peak_group_scoring::fragment_isotope::FragmentIsotopeFeatures;
 use crate::peak_group_scoring::ion_coverage::IonCoverageFeatures;
 use crate::peak_group_scoring::library_agreement::LibraryAgreementFeatures;
 use crate::peak_group_scoring::ms1::Ms1Features;
+use crate::peak_group_scoring::scan_context::ScanContextFeatures;
 use crate::peak_group_scoring::window_share::WindowShareFeatures;
 
 #[pyclass(eq, eq_int, hash, frozen, from_py_object)]
@@ -30,6 +32,8 @@ pub enum FeatureBlockId {
     WindowShare,
     Ms1,
     Detection,
+    ApexCoincidence,
+    ScanContext,
 }
 
 impl FeatureSet {
@@ -45,6 +49,8 @@ impl FeatureSet {
                 FeatureBlockId::WindowShare,
                 FeatureBlockId::Ms1,
                 FeatureBlockId::Detection,
+                FeatureBlockId::ApexCoincidence,
+                FeatureBlockId::ScanContext,
             ],
         }
     }
@@ -77,6 +83,8 @@ impl FeatureBlockId {
             FeatureBlockId::WindowShare => WindowShareFeatures::NAMES,
             FeatureBlockId::Ms1 => Ms1Features::NAMES,
             FeatureBlockId::Detection => DetectionFeatures::NAMES,
+            FeatureBlockId::ApexCoincidence => ApexCoincidenceFeatures::NAMES,
+            FeatureBlockId::ScanContext => ScanContextFeatures::NAMES,
         }
     }
 }

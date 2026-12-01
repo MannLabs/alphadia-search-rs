@@ -8,12 +8,12 @@
 
 use crate::calibration::CalibrationEstimator;
 use crate::precursor::Precursor;
-use numpy::{Element, IntoPyArray, PyReadonlyArray1};
+use numpy::{Element, IntoPyArray, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod hdf;
 pub use hdf::read_flat_hdf;
@@ -59,6 +59,71 @@ struct FragmentMz {
     values: Vec<f32>,
 }
 
+/// The MS1 isotopes of the precursors of a view, in the order of the view.
+#[derive(Debug)]
+struct Ms1Isotopes {
+    /// Precursor charge; 0 for a precursor without isotopes
+    charge: Vec<u8>,
+    /// Monoisotopic m/z at which the MS1 isotopes are extracted
+    ms1_mz: Vec<f32>,
+    /// Library isotope abundances, `num_isotopes` per precursor
+    intensity: Vec<f32>,
+    num_isotopes: usize,
+}
+
+/// The precursors of each elution group of a view, as positions in the view.
+#[derive(Debug)]
+struct ElutionGroupIndex {
+    /// positions in the view, grouped by elution group
+    order: Vec<u32>,
+    /// start of each group in `order`, and the end of the last group
+    group_start: Vec<u32>,
+    /// group of each position in the view, as a position in `group_start`
+    group_of: Vec<u32>,
+}
+
+impl ElutionGroupIndex {
+    fn new(elution_group: &[usize]) -> Self {
+        let mut order: Vec<u32> = (0..elution_group.len() as u32).collect();
+        // alphaDIA sorts its libraries by elution group, which makes the sort unnecessary
+        if !elution_group.is_sorted() {
+            order.sort_unstable_by_key(|&i| (elution_group[i as usize], i));
+        }
+        let mut group_start = Vec::new();
+        let mut group_of = vec![0u32; elution_group.len()];
+        for (position, &i) in order.iter().enumerate() {
+            let is_new_group = position == 0
+                || elution_group[i as usize] != elution_group[order[position - 1] as usize];
+            if is_new_group {
+                group_start.push(position as u32);
+            }
+            group_of[i as usize] = (group_start.len() - 1) as u32;
+        }
+        group_start.push(order.len() as u32);
+        Self {
+            order,
+            group_start,
+            group_of,
+        }
+    }
+
+    fn members(&self, index: usize) -> &[u32] {
+        let group = self.group_of[index] as usize;
+        &self.order[self.group_start[group] as usize..self.group_start[group + 1] as usize]
+    }
+}
+
+/// The library ions of one precursor.
+pub struct PrecursorIons<'a> {
+    pub precursor_idx: usize,
+    pub mz_library: &'a [f32],
+    pub intensity: &'a [f32],
+    pub charge: &'a [u8],
+    pub loss_type: &'a [u8],
+    pub number: &'a [u8],
+    pub fragment_type: &'a [u8],
+}
+
 /// A view of a flat spectral library: a selection of precursors and their search values.
 ///
 /// A view does not change. `for_run`, `subset` and `calibrated` return a new view.
@@ -90,6 +155,12 @@ pub struct SpecLibFlat {
 
     /// Whether `precursor_mz` is the calibrated m/z, see `calibrated`.
     precursor_mz_calibrated: bool,
+
+    /// MS1 isotopes of the precursors in `rows`, see `with_isotopes`. None if they are not set.
+    isotopes: Option<Arc<Ms1Isotopes>>,
+
+    /// The precursors of each elution group of this view, built on first use. Views with the same `rows` share it.
+    elution_group_index: Arc<OnceLock<ElutionGroupIndex>>,
 }
 
 /// Names of the columns that `precursor_table` can return.
@@ -232,6 +303,8 @@ impl SpecLibFlat {
             fragment_mz: None,
             rt_calibrated: false,
             precursor_mz_calibrated: false,
+            isotopes: None,
+            elution_group_index: Arc::default(),
             rows,
         }
     }
@@ -266,6 +339,40 @@ impl SpecLibFlat {
             fragment_mz.as_deref(),
         )
         .map_err(PyValueError::new_err)
+    }
+
+    /// Returns a view with the precursor charges, MS1 m/z and library isotope abundances ([precursor, isotope]) for
+    /// the MS1 features. The search values are kept.
+    ///
+    /// The MS1 m/z may differ from the precursor m/z, e.g. by an MS1 mass calibration.
+    /// Precursors not listed get no isotopes, so their MS1 features take the missing values.
+    /// Listed precursors that are not in this view are ignored.
+    ///
+    /// Raises `ValueError` unless `charge`, `ms1_mz` and `isotope_intensity` have one entry or row per precursor.
+    fn with_isotopes(
+        &self,
+        precursor_idx: PyReadonlyArray1<'_, usize>,
+        charge: PyReadonlyArray1<'_, u8>,
+        ms1_mz: PyReadonlyArray1<'_, f32>,
+        isotope_intensity: PyReadonlyArray2<'_, f32>,
+    ) -> PyResult<Self> {
+        let isotope_intensity = isotope_intensity.as_array();
+        self.with_isotopes_from_vecs(
+            &precursor_idx.as_array().to_vec(),
+            &charge.as_array().to_vec(),
+            &ms1_mz.as_array().to_vec(),
+            isotope_intensity.ncols(),
+            &isotope_intensity.iter().copied().collect::<Vec<f32>>(),
+        )
+        .map_err(PyValueError::new_err)
+    }
+
+    /// Whether `with_isotopes` gave this view MS1 isotopes, i.e. whether the MS1 features are extracted.
+    #[getter]
+    pub fn has_isotopes(&self) -> bool {
+        self.isotopes
+            .as_ref()
+            .is_some_and(|isotopes| isotopes.num_isotopes > 0)
     }
 
     /// Returns precursor columns of this view as a dict of numpy arrays, in the order of `precursor_idx`.
@@ -684,6 +791,8 @@ impl SpecLibFlat {
             fragment_mz: None,
             rt_calibrated: false,
             precursor_mz_calibrated: false,
+            isotopes: None,
+            elution_group_index: Arc::default(),
             data: Arc::new(data),
         })
     }
@@ -770,6 +879,9 @@ impl SpecLibFlat {
             fragment_mz,
             rt_calibrated: rt.is_some(),
             precursor_mz_calibrated: precursor_mz_estimator_given,
+            // The MS1 m/z of the isotopes derive from the search m/z, which the calibration replaces.
+            isotopes: None,
+            elution_group_index: Arc::clone(&self.elution_group_index),
             data: Arc::clone(&self.data),
             rows: self.rows.clone(),
             precursor_rt_library: self.precursor_rt_library.clone(),
@@ -777,7 +889,7 @@ impl SpecLibFlat {
     }
 
     /// Position in this view of the precursor `precursor_idx`, or None if it is not in this view.
-    fn position_of(&self, precursor_idx: usize) -> Option<usize> {
+    pub fn position_of(&self, precursor_idx: usize) -> Option<usize> {
         self.rows
             .binary_search_by_key(&precursor_idx, |&row| self.data.precursor_idx[row])
             .ok()
@@ -800,6 +912,18 @@ impl SpecLibFlat {
             }
             FragmentMz { offsets, values }
         });
+        let isotopes = self.isotopes.as_ref().map(|isotopes| {
+            let n = isotopes.num_isotopes;
+            Arc::new(Ms1Isotopes {
+                charge: gather(indices, &isotopes.charge),
+                ms1_mz: gather(indices, &isotopes.ms1_mz),
+                intensity: indices
+                    .iter()
+                    .flat_map(|&i| isotopes.intensity[i * n..(i + 1) * n].iter().copied())
+                    .collect(),
+                num_isotopes: n,
+            })
+        });
         Self {
             data: Arc::clone(&self.data),
             rows: gather(indices, &self.rows),
@@ -809,7 +933,103 @@ impl SpecLibFlat {
             fragment_mz,
             rt_calibrated: self.rt_calibrated,
             precursor_mz_calibrated: self.precursor_mz_calibrated,
+            isotopes,
+            elution_group_index: Arc::default(),
         }
+    }
+
+    /// The positions in this view of the precursors in the elution group of the precursor at `index`, including
+    /// itself.
+    pub fn elution_group_members(&self, index: usize) -> &[u32] {
+        self.elution_group_index
+            .get_or_init(|| {
+                ElutionGroupIndex::new(&gather(&self.rows, &self.data.precursor_elution_group_idx))
+            })
+            .members(index)
+    }
+
+    /// The library ions of precursor `index` of this view, without filters.
+    pub fn precursor_ions(&self, index: usize) -> PrecursorIons<'_> {
+        let data = &self.data;
+        let fragments = self.fragment_range(index);
+        PrecursorIons {
+            precursor_idx: data.precursor_idx[self.rows[index]],
+            mz_library: &data.fragment_mz_library[fragments.clone()],
+            intensity: &data.fragment_intensity[fragments.clone()],
+            charge: &data.fragment_charge[fragments.clone()],
+            loss_type: &data.fragment_loss_type[fragments.clone()],
+            number: &data.fragment_number[fragments.clone()],
+            fragment_type: &data.fragment_type[fragments],
+        }
+    }
+
+    /// Returns a view with MS1 isotopes, see `with_isotopes`.
+    ///
+    /// `isotope_intensity` is row-major [precursor, isotope] with `num_isotopes` columns. Returns `Err` unless
+    /// `charge` and `ms1_mz` have one entry and `isotope_intensity` one row per `precursor_idx`.
+    pub fn with_isotopes_from_vecs(
+        &self,
+        precursor_idx: &[usize],
+        charge: &[u8],
+        ms1_mz: &[f32],
+        num_isotopes: usize,
+        isotope_intensity: &[f32],
+    ) -> Result<Self, String> {
+        let num_precursors = precursor_idx.len();
+        if charge.len() != num_precursors
+            || ms1_mz.len() != num_precursors
+            || isotope_intensity.len() != num_precursors * num_isotopes
+        {
+            return Err(format!(
+                "expected one charge, one MS1 m/z and {} isotope intensities per precursor for {} precursors, \
+                 got {} charges, {} MS1 m/z and {} isotope intensities",
+                num_isotopes,
+                num_precursors,
+                charge.len(),
+                ms1_mz.len(),
+                isotope_intensity.len()
+            ));
+        }
+        let n = self.rows.len();
+        let mut isotopes = Ms1Isotopes {
+            charge: vec![0; n],
+            ms1_mz: vec![0.0; n],
+            intensity: vec![0.0; n * num_isotopes],
+            num_isotopes,
+        };
+        for (row, &idx) in precursor_idx.iter().enumerate() {
+            if let Some(index) = self.position_of(idx) {
+                isotopes.charge[index] = charge[row];
+                isotopes.ms1_mz[index] = ms1_mz[row];
+                isotopes.intensity[index * num_isotopes..(index + 1) * num_isotopes]
+                    .copy_from_slice(
+                        &isotope_intensity[row * num_isotopes..(row + 1) * num_isotopes],
+                    );
+            }
+        }
+        Ok(Self {
+            isotopes: Some(Arc::new(isotopes)),
+            ..self.clone()
+        })
+    }
+
+    /// Charge, MS1 m/z and library isotope abundances of a precursor, if `with_isotopes` gave them.
+    pub fn get_isotopes_by_idx(&self, precursor_idx: usize) -> Option<(u8, f32, &[f32])> {
+        let isotopes = self.isotopes.as_ref()?;
+        if isotopes.num_isotopes == 0 {
+            return None;
+        }
+        let index = self.position_of(precursor_idx)?;
+        let charge = isotopes.charge[index];
+        if charge == 0 {
+            return None;
+        }
+        let start = index * isotopes.num_isotopes;
+        Some((
+            charge,
+            isotopes.ms1_mz[index],
+            &isotopes.intensity[start..start + isotopes.num_isotopes],
+        ))
     }
 
     /// Returns precursor `index` of this view with all fragments in library order.

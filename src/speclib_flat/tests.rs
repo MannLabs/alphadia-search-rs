@@ -1158,3 +1158,160 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
     assert_eq!(data.fragment_charge[..2], [1, 2]);
     assert_eq!(data.fragment_type[..3], [98, 98, 121]);
 }
+
+fn two_precursor_library() -> SpecLibFlat {
+    // unsorted on purpose: the isotopes must follow the precursor_idx order
+    SpecLibFlat::new(
+        LibraryColumns {
+            precursor_idx: vec![7, 3],
+            precursor_mz_library: vec![600.0, 500.0],
+            precursor_rt_library: vec![10.0, 20.0],
+            precursor_naa: vec![9, 8],
+            flat_frag_start_idx: vec![0, 1],
+            flat_frag_stop_idx: vec![1, 2],
+            fragment_mz_library: vec![300.0, 400.0],
+            fragment_intensity: vec![1.0, 1.0],
+            fragment_cardinality: vec![1, 1],
+            fragment_charge: vec![1, 1],
+            fragment_loss_type: vec![Loss::NONE, Loss::NONE],
+            fragment_number: vec![2, 3],
+            fragment_position: vec![2, 3],
+            fragment_type: vec![FragmentType::B, FragmentType::Y],
+            ..Default::default()
+        }
+        .with_default_annotations(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_with_isotopes_follow_precursor_idx() {
+    // Given: a library without isotopes
+    let library = two_precursor_library();
+    assert!(!library.has_isotopes());
+    assert!(library.get_isotopes_by_idx(3).is_none());
+
+    // When: the isotopes are given in another order than the library
+    let view = library
+        .with_isotopes_from_vecs(
+            &[7, 3],
+            &[2, 3],
+            &[700.0, 300.0],
+            3,
+            &[1.0, 0.5, 0.1, 1.0, 0.8, 0.3],
+        )
+        .unwrap();
+
+    // Then: each precursor has its own isotopes, and an unknown precursor has none
+    assert!(view.has_isotopes());
+    let (charge, ms1_mz, abundance) = view.get_isotopes_by_idx(3).unwrap();
+    assert_eq!(charge, 3);
+    assert_eq!(ms1_mz, 300.0);
+    assert_eq!(abundance, &[1.0, 0.8, 0.3]);
+    let (charge, ms1_mz, abundance) = view.get_isotopes_by_idx(7).unwrap();
+    assert_eq!(charge, 2);
+    assert_eq!(ms1_mz, 700.0);
+    assert_eq!(abundance, &[1.0, 0.5, 0.1]);
+    assert!(view.get_isotopes_by_idx(5).is_none());
+}
+
+#[test]
+fn test_with_isotopes_unlisted_precursor_has_none() {
+    // Given: a library with two precursors
+    let library = two_precursor_library();
+
+    // When: only precursor 7 gets isotopes
+    let view = library
+        .with_isotopes_from_vecs(&[7], &[2], &[700.0], 2, &[1.0, 0.5])
+        .unwrap();
+
+    // Then: precursor 3 has no isotopes
+    assert!(view.get_isotopes_by_idx(3).is_none());
+    assert_eq!(view.get_isotopes_by_idx(7).unwrap().2, &[1.0, 0.5]);
+}
+
+#[test]
+fn test_with_isotopes_rejects_mismatched_lengths() {
+    // Given: a library with two precursors
+    let library = two_precursor_library();
+
+    // When / Then: one charge too few, one MS1 m/z too few or one isotope row too few is an error
+    assert!(library
+        .with_isotopes_from_vecs(&[7, 3], &[2], &[700.0, 300.0], 2, &[1.0, 0.5, 1.0, 0.8])
+        .is_err());
+    assert!(library
+        .with_isotopes_from_vecs(&[7, 3], &[2, 3], &[700.0], 2, &[1.0, 0.5, 1.0, 0.8])
+        .is_err());
+    assert!(library
+        .with_isotopes_from_vecs(&[7, 3], &[2, 3], &[700.0, 300.0], 2, &[1.0, 0.5])
+        .is_err());
+    assert!(!library.has_isotopes());
+}
+
+#[test]
+fn test_subset_keeps_the_isotopes_and_calibration_drops_them() {
+    // Given: a view with isotopes for both precursors
+    let view = two_precursor_library()
+        .with_isotopes_from_vecs(&[7, 3], &[2, 3], &[700.0, 300.0], 2, &[1.0, 0.5, 1.0, 0.8])
+        .unwrap();
+
+    // When: a subset and a calibrated view are made
+    let subset = view.subset_by_idx(&[7]).unwrap();
+    let calibrated = view.with_calibration(None, None, None).unwrap();
+
+    // Then: the subset keeps the isotopes of its precursor, and the calibrated view has none
+    assert_eq!(subset.get_isotopes_by_idx(7).unwrap().1, 700.0);
+    assert!(subset.get_isotopes_by_idx(3).is_none());
+    assert!(!calibrated.has_isotopes());
+}
+
+#[test]
+fn test_precursor_ions_are_found_by_precursor_idx_after_sorting() {
+    // Given: a library whose precursors are not in precursor_idx order
+    let library = three_precursor_library();
+
+    // When: the precursor with precursor_idx 30 is looked up
+    let index = library.position_of(30).unwrap();
+    let ions = library.precursor_ions(index);
+
+    // Then: its ions are the last three library ions, and an unknown precursor_idx has no position
+    assert_eq!(ions.precursor_idx, 30);
+    assert_eq!(ions.mz_library, &[300.0, 310.0, 320.0]);
+    assert_eq!(ions.intensity, &[4.0, 5.0, 6.0]);
+    assert_eq!(ions.charge, &[1, 1, 2]);
+    assert_eq!(ions.number, &[4, 5, 6]);
+    assert_eq!(
+        ions.fragment_type,
+        &[FragmentType::Y, FragmentType::B, FragmentType::Y]
+    );
+    assert_eq!(library.position_of(15), None);
+}
+
+#[test]
+fn test_elution_group_members_need_not_be_sorted() {
+    // Given: precursors 10 and 30 in elution group 9, and precursor 20 in elution group 4
+    let library = SpecLibFlat::new(LibraryColumns {
+        precursor_elution_group_idx: vec![9, 9, 4],
+        ..three_precursor_columns()
+    })
+    .unwrap();
+
+    // When: the elution group members of each precursor are looked up
+    let members: Vec<&[u32]> = (0..3).map(|i| library.elution_group_members(i)).collect();
+
+    // Then: positions 0 and 2 share a group, and position 1 is alone in its group
+    assert_eq!(members, vec![&[0u32, 2][..], &[1], &[0, 2]]);
+}
+
+#[test]
+fn test_elution_group_members_are_positions_in_the_view() {
+    // Given: precursors 10 and 30 in elution group 5, and a view without precursor 20
+    let library = three_precursor_library();
+    let view = library.subset_by_idx(&[10, 30]).unwrap();
+
+    // When: the elution group members of the precursors of the view are looked up
+    let members: Vec<&[u32]> = (0..2).map(|i| view.elution_group_members(i)).collect();
+
+    // Then: both are in one group, at their positions in the view
+    assert_eq!(members, vec![&[0u32, 1][..], &[0, 1]]);
+}

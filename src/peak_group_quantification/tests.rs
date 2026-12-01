@@ -89,3 +89,38 @@ fn test_update_method_empty_dict() {
         assert_eq!(params.top_k_fragments, original_fragments);
     });
 }
+
+#[test]
+fn test_background_subtracted_sum_flat_background() {
+    // a constant level of 2 under a peak of 10 + 30 + 10 at the center of 41 cycles
+    let mut trace = vec![2.0f32; 41];
+    trace[19] += 10.0;
+    trace[20] += 30.0;
+    trace[21] += 10.0;
+    let v = super::background_subtracted_sum(&trace, 20, 2, 5);
+    assert!((v - 50.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_background_subtracted_sum_ignores_a_neighbouring_peak() {
+    // the median is not moved by another species eluting off-peak
+    let mut trace = vec![1.0f32; 41];
+    trace[20] += 20.0;
+    for v in trace.iter_mut().skip(30).take(4) {
+        *v += 100.0;
+    }
+    let v = super::background_subtracted_sum(&trace, 20, 2, 5);
+    assert!((v - 20.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_background_subtracted_sum_at_the_ends() {
+    // center at the first cycle: one-sided off-peak range, shorter sum
+    let mut trace = vec![3.0f32; 21];
+    trace[0] += 9.0;
+    let v = super::background_subtracted_sum(&trace, 0, 2, 5);
+    assert!((v - 9.0).abs() < 1e-4);
+    assert_eq!(super::background_subtracted_sum(&[], 0, 2, 5), 0.0);
+    // no off-peak cycle at all: nothing is subtracted
+    assert!((super::background_subtracted_sum(&[1.0, 5.0, 1.0], 1, 2, 5) - 7.0).abs() < 1e-4);
+}

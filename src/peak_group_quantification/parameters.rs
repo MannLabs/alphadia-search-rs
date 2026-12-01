@@ -11,6 +11,25 @@ pub struct QuantificationParameters {
     /// Maximum number of fragments to use for quantification per precursor
     #[pyo3(get, set)]
     pub top_k_fragments: usize,
+
+    /// Subtract the off-peak level of every fragment trace: the fragment intensity is the sum over
+    /// `cycle_center +- quant_half_cycles` minus the number of cycles summed times the median of the cycles
+    /// `background_inner_cycles ..= background_outer_cycles` away from the center (both sides). Without it the
+    /// intensity is the plain sum over the candidate's cycles.
+    #[pyo3(get, set)]
+    pub background_subtraction: bool,
+
+    /// Half width in cycles of the range that is summed when the background is subtracted
+    #[pyo3(get, set)]
+    pub quant_half_cycles: usize,
+
+    /// First cycle away from the center that counts as off-peak
+    #[pyo3(get, set)]
+    pub background_inner_cycles: usize,
+
+    /// Last cycle away from the center that counts as off-peak
+    #[pyo3(get, set)]
+    pub background_outer_cycles: usize,
 }
 
 #[pymethods]
@@ -23,6 +42,12 @@ impl QuantificationParameters {
             // maximum number of fragments to use for quantification per precursor. depends on the number of fragments in the precursor.
             // very large number to capture them all by default
             top_k_fragments: 10000,
+            // signal under a fragment that does not elute with the peptide compresses ratios; measured on mixed-species
+            // runs of a ZenoTOF 8600 (DIA and ZT Scan), the median of the cycles 5 to 20 from the apex removes it
+            background_subtraction: true,
+            quant_half_cycles: 2,
+            background_inner_cycles: 5,
+            background_outer_cycles: 20,
         }
     }
 
@@ -32,6 +57,18 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("top_k_fragments")? {
             self.top_k_fragments = value.extract::<usize>()?;
+        }
+        if let Some(value) = config.get_item("background_subtraction")? {
+            self.background_subtraction = value.extract::<bool>()?;
+        }
+        if let Some(value) = config.get_item("quant_half_cycles")? {
+            self.quant_half_cycles = value.extract::<usize>()?;
+        }
+        if let Some(value) = config.get_item("background_inner_cycles")? {
+            self.background_inner_cycles = value.extract::<usize>()?;
+        }
+        if let Some(value) = config.get_item("background_outer_cycles")? {
+            self.background_outer_cycles = value.extract::<usize>()?;
         }
         Ok(())
     }

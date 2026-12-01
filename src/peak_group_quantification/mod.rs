@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
-use crate::dense_xic_observation::DenseXICMZObservation;
+use crate::dense_xic_observation::{DenseXICMZObservation, DenseXICObservation};
 use crate::dia_data::DIAData;
 use crate::peak_group_scoring::utils::{
     calculate_correlation_safe, filter_non_zero, median_axis_0, normalize_profiles,
@@ -23,6 +23,35 @@ use numpy::ndarray::Axis;
 pub mod parameters;
 pub mod tests;
 pub use parameters::QuantificationParameters;
+
+/// Sum of `trace` over `center +- half` minus the number of cycles summed times the off-peak level, the median of
+/// the cycles at least `inner` away from `center` (an even count takes the mean of the two middle values). Without
+/// any off-peak cycle nothing is subtracted. The result can be negative; such fragments are dropped downstream.
+pub fn background_subtracted_sum(trace: &[f32], center: usize, half: usize, inner: usize) -> f32 {
+    if trace.is_empty() {
+        return 0.0;
+    }
+    let lo = center.saturating_sub(half);
+    let hi = (center + half + 1).min(trace.len());
+    let peak: f32 = trace[lo..hi].iter().sum();
+    let mut off: Vec<f32> = trace
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.abs_diff(center) >= inner)
+        .map(|(_, &v)| v)
+        .collect();
+    if off.is_empty() {
+        return peak;
+    }
+    off.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let m = off.len();
+    let level = if m % 2 == 1 {
+        off[m / 2]
+    } else {
+        0.5 * (off[m / 2 - 1] + off[m / 2])
+    };
+    peak - (hi - lo) as f32 * level
+}
 
 #[pyclass]
 pub struct PeakGroupQuantification {
@@ -133,8 +162,37 @@ impl PeakGroupQuantification {
             fragment_correlation_observed[fragment_idx] = correlation;
         }
 
-        // Calculate observed intensities from the dense XIC observation (sum across cycles)
-        let observation_intensities = dense_xic_mz_obs.dense_xic.sum_axis(Axis(1));
+        // Observed intensities: the sum over the candidate's cycles, or - with background subtraction - the sum
+        // over a fixed range around the center minus the off-peak level of the fragment's own trace
+        let observation_intensities = if self.params.background_subtraction {
+            let outer = self.params.background_outer_cycles;
+            let n_cycles = dia_data.rt_index().rt.len();
+            let trace_start = cycle_center.saturating_sub(outer);
+            let trace_stop = (cycle_center + outer + 1).min(n_cycles);
+            let trace = DenseXICObservation::new(
+                dia_data,
+                precursor.mz,
+                trace_start,
+                trace_stop,
+                self.params.tolerance_ppm,
+                &precursor.fragment_mz,
+            );
+            trace
+                .dense_xic
+                .rows()
+                .into_iter()
+                .map(|row| {
+                    background_subtracted_sum(
+                        row.as_slice().unwrap_or(&[]),
+                        cycle_center - trace_start,
+                        self.params.quant_half_cycles,
+                        self.params.background_inner_cycles,
+                    )
+                })
+                .collect::<Vec<f32>>()
+        } else {
+            dense_xic_mz_obs.dense_xic.sum_axis(Axis(1)).to_vec()
+        };
 
         let rt_observed = dia_data.rt_index().rt[cycle_center];
 
@@ -152,7 +210,7 @@ impl PeakGroupQuantification {
             // data, we must clone to create new owned copies rather than trying to move from a borrowed value.
             fragment_mz_library: precursor.fragment_mz_library.clone(),
             fragment_mz: precursor.fragment_mz.clone(),
-            fragment_intensity: observation_intensities.to_vec(),
+            fragment_intensity: observation_intensities,
             fragment_cardinality: precursor.fragment_cardinality.clone(),
             fragment_charge: precursor.fragment_charge.clone(),
             fragment_loss_type: precursor.fragment_loss_type.clone(),

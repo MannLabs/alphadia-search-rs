@@ -91,6 +91,36 @@ pub fn dense_evidence<T: DIADataTrait>(
     dense
 }
 
+/// Intensity of each fragment summed over the cycles, as the MEAN over the given observations (0 without any).
+pub fn mean_fragment_intensity<T: DIADataTrait>(
+    dia_data: &T,
+    obs_idxs: &[usize],
+    cycle_start_idx: usize,
+    cycle_stop_idx: usize,
+    mass_tolerance: f32,
+    fragment_mz: &[f32],
+) -> Vec<f32> {
+    if obs_idxs.is_empty() {
+        return vec![0.0; fragment_mz.len()];
+    }
+    let mut dense: Array2<f32> = Array2::zeros((fragment_mz.len(), cycle_stop_idx - cycle_start_idx));
+    for &obs_idx in obs_idxs {
+        let obs = &dia_data.quadrupole_observations()[obs_idx];
+        for (f_idx, &f_mz) in fragment_mz.iter().enumerate() {
+            obs.fill_xic_slice(
+                dia_data.mz_index(),
+                &mut dense.row_mut(f_idx),
+                cycle_start_idx,
+                cycle_stop_idx,
+                mass_tolerance,
+                f_mz,
+            );
+        }
+    }
+    let n = obs_idxs.len() as f32;
+    dense.rows().into_iter().map(|r| r.sum() / n).collect()
+}
+
 /// Encapsulates dense XIC and m/z matrices with metadata about their construction
 #[allow(dead_code)]
 pub struct DenseXICMZObservation {

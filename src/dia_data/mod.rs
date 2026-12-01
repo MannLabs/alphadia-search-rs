@@ -197,6 +197,10 @@ impl crate::traits::DIADataTrait for DIAData {
         &self.quadrupole_observations
     }
 
+    fn isolation_window(&self, obs_idx: usize) -> [f32; 2] {
+        self.quadrupole_observations[obs_idx].isolation_window
+    }
+
     fn memory_footprint_bytes(&self) -> usize {
         self.memory_footprint_bytes()
     }

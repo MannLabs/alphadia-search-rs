@@ -3,7 +3,9 @@
 use numpy::ndarray::{Array2, Axis};
 
 use crate::candidate::Candidate;
-use crate::dense_xic_observation::{dense_evidence, DenseXICMZObservation, DenseXICObservation};
+use crate::dense_xic_observation::{
+    dense_evidence, mean_fragment_intensity, DenseXICMZObservation, DenseXICObservation,
+};
 use crate::peak_group_scoring::utils::{
     correlation_axis_0, filter_non_zero, median_axis_0, normalize_profiles,
 };
@@ -33,6 +35,81 @@ pub struct PeakGroupObservation {
     /// their m/z, where no fragment of the peptide is - in the same isolation window and the same cycles, so it
     /// measures how crowded exactly these spectra are. One entry per shift (below and above the m/z).
     pub off_target: Vec<OffTargetObservation>,
+    /// where the fragment signal sits along Q1
+    pub q1: Q1Profile,
+}
+
+/// The Q1 DIMENSION of a candidate: the intensity of each fragment (summed over the candidate's cycles, mean per
+/// observation) in the observations that transmit the precursor and in those beside them. A fragment of the precursor
+/// is in every observation of the footprint and in none beside it; an interfering precursor at another m/z covers a
+/// part of the footprint and continues on one side.
+pub struct Q1Profile {
+    /// all observations that transmit the precursor
+    pub inside: Vec<f32>,
+    /// those of them centred below / above the precursor m/z
+    pub lower_half: Vec<f32>,
+    pub upper_half: Vec<f32>,
+    /// the observations that transmit precursor m/z -/+ one window width and not the precursor
+    pub lower_flank: Vec<f32>,
+    pub upper_flank: Vec<f32>,
+}
+
+impl Q1Profile {
+    fn new<T: DIADataTrait>(
+        dia_data: &T,
+        precursor: &Precursor,
+        candidate: &Candidate,
+        mass_tolerance: f32,
+    ) -> Self {
+        let valid = dia_data.get_valid_observations(precursor.mz);
+        let mean = |obs: &[usize]| {
+            mean_fragment_intensity(
+                dia_data,
+                obs,
+                candidate.cycle_start,
+                candidate.cycle_stop,
+                mass_tolerance,
+                &precursor.fragment_mz,
+            )
+        };
+        let width = if valid.is_empty() {
+            0.0
+        } else {
+            valid
+                .iter()
+                .map(|&i| {
+                    let w = dia_data.isolation_window(i);
+                    w[1] - w[0]
+                })
+                .sum::<f32>()
+                / valid.len() as f32
+        };
+        let centre = |i: usize| {
+            let w = dia_data.isolation_window(i);
+            0.5 * (w[0] + w[1])
+        };
+        let lower: Vec<usize> = valid.iter().copied().filter(|&i| centre(i) < precursor.mz).collect();
+        let upper: Vec<usize> = valid.iter().copied().filter(|&i| centre(i) >= precursor.mz).collect();
+        let flank = |mz: f32| -> Vec<usize> {
+            dia_data
+                .get_valid_observations(mz)
+                .into_iter()
+                .filter(|i| !valid.contains(i))
+                .collect()
+        };
+        let (lower_flank, upper_flank) = if width > 0.0 {
+            (flank(precursor.mz - width), flank(precursor.mz + width))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            inside: mean(&valid),
+            lower_half: mean(&lower),
+            upper_half: mean(&upper),
+            lower_flank: mean(&lower_flank),
+            upper_flank: mean(&upper_flank),
+        }
+    }
 }
 
 /// What a candidate's fragments find at m/z positions shifted off their own.
@@ -128,6 +205,7 @@ impl PeakGroupObservation {
             .sum_axis(Axis(1))
             .to_vec(),
             off_target,
+            q1: Q1Profile::new(dia_data, precursor, candidate, mass_tolerance),
         }
     }
 }

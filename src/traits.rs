@@ -10,6 +10,8 @@ pub trait DIADataTrait {
     fn mz_index(&self) -> &MZIndex;
     fn rt_index(&self) -> &RTIndex;
     fn quadrupole_observations(&self) -> &[Self::QuadrupoleObservation];
+    /// the m/z range [lower, upper] that one observation transmits
+    fn isolation_window(&self, obs_idx: usize) -> [f32; 2];
 
     // Common functionality that both implementations have
     fn num_observations(&self) -> usize {

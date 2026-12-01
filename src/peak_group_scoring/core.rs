@@ -59,6 +59,12 @@ feature_block! {
         pub evidence_libweighted: f32,
         /// the evidence at the off-target positions, averaged over the two shifts: the local chance level in nats
         pub off_evidence_total: f32,
+        /// Q1 DIMENSION, see `Q1Profile`: inside / (inside + lower flank + upper flank), summed over the fragments
+        pub q1_contrast: f32,
+        /// (upper half - lower half) / (upper half + lower half) of the footprint, summed over the fragments
+        pub q1_balance: f32,
+        /// (upper flank - lower flank) / (upper flank + lower flank), summed over the fragments
+        pub q1_flank_balance: f32,
         // PER-FRAGMENT quantities, fragments in the order of their library intensity (f00 = the most intense), up to
         // FRAGMENT_SLOTS; slots of a candidate with fewer fragments are 0. Nothing is counted or thresholded here: the
         // classifier sees what was measured for each fragment and beside it, and decides what a match is worth.
@@ -78,6 +84,9 @@ feature_block! {
         pub f00_off_correlation: f32,
         /// observed - expected m/z in ppm, 0 without signal
         pub f00_mass_error: f32,
+        pub f00_ln_q1_lower: f32,
+        pub f00_ln_q1_upper: f32,
+        pub f00_q1_balance: f32,
         pub f01_lib_share: f32,
         pub f01_ln_ions: f32,
         pub f01_ln_off_ions: f32,
@@ -86,6 +95,9 @@ feature_block! {
         pub f01_correlation: f32,
         pub f01_off_correlation: f32,
         pub f01_mass_error: f32,
+        pub f01_ln_q1_lower: f32,
+        pub f01_ln_q1_upper: f32,
+        pub f01_q1_balance: f32,
         pub f02_lib_share: f32,
         pub f02_ln_ions: f32,
         pub f02_ln_off_ions: f32,
@@ -94,6 +106,9 @@ feature_block! {
         pub f02_correlation: f32,
         pub f02_off_correlation: f32,
         pub f02_mass_error: f32,
+        pub f02_ln_q1_lower: f32,
+        pub f02_ln_q1_upper: f32,
+        pub f02_q1_balance: f32,
         pub f03_lib_share: f32,
         pub f03_ln_ions: f32,
         pub f03_ln_off_ions: f32,
@@ -102,6 +117,9 @@ feature_block! {
         pub f03_correlation: f32,
         pub f03_off_correlation: f32,
         pub f03_mass_error: f32,
+        pub f03_ln_q1_lower: f32,
+        pub f03_ln_q1_upper: f32,
+        pub f03_q1_balance: f32,
         pub f04_lib_share: f32,
         pub f04_ln_ions: f32,
         pub f04_ln_off_ions: f32,
@@ -110,6 +128,9 @@ feature_block! {
         pub f04_correlation: f32,
         pub f04_off_correlation: f32,
         pub f04_mass_error: f32,
+        pub f04_ln_q1_lower: f32,
+        pub f04_ln_q1_upper: f32,
+        pub f04_q1_balance: f32,
         pub f05_lib_share: f32,
         pub f05_ln_ions: f32,
         pub f05_ln_off_ions: f32,
@@ -118,6 +139,9 @@ feature_block! {
         pub f05_correlation: f32,
         pub f05_off_correlation: f32,
         pub f05_mass_error: f32,
+        pub f05_ln_q1_lower: f32,
+        pub f05_ln_q1_upper: f32,
+        pub f05_q1_balance: f32,
         pub f06_lib_share: f32,
         pub f06_ln_ions: f32,
         pub f06_ln_off_ions: f32,
@@ -126,6 +150,9 @@ feature_block! {
         pub f06_correlation: f32,
         pub f06_off_correlation: f32,
         pub f06_mass_error: f32,
+        pub f06_ln_q1_lower: f32,
+        pub f06_ln_q1_upper: f32,
+        pub f06_q1_balance: f32,
         pub f07_lib_share: f32,
         pub f07_ln_ions: f32,
         pub f07_ln_off_ions: f32,
@@ -134,6 +161,9 @@ feature_block! {
         pub f07_correlation: f32,
         pub f07_off_correlation: f32,
         pub f07_mass_error: f32,
+        pub f07_ln_q1_lower: f32,
+        pub f07_ln_q1_upper: f32,
+        pub f07_q1_balance: f32,
         pub f08_lib_share: f32,
         pub f08_ln_ions: f32,
         pub f08_ln_off_ions: f32,
@@ -142,6 +172,9 @@ feature_block! {
         pub f08_correlation: f32,
         pub f08_off_correlation: f32,
         pub f08_mass_error: f32,
+        pub f08_ln_q1_lower: f32,
+        pub f08_ln_q1_upper: f32,
+        pub f08_q1_balance: f32,
         pub f09_lib_share: f32,
         pub f09_ln_ions: f32,
         pub f09_ln_off_ions: f32,
@@ -150,6 +183,9 @@ feature_block! {
         pub f09_correlation: f32,
         pub f09_off_correlation: f32,
         pub f09_mass_error: f32,
+        pub f09_ln_q1_lower: f32,
+        pub f09_ln_q1_upper: f32,
+        pub f09_q1_balance: f32,
         pub f10_lib_share: f32,
         pub f10_ln_ions: f32,
         pub f10_ln_off_ions: f32,
@@ -158,6 +194,9 @@ feature_block! {
         pub f10_correlation: f32,
         pub f10_off_correlation: f32,
         pub f10_mass_error: f32,
+        pub f10_ln_q1_lower: f32,
+        pub f10_ln_q1_upper: f32,
+        pub f10_q1_balance: f32,
         pub f11_lib_share: f32,
         pub f11_ln_ions: f32,
         pub f11_ln_off_ions: f32,
@@ -166,13 +205,16 @@ feature_block! {
         pub f11_correlation: f32,
         pub f11_off_correlation: f32,
         pub f11_mass_error: f32,
+        pub f11_ln_q1_lower: f32,
+        pub f11_ln_q1_upper: f32,
+        pub f11_q1_balance: f32,
     }
 }
 
 /// Number of fragments with per-fragment features (the default number of scored fragments)
 pub const FRAGMENT_SLOTS: usize = 12;
 /// Per-fragment quantities, see the `f00_*` fields
-const FRAGMENT_QUANTITIES: usize = 8;
+const FRAGMENT_QUANTITIES: usize = 11;
 
 /// The core features of one candidate. `rt` holds the retention time of every cycle.
 pub fn calculate_core_features(
@@ -244,6 +286,12 @@ pub fn calculate_core_features(
         0.0
     };
 
+    let q1 = &observation.q1;
+    let ratio = |a: f32, b: f32| if b > 0.0 { a / b } else { 0.0 };
+    let total = |v: &Vec<f32>| v.iter().sum::<f32>();
+    let (q1_in, q1_lo, q1_hi) = (total(&q1.inside), total(&q1.lower_flank), total(&q1.upper_flank));
+    let (q1_lh, q1_uh) = (total(&q1.lower_half), total(&q1.upper_half));
+
     // per-fragment quantities, fragments by descending library intensity
     let mut by_library: Vec<usize> = (0..library_intensities.len()).collect();
     by_library.sort_by(|&x, &y| library_intensities[y].total_cmp(&library_intensities[x]));
@@ -261,6 +309,9 @@ pub fn calculate_core_features(
         slot[5][r] = correlations[i];
         slot[6][r] = off_mean(&|o| o.correlations[i]);
         slot[7][r] = fragment_mass_errors[i];
+        slot[8][r] = q1.lower_flank[i].max(0.0).ln_1p();
+        slot[9][r] = q1.upper_flank[i].max(0.0).ln_1p();
+        slot[10][r] = ratio(q1.upper_half[i] - q1.lower_half[i], q1.upper_half[i] + q1.lower_half[i]);
     }
 
     CoreFeatures {
@@ -310,6 +361,9 @@ pub fn calculate_core_features(
         evidence_total: observation.evidence.iter().sum::<f32>(),
         evidence_libweighted,
         off_evidence_total: off_mean(&|o| o.evidence.iter().sum::<f32>()),
+        q1_contrast: ratio(q1_in, q1_in + q1_lo + q1_hi),
+        q1_balance: ratio(q1_uh - q1_lh, q1_uh + q1_lh),
+        q1_flank_balance: ratio(q1_hi - q1_lo, q1_hi + q1_lo),
         f00_lib_share: slot[0][0],
         f00_ln_ions: slot[1][0],
         f00_ln_off_ions: slot[2][0],
@@ -318,6 +372,9 @@ pub fn calculate_core_features(
         f00_correlation: slot[5][0],
         f00_off_correlation: slot[6][0],
         f00_mass_error: slot[7][0],
+        f00_ln_q1_lower: slot[8][0],
+        f00_ln_q1_upper: slot[9][0],
+        f00_q1_balance: slot[10][0],
         f01_lib_share: slot[0][1],
         f01_ln_ions: slot[1][1],
         f01_ln_off_ions: slot[2][1],
@@ -326,6 +383,9 @@ pub fn calculate_core_features(
         f01_correlation: slot[5][1],
         f01_off_correlation: slot[6][1],
         f01_mass_error: slot[7][1],
+        f01_ln_q1_lower: slot[8][1],
+        f01_ln_q1_upper: slot[9][1],
+        f01_q1_balance: slot[10][1],
         f02_lib_share: slot[0][2],
         f02_ln_ions: slot[1][2],
         f02_ln_off_ions: slot[2][2],
@@ -334,6 +394,9 @@ pub fn calculate_core_features(
         f02_correlation: slot[5][2],
         f02_off_correlation: slot[6][2],
         f02_mass_error: slot[7][2],
+        f02_ln_q1_lower: slot[8][2],
+        f02_ln_q1_upper: slot[9][2],
+        f02_q1_balance: slot[10][2],
         f03_lib_share: slot[0][3],
         f03_ln_ions: slot[1][3],
         f03_ln_off_ions: slot[2][3],
@@ -342,6 +405,9 @@ pub fn calculate_core_features(
         f03_correlation: slot[5][3],
         f03_off_correlation: slot[6][3],
         f03_mass_error: slot[7][3],
+        f03_ln_q1_lower: slot[8][3],
+        f03_ln_q1_upper: slot[9][3],
+        f03_q1_balance: slot[10][3],
         f04_lib_share: slot[0][4],
         f04_ln_ions: slot[1][4],
         f04_ln_off_ions: slot[2][4],
@@ -350,6 +416,9 @@ pub fn calculate_core_features(
         f04_correlation: slot[5][4],
         f04_off_correlation: slot[6][4],
         f04_mass_error: slot[7][4],
+        f04_ln_q1_lower: slot[8][4],
+        f04_ln_q1_upper: slot[9][4],
+        f04_q1_balance: slot[10][4],
         f05_lib_share: slot[0][5],
         f05_ln_ions: slot[1][5],
         f05_ln_off_ions: slot[2][5],
@@ -358,6 +427,9 @@ pub fn calculate_core_features(
         f05_correlation: slot[5][5],
         f05_off_correlation: slot[6][5],
         f05_mass_error: slot[7][5],
+        f05_ln_q1_lower: slot[8][5],
+        f05_ln_q1_upper: slot[9][5],
+        f05_q1_balance: slot[10][5],
         f06_lib_share: slot[0][6],
         f06_ln_ions: slot[1][6],
         f06_ln_off_ions: slot[2][6],
@@ -366,6 +438,9 @@ pub fn calculate_core_features(
         f06_correlation: slot[5][6],
         f06_off_correlation: slot[6][6],
         f06_mass_error: slot[7][6],
+        f06_ln_q1_lower: slot[8][6],
+        f06_ln_q1_upper: slot[9][6],
+        f06_q1_balance: slot[10][6],
         f07_lib_share: slot[0][7],
         f07_ln_ions: slot[1][7],
         f07_ln_off_ions: slot[2][7],
@@ -374,6 +449,9 @@ pub fn calculate_core_features(
         f07_correlation: slot[5][7],
         f07_off_correlation: slot[6][7],
         f07_mass_error: slot[7][7],
+        f07_ln_q1_lower: slot[8][7],
+        f07_ln_q1_upper: slot[9][7],
+        f07_q1_balance: slot[10][7],
         f08_lib_share: slot[0][8],
         f08_ln_ions: slot[1][8],
         f08_ln_off_ions: slot[2][8],
@@ -382,6 +460,9 @@ pub fn calculate_core_features(
         f08_correlation: slot[5][8],
         f08_off_correlation: slot[6][8],
         f08_mass_error: slot[7][8],
+        f08_ln_q1_lower: slot[8][8],
+        f08_ln_q1_upper: slot[9][8],
+        f08_q1_balance: slot[10][8],
         f09_lib_share: slot[0][9],
         f09_ln_ions: slot[1][9],
         f09_ln_off_ions: slot[2][9],
@@ -390,6 +471,9 @@ pub fn calculate_core_features(
         f09_correlation: slot[5][9],
         f09_off_correlation: slot[6][9],
         f09_mass_error: slot[7][9],
+        f09_ln_q1_lower: slot[8][9],
+        f09_ln_q1_upper: slot[9][9],
+        f09_q1_balance: slot[10][9],
         f10_lib_share: slot[0][10],
         f10_ln_ions: slot[1][10],
         f10_ln_off_ions: slot[2][10],
@@ -398,6 +482,9 @@ pub fn calculate_core_features(
         f10_correlation: slot[5][10],
         f10_off_correlation: slot[6][10],
         f10_mass_error: slot[7][10],
+        f10_ln_q1_lower: slot[8][10],
+        f10_ln_q1_upper: slot[9][10],
+        f10_q1_balance: slot[10][10],
         f11_lib_share: slot[0][11],
         f11_ln_ions: slot[1][11],
         f11_ln_off_ions: slot[2][11],
@@ -406,5 +493,8 @@ pub fn calculate_core_features(
         f11_correlation: slot[5][11],
         f11_off_correlation: slot[6][11],
         f11_mass_error: slot[7][11],
+        f11_ln_q1_lower: slot[8][11],
+        f11_ln_q1_upper: slot[9][11],
+        f11_q1_balance: slot[10][11],
     }
 }

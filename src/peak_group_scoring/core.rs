@@ -48,7 +48,39 @@ feature_block! {
         pub median_profile_sum: f32,
         /// number of fragment XICs with signal
         pub num_profiles_filtered: f32,
+        /// GRADED counts: fragments with at least 3 / 10 / 30 / 100 summed over the candidate's cycles. With
+        /// intensities in ions these say how much signal stands behind a match, which "signal > 0" does not.
+        pub num_intensity_ge_3: f32,
+        pub num_intensity_ge_10: f32,
+        pub num_intensity_ge_30: f32,
+        pub num_intensity_ge_100: f32,
+        /// LOCAL CHANCE LEVEL, see `PeakGroupObservation::off_target`: the same counts at the off-target positions,
+        /// averaged over the two shifts. What a random m/z finds in exactly these spectra.
+        pub off_num_profiles: f32,
+        pub off_num_intensity_ge_3: f32,
+        pub off_num_intensity_ge_10: f32,
+        pub off_num_intensity_ge_30: f32,
+        pub off_num_intensity_ge_100: f32,
+        /// off-target XICs that correlate above 0.5 with the candidate's median profile, averaged over the two shifts
+        pub off_num_over_50: f32,
+        /// log10 of the off-target intensity, summed over the fragments and averaged over the two shifts
+        pub log10_off_intensity: f32,
+        /// EVIDENCE of the candidate's fragments, in nats: how much the peaks at the fragment m/z contribute to
+        /// explaining their spectra (from a fit of every spectrum as a whole), summed over fragments and cycles.
+        /// 0 when the data carry no evidence.
+        pub evidence_total: f32,
+        /// the same with each fragment weighted by its share of the library intensity
+        pub evidence_libweighted: f32,
+        /// the evidence at the off-target positions, averaged over the two shifts: the local chance level in nats
+        pub off_evidence_total: f32,
     }
+}
+
+/// Intensity levels of the graded counts
+const INTENSITY_LEVELS: [f32; 4] = [3.0, 10.0, 30.0, 100.0];
+
+fn count_at_least(values: &[f32], level: f32) -> f32 {
+    values.iter().filter(|&&v| v >= level).count() as f32
 }
 
 /// The core features of one candidate. `rt` holds the retention time of every cycle.
@@ -98,6 +130,37 @@ pub fn calculate_core_features(
         (intensity + LOG_INTENSITY_EPSILON).log10()
     };
 
+    let graded: Vec<f32> = INTENSITY_LEVELS
+        .iter()
+        .map(|&level| count_at_least(observation_intensities, level))
+        .collect();
+    // mean over the off-target shifts of a per-shift number
+    let off_mean = |f: &dyn Fn(&crate::peak_group_scoring::observation::OffTargetObservation) -> f32| {
+        let n = observation.off_target.len();
+        if n == 0 {
+            0.0
+        } else {
+            observation.off_target.iter().map(f).sum::<f32>() / n as f32
+        }
+    };
+    let off_graded: Vec<f32> = INTENSITY_LEVELS
+        .iter()
+        .map(|&level| off_mean(&|o| count_at_least(&o.intensities, level)))
+        .collect();
+
+    let library_total: f32 = library_intensities.iter().sum();
+    let evidence_libweighted = if library_total > 0.0 {
+        observation
+            .evidence
+            .iter()
+            .zip(library_intensities.iter())
+            .map(|(e, l)| e * l)
+            .sum::<f32>()
+            / library_total
+    } else {
+        0.0
+    };
+
     CoreFeatures {
         score: candidate.score,
         mean_correlation,
@@ -139,5 +202,21 @@ pub fn calculate_core_features(
         ),
         median_profile_sum: observation.median_profile.iter().sum::<f32>(),
         num_profiles_filtered: observation.num_profiles_filtered as f32,
+        num_intensity_ge_3: graded[0],
+        num_intensity_ge_10: graded[1],
+        num_intensity_ge_30: graded[2],
+        num_intensity_ge_100: graded[3],
+        off_num_profiles: off_mean(&|o| count_at_least(&o.intensities, f32::MIN_POSITIVE)),
+        off_num_intensity_ge_3: off_graded[0],
+        off_num_intensity_ge_10: off_graded[1],
+        off_num_intensity_ge_30: off_graded[2],
+        off_num_intensity_ge_100: off_graded[3],
+        off_num_over_50: off_mean(&|o| o.correlations.iter().filter(|&&c| c > 0.5).count() as f32),
+        log10_off_intensity: (off_mean(&|o| o.intensities.iter().sum::<f32>())
+            + LOG_INTENSITY_EPSILON)
+            .log10(),
+        evidence_total: observation.evidence.iter().sum::<f32>(),
+        evidence_libweighted,
+        off_evidence_total: off_mean(&|o| o.evidence.iter().sum::<f32>()),
     }
 }

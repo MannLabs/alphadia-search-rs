@@ -1,8 +1,8 @@
 use super::*;
 use pyo3::types::PyDict;
 
-const NUM_CALIBRATION_FEATURES: usize = 20;
-const NUM_FULL_FEATURES: usize = 37;
+const NUM_CALIBRATION_FEATURES: usize = 34;
+const NUM_FULL_FEATURES: usize = 51;
 
 /// Core fields hold their 1-based column position, so that a column at the wrong position shows its own value.
 fn numbered_core() -> CoreFeatures {
@@ -27,6 +27,20 @@ fn numbered_core() -> CoreFeatures {
         fwhm_rt: 18.0,
         median_profile_sum: 19.0,
         num_profiles_filtered: 20.0,
+        num_intensity_ge_3: 21.0,
+        num_intensity_ge_10: 22.0,
+        num_intensity_ge_30: 23.0,
+        num_intensity_ge_100: 24.0,
+        off_num_profiles: 25.0,
+        off_num_intensity_ge_3: 26.0,
+        off_num_intensity_ge_10: 27.0,
+        off_num_intensity_ge_30: 28.0,
+        off_num_intensity_ge_100: 29.0,
+        off_num_over_50: 30.0,
+        log10_off_intensity: 31.0,
+        evidence_total: 32.0,
+        evidence_libweighted: 33.0,
+        off_evidence_total: 34.0,
     }
 }
 
@@ -48,25 +62,25 @@ fn numbered_full_feature() -> CandidateFeature {
         rank: 2,
         core: numbered_core(),
         ion_coverage: Some(IonCoverageFeatures {
-            ion_position_mean: 21.0,
-            short_ion_intensity_share: 22.0,
-            num_over_50_b_short: 23.0,
-            num_over_50_b_long: 24.0,
-            num_over_50_y_short: 25.0,
-            num_over_50_y_mid: 26.0,
-            num_over_50_y_long: 27.0,
-            num_over_50_z2: 28.0,
-            lib_share_over_50: 29.0,
-            xic_libweighted: 30.0,
-            xic_obsweighted: 31.0,
-            ion_fisher_lib: 32.0,
+            ion_position_mean: 35.0,
+            short_ion_intensity_share: 36.0,
+            num_over_50_b_short: 37.0,
+            num_over_50_b_long: 38.0,
+            num_over_50_y_short: 39.0,
+            num_over_50_y_mid: 40.0,
+            num_over_50_y_long: 41.0,
+            num_over_50_z2: 42.0,
+            lib_share_over_50: 43.0,
+            xic_libweighted: 44.0,
+            xic_obsweighted: 45.0,
+            ion_fisher_lib: 46.0,
         }),
         library_agreement: Some(LibraryAgreementFeatures {
-            log_ratio_std: 33.0,
-            y_intensity_correlation: 34.0,
-            lib_cosine_over_50: 35.0,
-            ent_sim: 36.0,
-            ent_sim_corrweighted: 37.0,
+            log_ratio_std: 47.0,
+            y_intensity_correlation: 48.0,
+            lib_cosine_over_50: 49.0,
+            ent_sim: 50.0,
+            ent_sim_corrweighted: 51.0,
         }),
     }
 }

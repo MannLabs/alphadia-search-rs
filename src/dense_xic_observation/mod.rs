@@ -64,6 +64,33 @@ impl DenseXICObservation {
     }
 }
 
+/// The evidence matrix of a candidate: [fragment_index, cycle_index] -> evidence (nats) of the peaks that the dense
+/// XIC sums. All zeros when the data carry no evidence.
+pub fn dense_evidence<T: DIADataTrait>(
+    dia_data: &T,
+    precursor_mz: f32,
+    cycle_start_idx: usize,
+    cycle_stop_idx: usize,
+    mass_tolerance: f32,
+    fragment_mz: &[f32],
+) -> Array2<f32> {
+    let mut dense = Array2::zeros((fragment_mz.len(), cycle_stop_idx - cycle_start_idx));
+    for &obs_idx in &dia_data.get_valid_observations(precursor_mz) {
+        let obs = &dia_data.quadrupole_observations()[obs_idx];
+        for (f_idx, &f_mz) in fragment_mz.iter().enumerate() {
+            obs.fill_evidence_slice(
+                dia_data.mz_index(),
+                &mut dense.row_mut(f_idx),
+                cycle_start_idx,
+                cycle_stop_idx,
+                mass_tolerance,
+                f_mz,
+            );
+        }
+    }
+    dense
+}
+
 /// Encapsulates dense XIC and m/z matrices with metadata about their construction
 #[allow(dead_code)]
 pub struct DenseXICMZObservation {

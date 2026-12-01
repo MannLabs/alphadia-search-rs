@@ -72,6 +72,47 @@ impl DIAData {
         Ok(dia_data)
     }
 
+    /// As `from_arrays`, with `peak_evidence`: one value per peak (parallel to `peak_mz`), how much the peak
+    /// contributes to explaining its spectrum, in nats, from a fit of the spectrum as a whole.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_arrays_with_evidence<'py>(
+        spectrum_delta_scan_idx: PyReadonlyArray1<'py, i64>,
+        isolation_lower_mz: PyReadonlyArray1<'py, f32>,
+        isolation_upper_mz: PyReadonlyArray1<'py, f32>,
+        spectrum_peak_start_idx: PyReadonlyArray1<'py, i64>,
+        spectrum_peak_stop_idx: PyReadonlyArray1<'py, i64>,
+        spectrum_cycle_idx: PyReadonlyArray1<'py, i64>,
+        spectrum_rt: PyReadonlyArray1<'py, f32>,
+        peak_mz: PyReadonlyArray1<'py, f32>,
+        peak_intensity: PyReadonlyArray1<'py, f32>,
+        peak_evidence: PyReadonlyArray1<'py, f32>,
+        cycle: PyReadonlyArray4<'py, f32>,
+        _py: Python<'py>,
+    ) -> PyResult<Self> {
+        let alpha_raw_view = AlphaRawView::new(
+            spectrum_delta_scan_idx.as_array(),
+            isolation_lower_mz.as_array(),
+            isolation_upper_mz.as_array(),
+            spectrum_peak_start_idx.as_array(),
+            spectrum_peak_stop_idx.as_array(),
+            spectrum_cycle_idx.as_array(),
+            spectrum_rt.as_array(),
+            peak_mz.as_array(),
+            peak_intensity.as_array(),
+            cycle.as_array(),
+        );
+        if peak_evidence.as_array().len() != alpha_raw_view.peak_mz.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "peak_evidence must hold one value per peak",
+            ));
+        }
+        Ok(DIADataBuilder::from_alpha_raw_with_evidence(
+            &alpha_raw_view,
+            Some(peak_evidence.as_array()),
+        ))
+    }
+
     #[getter]
     pub fn num_observations(&self) -> usize {
         self.quadrupole_observations.len()

@@ -3,7 +3,7 @@
 use numpy::ndarray::{Array2, Axis};
 
 use crate::candidate::Candidate;
-use crate::dense_xic_observation::DenseXICMZObservation;
+use crate::dense_xic_observation::{dense_evidence, DenseXICMZObservation, DenseXICObservation};
 use crate::peak_group_scoring::utils::{
     correlation_axis_0, filter_non_zero, median_axis_0, normalize_profiles,
 };
@@ -27,7 +27,27 @@ pub struct PeakGroupObservation {
     pub observation_intensities: Vec<f32>,
     /// observed intensity > 0 per fragment
     pub matched_mask: Vec<bool>,
+    /// evidence (nats) per fragment, summed over the candidate's cycles; zeros when the data carry none
+    pub evidence: Vec<f32>,
+    /// The LOCAL CHANCE LEVEL of this candidate: what its fragments find OFF_TARGET_SHIFTS mass tolerances beside
+    /// their m/z, where no fragment of the peptide is - in the same isolation window and the same cycles, so it
+    /// measures how crowded exactly these spectra are. One entry per shift (below and above the m/z).
+    pub off_target: Vec<OffTargetObservation>,
 }
+
+/// What a candidate's fragments find at m/z positions shifted off their own.
+pub struct OffTargetObservation {
+    /// intensity per fragment, summed over the candidate's cycles
+    pub intensities: Vec<f32>,
+    /// correlation of each shifted XIC with the candidate's `median_profile_filtered`
+    pub correlations: Vec<f32>,
+    /// evidence (nats) per fragment, summed over the candidate's cycles
+    pub evidence: Vec<f32>,
+}
+
+/// The off-target positions lie this many mass tolerances below and above the fragment m/z: beside the window of the
+/// fragment itself (1 tolerance each way) and far from its isotopes (1.003 / charge Th).
+pub const OFF_TARGET_SHIFTS: f32 = 3.0;
 
 impl PeakGroupObservation {
     pub fn new<T: DIADataTrait>(
@@ -55,6 +75,39 @@ impl PeakGroupObservation {
         let observation_intensities = dense_xic_mz_obs.dense_xic.sum_axis(Axis(1)).to_vec();
         let matched_mask = observation_intensities.iter().map(|&x| x > 0.0).collect();
 
+        let off_target = [-1.0f32, 1.0]
+            .iter()
+            .map(|sign| {
+                let factor = 1.0 + sign * OFF_TARGET_SHIFTS * mass_tolerance * 1e-6;
+                let shifted_mz: Vec<f32> = precursor.fragment_mz.iter().map(|mz| mz * factor).collect();
+                let shifted = DenseXICObservation::new(
+                    dia_data,
+                    precursor.mz,
+                    candidate.cycle_start,
+                    candidate.cycle_stop,
+                    mass_tolerance,
+                    &shifted_mz,
+                );
+                OffTargetObservation {
+                    evidence: dense_evidence(
+                        dia_data,
+                        precursor.mz,
+                        candidate.cycle_start,
+                        candidate.cycle_stop,
+                        mass_tolerance,
+                        &shifted_mz,
+                    )
+                    .sum_axis(Axis(1))
+                    .to_vec(),
+                    intensities: shifted.dense_xic.sum_axis(Axis(1)).to_vec(),
+                    correlations: correlation_axis_0(
+                        &median_profile_filtered,
+                        &normalize_profiles(&shifted.dense_xic, 1),
+                    ),
+                }
+            })
+            .collect();
+
         Self {
             dense_xic: dense_xic_mz_obs.dense_xic,
             dense_mz: dense_xic_mz_obs.dense_mz,
@@ -64,6 +117,17 @@ impl PeakGroupObservation {
             correlations,
             observation_intensities,
             matched_mask,
+            evidence: dense_evidence(
+                dia_data,
+                precursor.mz,
+                candidate.cycle_start,
+                candidate.cycle_stop,
+                mass_tolerance,
+                &precursor.fragment_mz,
+            )
+            .sum_axis(Axis(1))
+            .to_vec(),
+            off_target,
         }
     }
 }

@@ -337,3 +337,42 @@ fn test_peak_mode_sigma_table() {
     assert_eq!(mode.tolerance_ppm(200.0, 50.0), 12.5);
     assert_eq!(mode.tolerance_ppm(2.0, 20.0), 20.0);
 }
+
+#[test]
+fn test_fill_evidence_slice_sums_the_evidence_of_the_peaks_in_the_window() {
+    let mz_index = MZIndex::global();
+    let mz = 500.0f32;
+    let at = |ppm: f32| mz * (1.0 + ppm * 1e-6);
+    // (m/z, cycle, intensity, evidence)
+    let mut peaks = vec![
+        (mz_index.find_closest_index(at(-5.0)), 1u16, 10.0f32, 2.0f32),
+        (mz_index.find_closest_index(at(8.0)), 1, 30.0, 7.5),
+        (mz_index.find_closest_index(at(3.0)), 3, 4.0, 0.5),
+        (mz_index.find_closest_index(at(40.0)), 3, 100.0, 50.0), // outside the window
+    ];
+    peaks.sort_by_key(|&(mz_idx, cycle, _, _)| (mz_idx, cycle));
+    let mut obs = QuadrupoleObservation::new_with_capacity([400.0, 410.0], 5, mz_index.len(), 4);
+    let mut next = 0;
+    for mz_idx in 0..mz_index.len() {
+        while next < peaks.len() && peaks[next].0 == mz_idx {
+            obs.add_peak_data_with_evidence(peaks[next].1, peaks[next].2, peaks[next].3);
+            next += 1;
+        }
+        obs.finalize_slice();
+    }
+
+    let mut dense = Array1::<f32>::zeros(5);
+    obs.fill_evidence_slice(mz_index, &mut dense.view_mut(), 0, 5, 20.0, mz);
+    assert_eq!(dense.to_vec(), vec![0.0, 9.5, 0.0, 0.5, 0.0]);
+
+    // the intensities of the same peaks, as before
+    let mut xic = Array1::<f32>::zeros(5);
+    obs.fill_xic_slice(mz_index, &mut xic.view_mut(), 0, 5, 20.0, mz);
+    assert_eq!(xic.to_vec(), vec![0.0, 40.0, 0.0, 4.0, 0.0]);
+
+    // data without evidence: nothing is added
+    let plain = observation_from_peaks(&[(at(0.0), 1, 10.0)], 5);
+    let mut dense = Array1::<f32>::zeros(5);
+    plain.fill_evidence_slice(mz_index, &mut dense.view_mut(), 0, 5, 20.0, mz);
+    assert_eq!(dense.to_vec(), vec![0.0; 5]);
+}

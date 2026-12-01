@@ -23,6 +23,10 @@ pub struct QuadrupoleObservation {
 
     /// All intensities concatenated from all slices
     pub intensities: Vec<f32>,
+
+    /// Evidence per peak in nats (how much the peak contributes to explaining its spectrum, from a fit of the
+    /// spectrum as a whole), parallel to `intensities`. Empty when the data carry none.
+    pub evidence: Vec<f32>,
 }
 
 impl QuadrupoleObservation {
@@ -42,6 +46,7 @@ impl QuadrupoleObservation {
             slice_starts,
             cycle_indices: Vec::with_capacity(total_peaks),
             intensities: Vec::with_capacity(total_peaks),
+            evidence: Vec::new(),
         }
     }
 
@@ -60,6 +65,44 @@ impl QuadrupoleObservation {
     pub fn add_peak_data(&mut self, cycle_idx: u16, intensity: f32) {
         self.cycle_indices.push(cycle_idx);
         self.intensities.push(intensity);
+    }
+
+    /// Add a peak with its evidence. An observation holds evidence for all of its peaks or for none.
+    pub fn add_peak_data_with_evidence(&mut self, cycle_idx: u16, intensity: f32, evidence: f32) {
+        self.cycle_indices.push(cycle_idx);
+        self.intensities.push(intensity);
+        self.evidence.push(evidence);
+    }
+
+    /// The evidence of the peaks within the mass tolerance of `mz`, summed per cycle - the peaks `fill_xic_slice`
+    /// sums the intensity of. Adds nothing when the data carry no evidence.
+    pub fn fill_evidence_slice(
+        &self,
+        mz_index: &MZIndex,
+        dense_evidence: &mut ArrayViewMut1<f32>,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        mz: f32,
+    ) {
+        if self.evidence.is_empty() {
+            return;
+        }
+        let delta_mz = mz * mass_tolerance * 1e-6;
+        for mz_idx in mz_index.mz_range_indices(mz - delta_mz, mz + delta_mz) {
+            let start = self.slice_starts[mz_idx] as usize;
+            let stop = self.slice_starts[mz_idx + 1] as usize;
+            let cycle_indices = &self.cycle_indices[start..stop];
+            let evidence = &self.evidence[start..stop];
+            let start_pos = cycle_indices.partition_point(|&c| (c as usize) < cycle_start_idx);
+            for i in start_pos..cycle_indices.len() {
+                let cycle_idx = cycle_indices[i] as usize;
+                if cycle_idx >= cycle_stop_idx {
+                    break;
+                }
+                dense_evidence[cycle_idx - cycle_start_idx] += evidence[i];
+            }
+        }
     }
 
     /// Finalize a slice by recording its end position
@@ -186,6 +229,7 @@ impl QuadrupoleObservation {
         total_size += self.slice_starts.len() * std::mem::size_of::<u32>();
         total_size += self.cycle_indices.len() * std::mem::size_of::<u16>();
         total_size += self.intensities.len() * std::mem::size_of::<f32>();
+        total_size += self.evidence.len() * std::mem::size_of::<f32>();
 
         total_size
     }
@@ -205,6 +249,25 @@ impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
         self.fill_xic_slice(
             mz_index,
             dense_xic,
+            cycle_start_idx,
+            cycle_stop_idx,
+            mass_tolerance,
+            mz,
+        )
+    }
+
+    fn fill_evidence_slice(
+        &self,
+        mz_index: &crate::mz_index::MZIndex,
+        dense_evidence: &mut numpy::ndarray::ArrayViewMut1<f32>,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        mz: f32,
+    ) {
+        self.fill_evidence_slice(
+            mz_index,
+            dense_evidence,
             cycle_start_idx,
             cycle_stop_idx,
             mass_tolerance,

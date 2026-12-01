@@ -35,6 +35,17 @@ pub trait QuadrupoleObservationTrait {
         mz: f32,
     );
 
+    /// The evidence of the peaks `fill_xic_slice` sums, summed per cycle; adds nothing without evidence
+    fn fill_evidence_slice(
+        &self,
+        mz_index: &MZIndex,
+        dense_evidence: &mut ArrayViewMut1<f32>,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        mz: f32,
+    );
+
     fn fill_xic_and_mz_slice(
         &self,
         mz_index: &MZIndex,

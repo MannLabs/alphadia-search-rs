@@ -3,16 +3,27 @@ use crate::dia_data::DIAData;
 use crate::mz_index::MZIndex;
 use crate::quadrupole_observation::QuadrupoleObservation;
 use crate::rt_index::RTIndex;
+use numpy::ndarray::ArrayView1;
 
 /// DIAData builder with single-pass binning and full parallelization
 pub struct DIADataBuilder;
 
 impl DIADataBuilder {
     pub fn from_alpha_raw(alpha_raw_view: &AlphaRawView) -> DIAData {
+        Self::from_alpha_raw_with_evidence(alpha_raw_view, None)
+    }
+
+    /// As `from_alpha_raw`, with one evidence value per peak (parallel to the view's peak arrays): how much the
+    /// peak contributes to explaining its spectrum, in nats, from a fit of the spectrum as a whole.
+    pub fn from_alpha_raw_with_evidence(
+        alpha_raw_view: &AlphaRawView,
+        peak_evidence: Option<ArrayView1<f32>>,
+    ) -> DIAData {
         let rt_index = RTIndex::from_alpha_raw(alpha_raw_view);
 
         // Single-phase parallel observation building
-        let quadrupole_observations = Self::build_observations_rayon_parallel(alpha_raw_view);
+        let quadrupole_observations =
+            Self::build_observations_rayon_parallel(alpha_raw_view, peak_evidence.as_ref());
 
         DIAData {
             rt_index,
@@ -26,6 +37,7 @@ impl DIADataBuilder {
     /// Iterates over all delta_scan_idx values and builds each observation in parallel
     fn build_observations_rayon_parallel(
         alpha_raw_view: &AlphaRawView,
+        peak_evidence: Option<&ArrayView1<f32>>,
     ) -> Vec<QuadrupoleObservation> {
         use rayon::prelude::*;
 
@@ -41,7 +53,7 @@ impl DIADataBuilder {
         let observations: Vec<QuadrupoleObservation> = (0..=max_delta_scan_idx)
             .into_par_iter()
             .map(|delta_scan_idx| {
-                Self::build_single_observation_rayon(alpha_raw_view, delta_scan_idx)
+                Self::build_single_observation_rayon(alpha_raw_view, peak_evidence, delta_scan_idx)
             })
             .collect();
 
@@ -51,6 +63,7 @@ impl DIADataBuilder {
     /// Build a single observation for a given delta_scan_idx using rayon for internal parallelization
     fn build_single_observation_rayon(
         alpha_raw_view: &AlphaRawView,
+        peak_evidence: Option<&ArrayView1<f32>>,
         target_delta_scan_idx: i64,
     ) -> QuadrupoleObservation {
         let mz_index = MZIndex::global();
@@ -91,7 +104,8 @@ impl DIADataBuilder {
         let num_cycles = unique_cycles.len();
 
         // 2.2: Sort peaks and accumulate QuadrupoleObservationNextGen in parallel
-        let mut all_peaks: Vec<(usize, u16, f32)> = Vec::new();
+        // (m/z bin, cycle, intensity, evidence - 0 without evidence)
+        let mut all_peaks: Vec<(usize, u16, f32, f32)> = Vec::new();
 
         // Collect all peaks from matching spectra
         for &spectrum_idx in &matching_spectra {
@@ -102,15 +116,16 @@ impl DIADataBuilder {
             for peak_idx in peak_start..peak_stop {
                 let mz = alpha_raw_view.peak_mz[peak_idx];
                 let intensity = alpha_raw_view.peak_intensity[peak_idx];
+                let evidence = peak_evidence.map_or(0.0, |e| e[peak_idx]);
                 let mz_idx = mz_index.find_closest_index(mz);
 
-                all_peaks.push((mz_idx, cycle_idx, intensity));
+                all_peaks.push((mz_idx, cycle_idx, intensity, evidence));
             }
         }
 
         // Sort peaks by (mz_idx, cycle_idx) to preserve temporal order within each mz_idx
         // This is critical for binary search correctness in fill_xic_slice
-        all_peaks.sort_by_key(|(mz_idx, cycle_idx, _)| (*mz_idx, *cycle_idx));
+        all_peaks.sort_by_key(|(mz_idx, cycle_idx, _, _)| (*mz_idx, *cycle_idx));
 
         // Build observation with sorted peaks
         let mut obs = QuadrupoleObservation::new_with_capacity(
@@ -126,8 +141,12 @@ impl DIADataBuilder {
         while current_mz_idx < mz_index.len() {
             // Add all peaks for current mz_idx
             while peak_idx < all_peaks.len() && all_peaks[peak_idx].0 == current_mz_idx {
-                let (_, cycle_idx, intensity) = all_peaks[peak_idx];
-                obs.add_peak_data(cycle_idx, intensity);
+                let (_, cycle_idx, intensity, evidence) = all_peaks[peak_idx];
+                if peak_evidence.is_some() {
+                    obs.add_peak_data_with_evidence(cycle_idx, intensity, evidence);
+                } else {
+                    obs.add_peak_data(cycle_idx, intensity);
+                }
                 peak_idx += 1;
             }
 

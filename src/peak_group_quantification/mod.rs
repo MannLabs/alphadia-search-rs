@@ -174,7 +174,11 @@ impl PeakGroupQuantification {
                 precursor.mz,
                 trace_start,
                 trace_stop,
-                self.params.tolerance_ppm,
+                if self.params.intensity_tolerance_ppm > 0.0 {
+                    self.params.intensity_tolerance_ppm
+                } else {
+                    self.params.tolerance_ppm
+                },
                 &precursor.fragment_mz,
             );
             trace

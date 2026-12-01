@@ -30,6 +30,13 @@ pub struct QuantificationParameters {
     /// Last cycle away from the center that counts as off-peak
     #[pyo3(get, set)]
     pub background_outer_cycles: usize,
+
+    /// Mass tolerance in ppm of the trace the fragment INTENSITY is taken from when the background is subtracted.
+    /// 0 = `tolerance_ppm`. The observed m/z, the mass error and the correlation keep `tolerance_ppm`. A window
+    /// narrower than the peak makes the share of a peak that is collected depend on its intensity (ZenoTOF 8600,
+    /// ZT Scan, 16 ppm wide peaks: slope of mixed-species ratios 1.15 at +-8 ppm, 1.04 at +-24 ppm).
+    #[pyo3(get, set)]
+    pub intensity_tolerance_ppm: f32,
 }
 
 #[pymethods]
@@ -48,6 +55,7 @@ impl QuantificationParameters {
             quant_half_cycles: 2,
             background_inner_cycles: 5,
             background_outer_cycles: 20,
+            intensity_tolerance_ppm: 0.0,
         }
     }
 
@@ -69,6 +77,9 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("background_outer_cycles")? {
             self.background_outer_cycles = value.extract::<usize>()?;
+        }
+        if let Some(value) = config.get_item("intensity_tolerance_ppm")? {
+            self.intensity_tolerance_ppm = value.extract::<f32>()?;
         }
         Ok(())
     }

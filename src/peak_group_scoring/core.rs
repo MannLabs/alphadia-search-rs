@@ -48,22 +48,8 @@ feature_block! {
         pub median_profile_sum: f32,
         /// number of fragment XICs with signal
         pub num_profiles_filtered: f32,
-        /// GRADED counts: fragments with at least 3 / 10 / 30 / 100 summed over the candidate's cycles. With
-        /// intensities in ions these say how much signal stands behind a match, which "signal > 0" does not.
-        pub num_intensity_ge_3: f32,
-        pub num_intensity_ge_10: f32,
-        pub num_intensity_ge_30: f32,
-        pub num_intensity_ge_100: f32,
-        /// LOCAL CHANCE LEVEL, see `PeakGroupObservation::off_target`: the same counts at the off-target positions,
-        /// averaged over the two shifts. What a random m/z finds in exactly these spectra.
-        pub off_num_profiles: f32,
-        pub off_num_intensity_ge_3: f32,
-        pub off_num_intensity_ge_10: f32,
-        pub off_num_intensity_ge_30: f32,
-        pub off_num_intensity_ge_100: f32,
-        /// off-target XICs that correlate above 0.5 with the candidate's median profile, averaged over the two shifts
-        pub off_num_over_50: f32,
-        /// log10 of the off-target intensity, summed over the fragments and averaged over the two shifts
+        /// LOCAL CHANCE LEVEL, see `PeakGroupObservation::off_target`: log10 of the intensity at the off-target
+        /// positions, summed over the fragments and averaged over the two shifts
         pub log10_off_intensity: f32,
         /// EVIDENCE of the candidate's fragments, in nats: how much the peaks at the fragment m/z contribute to
         /// explaining their spectra (from a fit of every spectrum as a whole), summed over fragments and cycles.
@@ -73,15 +59,120 @@ feature_block! {
         pub evidence_libweighted: f32,
         /// the evidence at the off-target positions, averaged over the two shifts: the local chance level in nats
         pub off_evidence_total: f32,
+        // PER-FRAGMENT quantities, fragments in the order of their library intensity (f00 = the most intense), up to
+        // FRAGMENT_SLOTS; slots of a candidate with fewer fragments are 0. Nothing is counted or thresholded here: the
+        // classifier sees what was measured for each fragment and beside it, and decides what a match is worth.
+        /// share of the candidate's library intensity
+        pub f00_lib_share: f32,
+        /// ln(1 + intensity summed over the cycles)
+        pub f00_ln_ions: f32,
+        /// the same at the off-target positions (mean of the shifts): the local chance level
+        pub f00_ln_off_ions: f32,
+        /// ln(1 + evidence in nats summed over the cycles), 0 without evidence
+        pub f00_ln_evidence: f32,
+        /// the same at the off-target positions
+        pub f00_ln_off_evidence: f32,
+        /// correlation of the fragment's XIC with the median profile
+        pub f00_correlation: f32,
+        /// the same for the XIC at the off-target positions (mean of the shifts)
+        pub f00_off_correlation: f32,
+        /// observed - expected m/z in ppm, 0 without signal
+        pub f00_mass_error: f32,
+        pub f01_lib_share: f32,
+        pub f01_ln_ions: f32,
+        pub f01_ln_off_ions: f32,
+        pub f01_ln_evidence: f32,
+        pub f01_ln_off_evidence: f32,
+        pub f01_correlation: f32,
+        pub f01_off_correlation: f32,
+        pub f01_mass_error: f32,
+        pub f02_lib_share: f32,
+        pub f02_ln_ions: f32,
+        pub f02_ln_off_ions: f32,
+        pub f02_ln_evidence: f32,
+        pub f02_ln_off_evidence: f32,
+        pub f02_correlation: f32,
+        pub f02_off_correlation: f32,
+        pub f02_mass_error: f32,
+        pub f03_lib_share: f32,
+        pub f03_ln_ions: f32,
+        pub f03_ln_off_ions: f32,
+        pub f03_ln_evidence: f32,
+        pub f03_ln_off_evidence: f32,
+        pub f03_correlation: f32,
+        pub f03_off_correlation: f32,
+        pub f03_mass_error: f32,
+        pub f04_lib_share: f32,
+        pub f04_ln_ions: f32,
+        pub f04_ln_off_ions: f32,
+        pub f04_ln_evidence: f32,
+        pub f04_ln_off_evidence: f32,
+        pub f04_correlation: f32,
+        pub f04_off_correlation: f32,
+        pub f04_mass_error: f32,
+        pub f05_lib_share: f32,
+        pub f05_ln_ions: f32,
+        pub f05_ln_off_ions: f32,
+        pub f05_ln_evidence: f32,
+        pub f05_ln_off_evidence: f32,
+        pub f05_correlation: f32,
+        pub f05_off_correlation: f32,
+        pub f05_mass_error: f32,
+        pub f06_lib_share: f32,
+        pub f06_ln_ions: f32,
+        pub f06_ln_off_ions: f32,
+        pub f06_ln_evidence: f32,
+        pub f06_ln_off_evidence: f32,
+        pub f06_correlation: f32,
+        pub f06_off_correlation: f32,
+        pub f06_mass_error: f32,
+        pub f07_lib_share: f32,
+        pub f07_ln_ions: f32,
+        pub f07_ln_off_ions: f32,
+        pub f07_ln_evidence: f32,
+        pub f07_ln_off_evidence: f32,
+        pub f07_correlation: f32,
+        pub f07_off_correlation: f32,
+        pub f07_mass_error: f32,
+        pub f08_lib_share: f32,
+        pub f08_ln_ions: f32,
+        pub f08_ln_off_ions: f32,
+        pub f08_ln_evidence: f32,
+        pub f08_ln_off_evidence: f32,
+        pub f08_correlation: f32,
+        pub f08_off_correlation: f32,
+        pub f08_mass_error: f32,
+        pub f09_lib_share: f32,
+        pub f09_ln_ions: f32,
+        pub f09_ln_off_ions: f32,
+        pub f09_ln_evidence: f32,
+        pub f09_ln_off_evidence: f32,
+        pub f09_correlation: f32,
+        pub f09_off_correlation: f32,
+        pub f09_mass_error: f32,
+        pub f10_lib_share: f32,
+        pub f10_ln_ions: f32,
+        pub f10_ln_off_ions: f32,
+        pub f10_ln_evidence: f32,
+        pub f10_ln_off_evidence: f32,
+        pub f10_correlation: f32,
+        pub f10_off_correlation: f32,
+        pub f10_mass_error: f32,
+        pub f11_lib_share: f32,
+        pub f11_ln_ions: f32,
+        pub f11_ln_off_ions: f32,
+        pub f11_ln_evidence: f32,
+        pub f11_ln_off_evidence: f32,
+        pub f11_correlation: f32,
+        pub f11_off_correlation: f32,
+        pub f11_mass_error: f32,
     }
 }
 
-/// Intensity levels of the graded counts
-const INTENSITY_LEVELS: [f32; 4] = [3.0, 10.0, 30.0, 100.0];
-
-fn count_at_least(values: &[f32], level: f32) -> f32 {
-    values.iter().filter(|&&v| v >= level).count() as f32
-}
+/// Number of fragments with per-fragment features (the default number of scored fragments)
+pub const FRAGMENT_SLOTS: usize = 12;
+/// Per-fragment quantities, see the `f00_*` fields
+const FRAGMENT_QUANTITIES: usize = 8;
 
 /// The core features of one candidate. `rt` holds the retention time of every cycle.
 pub fn calculate_core_features(
@@ -130,10 +221,6 @@ pub fn calculate_core_features(
         (intensity + LOG_INTENSITY_EPSILON).log10()
     };
 
-    let graded: Vec<f32> = INTENSITY_LEVELS
-        .iter()
-        .map(|&level| count_at_least(observation_intensities, level))
-        .collect();
     // mean over the off-target shifts of a per-shift number
     let off_mean = |f: &dyn Fn(&crate::peak_group_scoring::observation::OffTargetObservation) -> f32| {
         let n = observation.off_target.len();
@@ -143,10 +230,6 @@ pub fn calculate_core_features(
             observation.off_target.iter().map(f).sum::<f32>() / n as f32
         }
     };
-    let off_graded: Vec<f32> = INTENSITY_LEVELS
-        .iter()
-        .map(|&level| off_mean(&|o| count_at_least(&o.intensities, level)))
-        .collect();
 
     let library_total: f32 = library_intensities.iter().sum();
     let evidence_libweighted = if library_total > 0.0 {
@@ -160,6 +243,25 @@ pub fn calculate_core_features(
     } else {
         0.0
     };
+
+    // per-fragment quantities, fragments by descending library intensity
+    let mut by_library: Vec<usize> = (0..library_intensities.len()).collect();
+    by_library.sort_by(|&x, &y| library_intensities[y].total_cmp(&library_intensities[x]));
+    let mut slot = [[0.0f32; FRAGMENT_SLOTS]; FRAGMENT_QUANTITIES];
+    for (r, &i) in by_library.iter().take(FRAGMENT_SLOTS).enumerate() {
+        slot[0][r] = if library_total > 0.0 {
+            library_intensities[i] / library_total
+        } else {
+            0.0
+        };
+        slot[1][r] = observation_intensities[i].max(0.0).ln_1p();
+        slot[2][r] = off_mean(&|o| o.intensities[i]).max(0.0).ln_1p();
+        slot[3][r] = observation.evidence[i].max(0.0).ln_1p();
+        slot[4][r] = off_mean(&|o| o.evidence[i]).max(0.0).ln_1p();
+        slot[5][r] = correlations[i];
+        slot[6][r] = off_mean(&|o| o.correlations[i]);
+        slot[7][r] = fragment_mass_errors[i];
+    }
 
     CoreFeatures {
         score: candidate.score,
@@ -202,21 +304,107 @@ pub fn calculate_core_features(
         ),
         median_profile_sum: observation.median_profile.iter().sum::<f32>(),
         num_profiles_filtered: observation.num_profiles_filtered as f32,
-        num_intensity_ge_3: graded[0],
-        num_intensity_ge_10: graded[1],
-        num_intensity_ge_30: graded[2],
-        num_intensity_ge_100: graded[3],
-        off_num_profiles: off_mean(&|o| count_at_least(&o.intensities, f32::MIN_POSITIVE)),
-        off_num_intensity_ge_3: off_graded[0],
-        off_num_intensity_ge_10: off_graded[1],
-        off_num_intensity_ge_30: off_graded[2],
-        off_num_intensity_ge_100: off_graded[3],
-        off_num_over_50: off_mean(&|o| o.correlations.iter().filter(|&&c| c > 0.5).count() as f32),
         log10_off_intensity: (off_mean(&|o| o.intensities.iter().sum::<f32>())
             + LOG_INTENSITY_EPSILON)
             .log10(),
         evidence_total: observation.evidence.iter().sum::<f32>(),
         evidence_libweighted,
         off_evidence_total: off_mean(&|o| o.evidence.iter().sum::<f32>()),
+        f00_lib_share: slot[0][0],
+        f00_ln_ions: slot[1][0],
+        f00_ln_off_ions: slot[2][0],
+        f00_ln_evidence: slot[3][0],
+        f00_ln_off_evidence: slot[4][0],
+        f00_correlation: slot[5][0],
+        f00_off_correlation: slot[6][0],
+        f00_mass_error: slot[7][0],
+        f01_lib_share: slot[0][1],
+        f01_ln_ions: slot[1][1],
+        f01_ln_off_ions: slot[2][1],
+        f01_ln_evidence: slot[3][1],
+        f01_ln_off_evidence: slot[4][1],
+        f01_correlation: slot[5][1],
+        f01_off_correlation: slot[6][1],
+        f01_mass_error: slot[7][1],
+        f02_lib_share: slot[0][2],
+        f02_ln_ions: slot[1][2],
+        f02_ln_off_ions: slot[2][2],
+        f02_ln_evidence: slot[3][2],
+        f02_ln_off_evidence: slot[4][2],
+        f02_correlation: slot[5][2],
+        f02_off_correlation: slot[6][2],
+        f02_mass_error: slot[7][2],
+        f03_lib_share: slot[0][3],
+        f03_ln_ions: slot[1][3],
+        f03_ln_off_ions: slot[2][3],
+        f03_ln_evidence: slot[3][3],
+        f03_ln_off_evidence: slot[4][3],
+        f03_correlation: slot[5][3],
+        f03_off_correlation: slot[6][3],
+        f03_mass_error: slot[7][3],
+        f04_lib_share: slot[0][4],
+        f04_ln_ions: slot[1][4],
+        f04_ln_off_ions: slot[2][4],
+        f04_ln_evidence: slot[3][4],
+        f04_ln_off_evidence: slot[4][4],
+        f04_correlation: slot[5][4],
+        f04_off_correlation: slot[6][4],
+        f04_mass_error: slot[7][4],
+        f05_lib_share: slot[0][5],
+        f05_ln_ions: slot[1][5],
+        f05_ln_off_ions: slot[2][5],
+        f05_ln_evidence: slot[3][5],
+        f05_ln_off_evidence: slot[4][5],
+        f05_correlation: slot[5][5],
+        f05_off_correlation: slot[6][5],
+        f05_mass_error: slot[7][5],
+        f06_lib_share: slot[0][6],
+        f06_ln_ions: slot[1][6],
+        f06_ln_off_ions: slot[2][6],
+        f06_ln_evidence: slot[3][6],
+        f06_ln_off_evidence: slot[4][6],
+        f06_correlation: slot[5][6],
+        f06_off_correlation: slot[6][6],
+        f06_mass_error: slot[7][6],
+        f07_lib_share: slot[0][7],
+        f07_ln_ions: slot[1][7],
+        f07_ln_off_ions: slot[2][7],
+        f07_ln_evidence: slot[3][7],
+        f07_ln_off_evidence: slot[4][7],
+        f07_correlation: slot[5][7],
+        f07_off_correlation: slot[6][7],
+        f07_mass_error: slot[7][7],
+        f08_lib_share: slot[0][8],
+        f08_ln_ions: slot[1][8],
+        f08_ln_off_ions: slot[2][8],
+        f08_ln_evidence: slot[3][8],
+        f08_ln_off_evidence: slot[4][8],
+        f08_correlation: slot[5][8],
+        f08_off_correlation: slot[6][8],
+        f08_mass_error: slot[7][8],
+        f09_lib_share: slot[0][9],
+        f09_ln_ions: slot[1][9],
+        f09_ln_off_ions: slot[2][9],
+        f09_ln_evidence: slot[3][9],
+        f09_ln_off_evidence: slot[4][9],
+        f09_correlation: slot[5][9],
+        f09_off_correlation: slot[6][9],
+        f09_mass_error: slot[7][9],
+        f10_lib_share: slot[0][10],
+        f10_ln_ions: slot[1][10],
+        f10_ln_off_ions: slot[2][10],
+        f10_ln_evidence: slot[3][10],
+        f10_ln_off_evidence: slot[4][10],
+        f10_correlation: slot[5][10],
+        f10_off_correlation: slot[6][10],
+        f10_mass_error: slot[7][10],
+        f11_lib_share: slot[0][11],
+        f11_ln_ions: slot[1][11],
+        f11_ln_off_ions: slot[2][11],
+        f11_ln_evidence: slot[3][11],
+        f11_ln_off_evidence: slot[4][11],
+        f11_correlation: slot[5][11],
+        f11_off_correlation: slot[6][11],
+        f11_mass_error: slot[7][11],
     }
 }

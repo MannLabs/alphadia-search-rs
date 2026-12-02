@@ -97,25 +97,24 @@ pub fn cycle_intensity_sums(quadrupole_observation: &QuadrupoleObservation) -> V
 
 /// The whole-run inputs of the window-share block, computed once before the candidates are scored and only if the
 /// feature set has the block.
-pub struct WindowShareRunInputs {
+pub struct WindowShareRunInputs<'a> {
     /// summed MS2 intensity per quadrupole observation and cycle (`cycle_intensity_sums`)
     pub cycle_intensities: Vec<Vec<f32>>,
     /// window group of every precursor m/z
-    pub window_groups: WindowGroups,
+    pub window_groups: &'a WindowGroups,
 }
 
-impl WindowShareRunInputs {
-    pub fn new(quadrupole_observations: &[QuadrupoleObservation]) -> Self {
-        let windows: Vec<[f32; 2]> = quadrupole_observations
-            .iter()
-            .map(|observation| observation.isolation_window)
-            .collect();
+impl<'a> WindowShareRunInputs<'a> {
+    pub fn new(
+        quadrupole_observations: &[QuadrupoleObservation],
+        window_groups: &'a WindowGroups,
+    ) -> Self {
         Self {
             cycle_intensities: quadrupole_observations
                 .par_iter()
                 .map(cycle_intensity_sums)
                 .collect(),
-            window_groups: WindowGroups::new(&windows),
+            window_groups,
         }
     }
 }

@@ -298,3 +298,96 @@ fn test_cycle() {
         assert_eq!(cycle_array.shape(), [0, 0, 0, 0]);
     });
 }
+
+#[test]
+fn test_spectrum_indices_repeat_the_cycle_from_the_first_spectrum() {
+    // when: 5 spectra with a cycle of 2 spectra, the last cycle incomplete
+    let (delta_scan_idx, cycle_idx) = spectrum_indices(5, 2);
+
+    // then
+    assert_eq!(delta_scan_idx.to_vec(), vec![0, 1, 0, 1, 0]);
+    assert_eq!(cycle_idx.to_vec(), vec![0, 0, 1, 1, 2]);
+}
+
+#[test]
+fn test_geometry_of_the_dia_data() {
+    // given: one isolation window from 400 to 600 and 20 cycles, 2 s apart
+    let dia_data = crate::peak_group_scoring::tests::feature_sets::dia_data();
+
+    // when / then
+    assert_eq!(dia_data.cycle_len(), 1);
+    assert_eq!(dia_data.rt_range().unwrap(), (0.0, 38.0));
+    assert_eq!(dia_data.mz_range().unwrap(), (400.0, 600.0));
+    assert_ne!(
+        dia_data.window_groups.group_of(500.0),
+        crate::window_groups::NO_WINDOW_GROUP
+    );
+    assert_eq!(
+        dia_data.window_groups.group_of(700.0),
+        crate::window_groups::NO_WINDOW_GROUP
+    );
+}
+
+#[test]
+fn test_empty_dia_data_has_no_rt_or_mz_range() {
+    pyo3::Python::initialize();
+    let dia_data = DIAData::new();
+    assert!(dia_data.rt_range().is_err());
+    assert!(dia_data.mz_range().is_err());
+}
+
+mod from_arrays {
+    use super::*;
+    use numpy::ndarray::Array4;
+    use numpy::{IntoPyArray, PyArray1};
+
+    /// 4 spectra of a cycle of 2 isolation windows, [400, 500) and [500, 600), with one peak each.
+    fn build(py: Python<'_>, peak_stop_idx: Vec<i64>) -> PyResult<DIAData> {
+        let f32s = |v: Vec<f32>| PyArray1::from_vec(py, v).readonly();
+        let i64s = |v: Vec<i64>| PyArray1::from_vec(py, v).readonly();
+        let mut cycle = Array4::<f32>::zeros((1, 2, 1, 2));
+        cycle[[0, 0, 0, 0]] = 400.0;
+        cycle[[0, 0, 0, 1]] = 500.0;
+        cycle[[0, 1, 0, 0]] = 500.0;
+        cycle[[0, 1, 0, 1]] = 600.0;
+        DIAData::from_arrays(
+            f32s(vec![400.0, 500.0, 400.0, 500.0]),
+            f32s(vec![500.0, 600.0, 500.0, 600.0]),
+            i64s(vec![0, 1, 2, 3]),
+            i64s(peak_stop_idx),
+            f32s(vec![10.0, 11.0, 12.0, 13.0]),
+            f32s(vec![450.0, 550.0, 450.0, 550.0]),
+            f32s(vec![1.0, 2.0, 3.0, 4.0]),
+            cycle.into_pyarray(py).readonly(),
+        )
+    }
+
+    #[test]
+    fn test_from_arrays_derives_the_cycles_from_the_cycle_array() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            // when
+            let dia_data = build(py, vec![1, 2, 3, 4]).unwrap();
+
+            // then: one observation per isolation window, two cycles, and the RT of each cycle's first spectrum
+            assert_eq!(dia_data.cycle_len(), 2);
+            assert_eq!(dia_data.num_observations(), 2);
+            assert_eq!(dia_data.rt_index.rt.to_vec(), vec![10.0, 12.0]);
+            assert_eq!(dia_data.rt_range().unwrap(), (10.0, 13.0));
+            assert_eq!(dia_data.mz_range().unwrap(), (400.0, 600.0));
+        });
+    }
+
+    #[test]
+    fn test_from_arrays_rejects_arrays_of_different_lengths() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            // when
+            let result = build(py, vec![1, 2, 3]);
+
+            // then
+            let error = result.err().expect("mismatched lengths").to_string();
+            assert!(error.contains("spectrum_peak_stop_idx"), "{error}");
+        });
+    }
+}

@@ -103,12 +103,10 @@ if __name__ == "__main__":
 
     # Prepare arrays for DIAData
     spectrum_arrays = (
-        spectrum_df["delta_scan_idx"].values,
         spectrum_df["isolation_lower_mz"].values.astype(np.float32),
         spectrum_df["isolation_upper_mz"].values.astype(np.float32),
         spectrum_df["peak_start_idx"].values,
         spectrum_df["peak_stop_idx"].values,
-        spectrum_df["cycle_idx"].values,
         spectrum_df["rt"].values.astype(np.float32),
     )
     peak_arrays = (
@@ -141,7 +139,15 @@ if __name__ == "__main__":
     start_time = time.perf_counter()
 
     cycle_len = spectrum_df["delta_scan_idx"].max() + 1
-    cycle_array = np.zeros((cycle_len, 1, 1, 1), dtype=np.float32)
+    first_cycle = spectrum_df.iloc[:cycle_len]
+    cycle_array = (
+        np.stack(
+            [first_cycle["isolation_lower_mz"], first_cycle["isolation_upper_mz"]],
+            axis=-1,
+        )
+        .astype(np.float32)
+        .reshape(1, cycle_len, 1, 2)
+    )
 
     rs_data_next_gen = DIAData.from_arrays(*spectrum_arrays, *peak_arrays, cycle_array)
 

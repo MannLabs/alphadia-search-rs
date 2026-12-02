@@ -844,7 +844,7 @@ fn test_for_run_scales_rt_and_removes_precursors_outside_the_mz_range() {
     let library = three_precursor_library();
 
     // When: the view for a run from 100 s to 300 s with the m/z range 300 to 500 is made
-    let run = library.for_run((100.0, 300.0), (300.0, 500.0), None);
+    let run = library.for_ranges((100.0, 300.0), (300.0, 500.0), None);
 
     // Then: the view keeps precursors 10 and 20 at the m/z limits and scales their RT to the run.
     // The view shares the columns of the library and does not change the library.
@@ -862,7 +862,7 @@ fn test_for_run_scales_rt_with_the_range_of_the_whole_library() {
     let view = three_precursor_library().subset_by_idx(&[20, 30]).unwrap();
 
     // When: the view for a run from 100 s to 300 s is made
-    let run = view.for_run((100.0, 300.0), (0.0, 1000.0), None);
+    let run = view.for_ranges((100.0, 300.0), (0.0, 1000.0), None);
 
     // Then: the RT 0.5 of precursor 20 is in the middle of the run
     assert_eq!(run.precursor_rt_library, vec![200.0, 300.0]);
@@ -878,7 +878,7 @@ fn test_for_run_with_one_rt_value_gives_run_stop() {
     .unwrap();
 
     // When: the view for a run is made
-    let run = library.for_run((100.0, 300.0), (0.0, 1000.0), None);
+    let run = library.for_ranges((100.0, 300.0), (0.0, 1000.0), None);
 
     // Then: all RTs are the run stop, as np.interp gives for an empty range
     assert_eq!(run.precursor_rt_library, vec![300.0; 3]);
@@ -890,7 +890,7 @@ fn test_for_run_keeps_the_given_channels() {
     let library = three_precursor_library();
 
     // When: the view for channel 4 is made
-    let run = library.for_run((100.0, 300.0), (0.0, 1000.0), Some(vec![4]));
+    let run = library.for_ranges((100.0, 300.0), (0.0, 1000.0), Some(vec![4]));
 
     // Then: only precursor 20 is left
     assert_eq!(precursor_idx(&run), vec![20]);
@@ -1157,4 +1157,19 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
     assert_eq!(data.fragment_mz_library[0], 58.028_74);
     assert_eq!(data.fragment_charge[..2], [1, 2]);
     assert_eq!(data.fragment_type[..3], [98, 98, 121]);
+}
+
+#[test]
+fn test_for_run_uses_the_rt_and_mz_range_of_the_dia_data() {
+    // Given: a library with precursor m/z 300, 500, 700, and DIA data from 0 s to 38 s with the isolation window
+    // 400 to 600
+    let library = three_precursor_library();
+    let dia_data = crate::peak_group_scoring::tests::feature_sets::dia_data();
+
+    // When: the view for the run is made
+    let run = library.for_run(&dia_data, None).unwrap();
+
+    // Then: only precursor 20 is in the m/z range, and its RT 0.5 is in the middle of the run
+    assert_eq!(precursor_idx(&run), vec![20]);
+    assert_eq!(run.precursor_rt_library, vec![19.0]);
 }

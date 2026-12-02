@@ -7,6 +7,7 @@
 //! the library columns and do not copy them.
 
 use crate::calibration::CalibrationEstimator;
+use crate::dia_data::DIAData;
 use crate::precursor::Precursor;
 use numpy::{Element, IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
@@ -173,67 +174,14 @@ impl SpecLibFlat {
         read_flat_hdf(&path).map_err(PyValueError::new_err)
     }
 
-    /// Returns the view for the search of a raw file.
+    /// Returns the view for the search of `dia_data`.
     ///
-    /// The view keeps only the precursors in `mz_range` and in `channels`, and has the library RT in
-    /// `rt_range`. The search values are the library values.
-    #[pyo3(signature = (rt_range, mz_range, channels = None))]
-    fn for_run(
-        &self,
-        rt_range: (f32, f32),
-        mz_range: (f32, f32),
-        channels: Option<Vec<i64>>,
-    ) -> Self {
-        let data = &self.data;
-        // The limits of `mz_range` are included. Without `channels`, the view keeps all channels.
-        let rows: Vec<usize> = self
-            .rows
-            .iter()
-            .copied()
-            .filter(|&r| {
-                let mz = data.precursor_mz_library[r];
-                mz >= mz_range.0
-                    && mz <= mz_range.1
-                    && channels
-                        .as_ref()
-                        .is_none_or(|channels| channels.contains(&data.precursor_channel[r]))
-            })
-            .collect();
-
-        // The minimum and the maximum library RT of the whole library become `rt_range`, not those of
-        // this view. Thus all views get the same scaling, and the values are equal to alphaDIA
-        // `_norm_to_rt`.
-        let (rt_min, rt_max) = data
-            .precursor_rt_library
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &rt| {
-                (min.min(rt as f64), max.max(rt as f64))
-            });
-        let (rt_start, rt_stop) = (rt_range.0 as f64, rt_range.1 as f64);
-        let precursor_rt_library: Vec<f32> = rows
-            .iter()
-            .map(|&r| {
-                let rt_norm = interp(
-                    data.precursor_rt_library[r] as f64,
-                    rt_min,
-                    rt_max,
-                    0.0,
-                    1.0,
-                );
-                interp(rt_norm, 0.0, 1.0, rt_start, rt_stop) as f32
-            })
-            .collect();
-
-        Self {
-            data: Arc::clone(data),
-            precursor_rt: precursor_rt_library.clone(),
-            precursor_rt_library,
-            precursor_mz: gather(&rows, &data.precursor_mz_library),
-            fragment_mz: None,
-            rt_calibrated: false,
-            precursor_mz_calibrated: false,
-            rows,
-        }
+    /// The view keeps only the precursors in the m/z range of the isolation windows of `dia_data` and in
+    /// `channels`, and has the library RT scaled to the RT range of `dia_data`. The search values are the library
+    /// values.
+    #[pyo3(signature = (dia_data, channels = None))]
+    fn for_run(&self, dia_data: &DIAData, channels: Option<Vec<i64>>) -> PyResult<Self> {
+        Ok(self.for_ranges(dia_data.rt_range()?, dia_data.mz_range()?, channels))
     }
 
     /// Returns a view with only the precursors in `precursor_idx`. The search values are kept.
@@ -670,6 +618,68 @@ impl LibraryColumns {
 
 // Regular Rust implementation (not exposed to Python)
 impl SpecLibFlat {
+    /// Returns the view for a raw file with the RT range `rt_range` and the isolation windows in `mz_range`.
+    ///
+    /// The view keeps only the precursors in `mz_range` and in `channels`, and has the library RT in
+    /// `rt_range`. The search values are the library values.
+    pub(crate) fn for_ranges(
+        &self,
+        rt_range: (f32, f32),
+        mz_range: (f32, f32),
+        channels: Option<Vec<i64>>,
+    ) -> Self {
+        let data = &self.data;
+        // The limits of `mz_range` are included. Without `channels`, the view keeps all channels.
+        let rows: Vec<usize> = self
+            .rows
+            .iter()
+            .copied()
+            .filter(|&r| {
+                let mz = data.precursor_mz_library[r];
+                mz >= mz_range.0
+                    && mz <= mz_range.1
+                    && channels
+                        .as_ref()
+                        .is_none_or(|channels| channels.contains(&data.precursor_channel[r]))
+            })
+            .collect();
+
+        // The minimum and the maximum library RT of the whole library become `rt_range`, not those of
+        // this view. Thus all views get the same scaling, and the values are equal to alphaDIA
+        // `_norm_to_rt`.
+        let (rt_min, rt_max) = data
+            .precursor_rt_library
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &rt| {
+                (min.min(rt as f64), max.max(rt as f64))
+            });
+        let (rt_start, rt_stop) = (rt_range.0 as f64, rt_range.1 as f64);
+        let precursor_rt_library: Vec<f32> = rows
+            .iter()
+            .map(|&r| {
+                let rt_norm = interp(
+                    data.precursor_rt_library[r] as f64,
+                    rt_min,
+                    rt_max,
+                    0.0,
+                    1.0,
+                );
+                interp(rt_norm, 0.0, 1.0, rt_start, rt_stop) as f32
+            })
+            .collect();
+
+        Self {
+            data: Arc::clone(data),
+            precursor_rt: precursor_rt_library.clone(),
+            precursor_rt_library,
+            precursor_mz: gather(&rows, &data.precursor_mz_library),
+            fragment_mz: None,
+            rt_calibrated: false,
+            precursor_mz_calibrated: false,
+            rows,
+        }
+    }
+
     /// Builds the library from `columns`. The search values are the library values.
     ///
     /// Returns `Err` if the columns are not valid, see `LibraryColumns`.

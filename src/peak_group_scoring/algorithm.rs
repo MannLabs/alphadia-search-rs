@@ -31,7 +31,9 @@ pub(super) fn score(
     let window_share_run_inputs = params
         .feature_set
         .has_block(FeatureBlockId::WindowShare)
-        .then(|| WindowShareRunInputs::new(dia_data.quadrupole_observations()));
+        .then(|| {
+            WindowShareRunInputs::new(dia_data.quadrupole_observations(), &dia_data.window_groups)
+        });
     score_generic(
         params,
         dia_data,

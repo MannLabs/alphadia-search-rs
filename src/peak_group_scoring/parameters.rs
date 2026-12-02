@@ -1,48 +1,20 @@
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
-
 use crate::peak_group_scoring::feature_set::FeatureSet;
 
-#[pyclass(from_py_object)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ScoringParameters {
-    #[pyo3(get)]
+    /// Fragment mass tolerance in ppm.
     pub mass_tolerance: f32,
-    #[pyo3(get)]
+    /// Maximum number of fragments per precursor.
     pub top_k_fragments: usize,
-    #[pyo3(get)]
     pub feature_set: FeatureSet,
-}
-
-#[pymethods]
-impl ScoringParameters {
-    #[new]
-    pub fn new() -> Self {
-        Self {
-            // maximum mass error expected for fragment matching in part per million (ppm). depends on mass detector will usually be between 3 and 20ppm.
-            mass_tolerance: 7.0,
-            // maximum number of fragments to use for scoring per precursor. depends on the number of fragments in the precursor.
-            top_k_fragments: 100,
-            feature_set: FeatureSet::Full,
-        }
-    }
-
-    pub fn update(&mut self, config: &Bound<'_, PyDict>) -> PyResult<()> {
-        if let Some(value) = config.get_item("mass_tolerance")? {
-            self.mass_tolerance = value.extract::<f32>()?;
-        }
-        if let Some(value) = config.get_item("top_k_fragments")? {
-            self.top_k_fragments = value.extract::<usize>()?;
-        }
-        if let Some(value) = config.get_item("feature_set")? {
-            self.feature_set = value.extract::<FeatureSet>()?;
-        }
-        Ok(())
-    }
 }
 
 impl Default for ScoringParameters {
     fn default() -> Self {
-        Self::new()
+        Self {
+            mass_tolerance: 7.0,
+            top_k_fragments: 100,
+            feature_set: FeatureSet::Full,
+        }
     }
 }

@@ -2,9 +2,9 @@
 
 from alphadia_search_rs import (
     SpecLibFlat,
-    PeakGroupSelection,
     DIAData,
-    SelectionParameters,
+    OptimizationContext,
+    Search,
 )
 import os
 import pandas as pd
@@ -116,21 +116,18 @@ if __name__ == "__main__":
         peak_df["intensity"].values.astype(np.float32),
     )
 
-    logger.info("Setting up selection parameters")
-    selection_params = SelectionParameters()
-
-    # Update parameters using dictionary
-    config_dict = {
-        "fwhm_rt": 3.0,
-        "kernel_size": 20,
-        "peak_length": 5,
-        "mass_tolerance": 7.0,
-        "rt_tolerance": 1000.0,
-        "candidate_count": 3,
-    }
-    selection_params.update(config_dict)
-
-    logger.info(f"Using parameters: {config_dict}")
+    logger.info("Setting up the optimization context")
+    context = OptimizationContext(
+        rt_error=1000.0,
+        ms1_error=30.0,
+        ms2_error=7.0,
+        mobility_error=0.0,
+        fwhm_rt=3.0,
+        fwhm_mobility=-1.0,
+        num_candidates=3,
+        score_cutoff=0.0,
+    )
+    logger.info(f"Using {context}")
 
     # =============================================================================
     # BENCHMARK DIAData
@@ -162,13 +159,19 @@ if __name__ == "__main__":
         f"DIAData contains {rs_data_next_gen.num_observations} quadrupole observations"
     )
 
-    # Create peak group selection
-    peak_group_selection = PeakGroupSelection(selection_params)
+    search = Search(
+        rs_data_next_gen,
+        speclib,
+        context,
+        peak_length=5,
+        top_k_fragments_selection=12,
+        top_k_fragments_scoring=100,
+    )
 
     # Measure search time
     logger.info("Searching with DIAData...")
     start_time = time.perf_counter()
-    candidates_next_gen = peak_group_selection.search(rs_data_next_gen, speclib)
+    candidates_next_gen = search.select()
     end_time = time.perf_counter()
     search_time_next_gen = end_time - start_time
     logger.info(f"DIAData search time: {search_time_next_gen:.4f} seconds")

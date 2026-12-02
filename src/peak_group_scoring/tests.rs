@@ -1688,11 +1688,10 @@ pub(crate) mod feature_sets {
     use crate::dia_data::{AlphaRawView, DIAData};
     use crate::dia_data_builder::DIADataBuilder;
     use crate::peak_group_scoring::features::CandidateFeatureCollection;
-    use crate::peak_group_scoring::{FeatureSet, PeakGroupScoring, ScoringParameters};
+    use crate::peak_group_scoring::{FeatureSet, ScoringParameters};
     use crate::speclib_flat::{LibraryColumns, SpecLibFlat};
     use numpy::ndarray::{Array1, Array4};
     use pyo3::prelude::*;
-    use pyo3::types::PyDict;
 
     const NUM_CYCLES: usize = 20;
     const APEX_CYCLE: usize = 10;
@@ -1786,45 +1785,11 @@ pub(crate) mod feature_sets {
     }
 
     fn score(feature_set: FeatureSet) -> CandidateFeatureCollection {
-        let mut params = ScoringParameters::new();
-        params.feature_set = feature_set;
-        PeakGroupScoring::new(params).score(&dia_data(), &library(), &candidates())
-    }
-
-    #[test]
-    fn test_scoring_parameters_update_sets_the_feature_set() {
-        pyo3::Python::initialize();
-        Python::attach(|py| {
-            // given
-            let mut params = ScoringParameters::new();
-            let config = PyDict::new(py);
-            config
-                .set_item("feature_set", FeatureSet::Calibration)
-                .unwrap();
-
-            // when
-            params.update(&config).unwrap();
-
-            // then
-            assert_eq!(params.feature_set, FeatureSet::Calibration);
-        });
-    }
-
-    #[test]
-    fn test_scoring_parameters_update_rejects_a_feature_set_name() {
-        pyo3::Python::initialize();
-        Python::attach(|py| {
-            // given
-            let mut params = ScoringParameters::new();
-            let config = PyDict::new(py);
-            config.set_item("feature_set", "calibration").unwrap();
-
-            // when
-            let result = params.update(&config);
-
-            // then
-            assert!(result.is_err());
-        });
+        let params = ScoringParameters {
+            feature_set,
+            ..ScoringParameters::default()
+        };
+        crate::peak_group_scoring::score(&params, &dia_data(), &library(), &candidates())
     }
 
     #[test]
@@ -1848,7 +1813,7 @@ pub(crate) mod feature_sets {
     #[test]
     fn test_scoring_parameters_default_to_the_full_feature_set() {
         // given / when
-        let params = ScoringParameters::new();
+        let params = ScoringParameters::default();
 
         // then
         assert_eq!(params.feature_set, FeatureSet::Full);

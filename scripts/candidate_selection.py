@@ -3,9 +3,9 @@
 
 from alphadia_search_rs import (
     SpecLibFlat,
-    PeakGroupSelection,
     DIAData,
-    SelectionParameters,
+    OptimizationContext,
+    Search,
 )
 import pandas as pd
 import numpy as np
@@ -62,9 +62,6 @@ def run_candidate_selection(ms_data, alphabase_speclib_flat):
     creation_time = end_time - start_time
     logger.info(f"DIAData creation time: {creation_time:.4f} seconds")
 
-    logger.info("Setting up scoring parameters")
-    selection_params = SelectionParameters()
-
     logger.info(
         f"Creating SpecLibFlat with {alphabase_speclib_flat.precursor_df.shape[0]} precursors"
     )
@@ -90,26 +87,30 @@ def run_candidate_selection(ms_data, alphabase_speclib_flat):
         alphabase_speclib_flat.fragment_df["type"].values.astype(np.uint8),
     )
 
-    # Default parameters
-    config_dict = {
-        "fwhm_rt": 3.0,
-        "kernel_size": 20,
-        "peak_length": 3,
-        "mass_tolerance": 7.0,
-        "rt_tolerance": 500.0,
-        "candidate_count": 3,
-    }
-    selection_params.update(config_dict)
-
-    logger.info(f"Using parameters: {config_dict}")
-
-    # Create peak group selection
-    peak_group_selection = PeakGroupSelection(selection_params)
+    context = OptimizationContext(
+        rt_error=500.0,
+        ms1_error=30.0,
+        ms2_error=7.0,
+        mobility_error=0.0,
+        fwhm_rt=3.0,
+        fwhm_mobility=-1.0,
+        num_candidates=3,
+        score_cutoff=0.0,
+    )
+    logger.info(f"Using {context}")
+    search = Search(
+        rs_data_next_gen,
+        spec_lib_flat,
+        context,
+        peak_length=3,
+        top_k_fragments_selection=12,
+        top_k_fragments_scoring=100,
+    )
 
     # Measure search time
     logger.info("Running candidate selection...")
     start_time = time.perf_counter()
-    candidates = peak_group_selection.search(rs_data_next_gen, spec_lib_flat)
+    candidates = search.select()
     end_time = time.perf_counter()
     search_time = end_time - start_time
     logger.info(f"Candidate selection time: {search_time:.4f} seconds")

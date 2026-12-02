@@ -3,12 +3,10 @@
 
 from alphadia_search_rs import (
     SpecLibFlat,
-    PeakGroupScoring,
     DIAData,
-    ScoringParameters,
     CandidateCollection,
-    PeakGroupQuantification,
-    QuantificationParameters,
+    OptimizationContext,
+    Search,
     CandidateFeatureCollection,
     FeatureSet,
 )
@@ -187,23 +185,29 @@ def run_candidate_scoring(ms_data, alphabase_speclib_flat, candidates_df):
         candidates_df["frame_stop"].values.astype(np.uint64) // cycle_len,
     )
 
-    scoring_params = ScoringParameters()
-    scoring_params.update(
-        {
-            "top_k_fragments": 99,
-            "mass_tolerance": 7.0,
-            "feature_set": FeatureSet.Full,
-        }
+    search = Search(
+        rs_data_next_gen,
+        spec_lib_flat,
+        OptimizationContext(
+            rt_error=500.0,
+            ms1_error=30.0,
+            ms2_error=7.0,
+            mobility_error=0.0,
+            fwhm_rt=3.0,
+            fwhm_mobility=-1.0,
+            num_candidates=3,
+            score_cutoff=0.0,
+        )
+        ),
+        peak_length=5,
+        top_k_fragments_selection=12,
+        top_k_fragments_scoring=99,
     )
-
-    peak_group_scoring = PeakGroupScoring(scoring_params)
 
     logger.info(f"Scoring {len(candidates_df):,} candidates")
 
     # Get candidate features
-    candidate_features = peak_group_scoring.score(
-        rs_data_next_gen, spec_lib_flat, candidates
-    )
+    candidate_features = search.score(candidates, FeatureSet.Full)
 
     # Convert features to dictionary of arrays
     features_dict = candidate_features.to_dict_arrays()
@@ -554,14 +558,24 @@ def run_peak_group_quantification(ms_data, spec_lib_flat, candidates_filtered_df
         candidates_filtered_df["frame_stop"].values.astype(np.uint64) // cycle_len,
     )
 
-    # Create quantification parameters
-    quant_params = QuantificationParameters()
-
-    # Create and run quantification
-    peak_group_quantification = PeakGroupQuantification(quant_params)
-    quantified_lib = peak_group_quantification.quantify(
-        rs_data_next_gen, spec_lib_ng, candidates_collection
-    )
+    quantified_lib = Search(
+        rs_data_next_gen,
+        spec_lib_ng,
+        OptimizationContext(
+            rt_error=500.0,
+            ms1_error=30.0,
+            ms2_error=7.0,
+            mobility_error=0.0,
+            fwhm_rt=3.0,
+            fwhm_mobility=-1.0,
+            num_candidates=3,
+            score_cutoff=0.0,
+        )
+        ),
+        peak_length=5,
+        top_k_fragments_selection=12,
+        top_k_fragments_scoring=99,
+    ).quantify(candidates_collection)
 
     # Convert quantified library to DataFrames using the new tuple structure
     precursor_dict, fragment_dict = quantified_lib.to_dict_arrays()

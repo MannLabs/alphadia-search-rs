@@ -1,8 +1,6 @@
 use super::algorithm::{add_rt_log_prior, candidate_cycle_limits, find_local_maxima};
-use super::parameters::SelectionParameters;
+use super::SelectionParameters;
 use numpy::ndarray::arr1;
-use pyo3::types::{PyDict, PyDictMethods};
-use pyo3::Python;
 
 #[test]
 fn test_find_local_maxima_multiple_peaks() {
@@ -63,7 +61,7 @@ fn test_find_local_maxima_flat_regions() {
 
 #[test]
 fn test_parameter_defaults() {
-    let params = SelectionParameters::new();
+    let params = SelectionParameters::default();
 
     // Verify all default values
     assert_eq!(params.fwhm_rt, 3.0);
@@ -72,44 +70,6 @@ fn test_parameter_defaults() {
     assert_eq!(params.mass_tolerance, 7.0);
     assert_eq!(params.rt_tolerance, 200.0);
     assert_eq!(params.candidate_count, 3);
-}
-
-#[test]
-fn test_parameter_internal_modification() {
-    let mut params = SelectionParameters::new();
-
-    // Test that we can still modify parameters internally in Rust
-    // (This is for internal Rust usage, not Python)
-    params.fwhm_rt = 5.0;
-    params.kernel_size = 30;
-    params.peak_length = 8;
-    params.mass_tolerance = 12.0;
-    params.rt_tolerance = 300.0;
-    params.candidate_count = 4;
-
-    assert_eq!(params.fwhm_rt, 5.0);
-    assert_eq!(params.kernel_size, 30);
-    assert_eq!(params.peak_length, 8);
-    assert_eq!(params.mass_tolerance, 12.0);
-    assert_eq!(params.rt_tolerance, 300.0);
-    assert_eq!(params.candidate_count, 4);
-}
-
-#[test]
-fn test_update_method_partial() {
-    pyo3::Python::initialize();
-    Python::attach(|py| {
-        let mut params = SelectionParameters::new();
-
-        // Update only one parameter
-        let dict = PyDict::new(py);
-        dict.set_item("rt_tolerance", 150.0).unwrap();
-
-        params.update(&dict).unwrap();
-
-        // Verify only the updated parameter changed
-        assert_eq!(params.rt_tolerance, 150.0);
-    });
 }
 
 #[test]
@@ -128,45 +88,10 @@ fn test_candidate_cycle_limits_interior() {
 }
 
 #[test]
-fn test_score_cutoff_defaults_to_off_and_can_be_unset() {
-    // Given: the default parameters without a score cutoff, then with the score cutoff 1.5
-    let mut params = SelectionParameters::new();
-    assert_eq!(params.score_cutoff, None);
-    params.score_cutoff = Some(1.5);
-
-    Python::initialize();
-    Python::attach(|py| {
-        // When: the parameters are updated from a config with the score cutoff None
-        let config = PyDict::new(py);
-        config.set_item("score_cutoff", py.None()).unwrap();
-        params.update(&config).unwrap();
-
-        // Then: the parameters have no score cutoff
-        assert_eq!(params.score_cutoff, None);
-    });
-}
-
-#[test]
-fn test_rt_prior_defaults_to_off() {
-    let params = SelectionParameters::new();
+fn test_rt_prior_and_score_cutoff_default_to_off() {
+    let params = SelectionParameters::default();
     assert_eq!(params.rt_prior, None);
-}
-
-#[test]
-fn test_rt_prior_parameters_update() {
-    Python::initialize();
-    Python::attach(|py| {
-        let mut params = SelectionParameters::new();
-        let with_prior = PyDict::new(py);
-        with_prior.set_item("rt_prior", (20.0, 5.0)).unwrap();
-        params.update(&with_prior).unwrap();
-        assert_eq!(params.rt_prior, Some((20.0, 5.0)));
-
-        let without_prior = PyDict::new(py);
-        without_prior.set_item("rt_prior", py.None()).unwrap();
-        params.update(&without_prior).unwrap();
-        assert_eq!(params.rt_prior, None);
-    });
+    assert_eq!(params.score_cutoff, None);
 }
 
 #[test]
@@ -205,11 +130,11 @@ fn test_rt_log_prior_moves_the_best_peak_towards_the_predicted_rt() {
 #[test]
 fn test_search_keeps_only_candidates_above_the_score_cutoff() {
     use crate::peak_group_scoring::tests::feature_sets::{dia_data, library};
-    use crate::peak_group_selection::PeakGroupSelection;
+    use crate::peak_group_selection::search;
 
     // Given: the candidates that selection finds without a cutoff
     let (dia_data, library) = (dia_data(), library());
-    let all = PeakGroupSelection::new(SelectionParameters::new()).search(&dia_data, &library);
+    let all = search(&SelectionParameters::default(), &dia_data, &library);
     let best_score = all
         .iter()
         .map(|c| c.score)
@@ -218,9 +143,11 @@ fn test_search_keeps_only_candidates_above_the_score_cutoff() {
 
     // When: the cutoff is the best score, or a value just below the best score
     let search_with_cutoff = |score_cutoff: f32| {
-        let mut params = SelectionParameters::new();
-        params.score_cutoff = Some(score_cutoff);
-        PeakGroupSelection::new(params).search(&dia_data, &library)
+        let params = SelectionParameters {
+            score_cutoff: Some(score_cutoff),
+            ..SelectionParameters::default()
+        };
+        search(&params, &dia_data, &library)
     };
     let at_best = search_with_cutoff(best_score);
     let below_best = search_with_cutoff(best_score - 1e-3 * best_score.abs().max(1.0));

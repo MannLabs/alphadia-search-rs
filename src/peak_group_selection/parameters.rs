@@ -1,91 +1,39 @@
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
-
-#[pyclass(from_py_object)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SelectionParameters {
-    #[pyo3(get)]
+    /// FWHM of the RT gaussian kernel in seconds.
     pub fwhm_rt: f32,
-    #[pyo3(get)]
+    /// Size of the dense gaussian kernel in cycles.
     pub kernel_size: usize,
-    #[pyo3(get)]
+    /// Length of the peak in cycles from the apex: a peak length of 5 means the apex plus/minus 5 cycles.
     pub peak_length: usize,
-    #[pyo3(get)]
+    /// Fragment mass tolerance in ppm.
     pub mass_tolerance: f32,
-    #[pyo3(get)]
+    /// Retention time tolerance in seconds.
     pub rt_tolerance: f32,
-    #[pyo3(get)]
+    /// Maximum number of peak group candidates per precursor.
     pub candidate_count: usize,
-    #[pyo3(get)]
+    /// Maximum number of fragments per precursor.
     pub top_k_fragments: usize,
-    #[pyo3(get)]
+    /// Student-t prior on the deviation of a peak from the predicted retention time, as (scale, df): scale is the
+    /// width in seconds, df the degrees of freedom. Its log density, zero at the predicted RT, is added to the
+    /// selection score.
     pub rt_prior: Option<(f32, f32)>,
-    #[pyo3(get)]
+    /// If set, selection keeps only the peak groups with a score above this value.
     pub score_cutoff: Option<f32>,
-}
-
-#[pymethods]
-impl SelectionParameters {
-    #[new]
-    pub fn new() -> Self {
-        Self {
-            // FWHM of the RT gaussian kernel in seconds.
-            fwhm_rt: 3.0,
-            // dimensionality of the dense gaussian kernel in number of cycles. Does not need to be changed.
-            kernel_size: 20,
-            // Length of the peak in number of dia_cycles from the apex. similar to window parameter in DIA-NN. A peak length of 5 means center plus/minus 5 cycles.
-            peak_length: 5,
-            // maximum mass error expected for fragment matching in part per million (ppm). depends on mass detector will usually be between 3 and 20ppm.
-            mass_tolerance: 7.0,
-            // maximum retention time error expected for fragment matching in seconds.
-            rt_tolerance: 200.0,
-            // maximum number of peak group candidates to select per precursor.
-            candidate_count: 3,
-            // maximum number of fragments to use for selecting precursors from a DIAData object.
-            top_k_fragments: 12,
-            // Student-t prior on the deviation of a peak from the predicted retention time, as (scale, df): scale is the
-            // width in seconds, df the degrees of freedom. Its log density, zero at the predicted RT, is added to the
-            // selection score.
-            rt_prior: None,
-            // If set, selection keeps only the peak groups with a score above this value.
-            score_cutoff: None,
-        }
-    }
-
-    pub fn update(&mut self, config: &Bound<'_, PyDict>) -> PyResult<()> {
-        if let Some(value) = config.get_item("fwhm_rt")? {
-            self.fwhm_rt = value.extract::<f32>()?;
-        }
-        if let Some(value) = config.get_item("kernel_size")? {
-            self.kernel_size = value.extract::<usize>()?;
-        }
-        if let Some(value) = config.get_item("peak_length")? {
-            self.peak_length = value.extract::<usize>()?;
-        }
-        if let Some(value) = config.get_item("mass_tolerance")? {
-            self.mass_tolerance = value.extract::<f32>()?;
-        }
-        if let Some(value) = config.get_item("rt_tolerance")? {
-            self.rt_tolerance = value.extract::<f32>()?;
-        }
-        if let Some(value) = config.get_item("candidate_count")? {
-            self.candidate_count = value.extract::<usize>()?;
-        }
-        if let Some(value) = config.get_item("top_k_fragments")? {
-            self.top_k_fragments = value.extract::<usize>()?;
-        }
-        if let Some(value) = config.get_item("rt_prior")? {
-            self.rt_prior = value.extract::<Option<(f32, f32)>>()?;
-        }
-        if let Some(value) = config.get_item("score_cutoff")? {
-            self.score_cutoff = value.extract::<Option<f32>>()?;
-        }
-        Ok(())
-    }
 }
 
 impl Default for SelectionParameters {
     fn default() -> Self {
-        Self::new()
+        Self {
+            fwhm_rt: 3.0,
+            kernel_size: 20,
+            peak_length: 5,
+            mass_tolerance: 7.0,
+            rt_tolerance: 200.0,
+            candidate_count: 3,
+            top_k_fragments: 12,
+            rt_prior: None,
+            score_cutoff: None,
+        }
     }
 }

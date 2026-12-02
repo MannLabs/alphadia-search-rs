@@ -1,5 +1,3 @@
-use pyo3::prelude::*;
-
 use crate::candidate::CandidateCollection;
 use crate::dia_data::DIAData;
 use crate::peak_group_scoring::features::CandidateFeatureCollection;
@@ -14,32 +12,19 @@ pub mod features;
 pub mod ion_coverage;
 pub mod library_agreement;
 pub mod observation;
-pub mod parameters;
+mod parameters;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod utils;
 pub mod window_share;
 pub use feature_set::FeatureSet;
-pub use parameters::ScoringParameters;
+pub(crate) use parameters::ScoringParameters;
 
-#[pyclass]
-pub struct PeakGroupScoring {
-    params: ScoringParameters,
-}
-
-#[pymethods]
-impl PeakGroupScoring {
-    #[new]
-    pub fn new(params: ScoringParameters) -> Self {
-        Self { params }
-    }
-
-    pub fn score(
-        &self,
-        dia_data: &DIAData,
-        lib: &SpecLibFlat,
-        candidates: &CandidateCollection,
-    ) -> CandidateFeatureCollection {
-        algorithm::score(&self.params, dia_data, lib, candidates)
-    }
+pub(crate) fn score(
+    params: &ScoringParameters,
+    dia_data: &DIAData,
+    lib: &SpecLibFlat,
+    candidates: &CandidateCollection,
+) -> CandidateFeatureCollection {
+    algorithm::score(params, dia_data, lib, candidates)
 }

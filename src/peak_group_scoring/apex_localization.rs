@@ -16,6 +16,15 @@
 //! fragment with the library share `p` with probability 1 - exp(-n p), so the strong fragments come first. Hits on
 //! weak fragments while the strong ones are missing are evidence against the candidate.
 //!
+//! The profile likelihood ratio extends this from the apex cycle to the cycles of the peak. The co-elution features
+//! compare each fragment XIC with the median XIC, but a weak precursor has signal in fewer than half of its fragments
+//! in any cycle, so its median XIC is empty. The profile likelihood needs no reference XIC: the expected ions of a
+//! fragment in a cycle are the ions of the peptide times the library share times a peak shape.
+//!
+//! The burst coincidence drops the assumption that chance hits of the fragments are independent: it ranks the apex
+//! hits among the hits of the same fragments in each cycle away from the peak. Fragments that reappear together
+//! elsewhere make the apex less surprising.
+//!
 //! No feature uses labels, and every feature depends on the candidate alone.
 
 use crate::peak_group_scoring::apex_coincidence::tail_probability;
@@ -36,6 +45,12 @@ const CHANCE_PSEUDO_HITS: f64 = 0.5;
 /// The tail probability of the apex hits is floored here before the log10
 const MIN_TAIL_PROBABILITY: f64 = 1e-30;
 /// Fragment ions of the candidate in its apex scan that the presence likelihood is maximized over
+/// Cycles on each side of the apex that the profile likelihood reads
+pub const PEAK_HALF_WIDTH: usize = 2;
+/// Cycles of the profile likelihood
+pub const PEAK_CYCLES: usize = 2 * PEAK_HALF_WIDTH + 1;
+/// Standard deviations of the peak shape in cycles that the profile likelihood is maximized over
+const PEAK_WIDTHS: [f64; 3] = [0.6, 1.0, 1.6];
 const ION_GRID: [f64; 19] = [
     0.5, 0.71, 1.0, 1.41, 2.0, 2.83, 4.0, 5.66, 8.0, 11.3, 16.0, 22.6, 32.0, 45.3, 64.0, 90.5,
     128.0, 181.0, 256.0,
@@ -72,6 +87,18 @@ feature_block! {
         /// summed -ln of the probability that chance gives at least the observed number of cycles with signal among
         /// the apex cycle and the two next to it, over the fragments
         pub near_surprise: f32,
+        /// log likelihood ratio of the hits and misses in the cycles of the peak: a peptide with the library
+        /// intensities, a Gaussian peak and the most likely number of ions and peak width against chance alone
+        pub profile_llr: f32,
+        /// log10 of that most likely number of ions in the apex cycle; 0 ions count as 0.1
+        pub profile_log_ions: f32,
+        /// that most likely standard deviation of the peak in cycles; 0 without ions
+        pub profile_width: f32,
+        /// -log10 of the share of cycles away from the peak with at least as many fragments with signal as the apex
+        /// cycle, the apex cycle counted in
+        pub burst_coincidence: f32,
+        /// highest share of the fragments with signal in one cycle away from the peak
+        pub flank_max_fraction: f32,
     }
 }
 
@@ -92,6 +119,8 @@ pub struct FragmentEvidence {
     /// shifted m/z with a peak in the apex scan, and how many were read
     pub offset_hits: u32,
     pub offsets: u32,
+    /// signal in the cycles from `PEAK_HALF_WIDTH` before to `PEAK_HALF_WIDTH` after the apex; `None` outside the run
+    pub peak_hits: [Option<bool>; PEAK_CYCLES],
 }
 
 fn chance_rate(hits: u32, trials: u32) -> f64 {
@@ -124,10 +153,37 @@ fn presence_log_likelihood_ratio(
         .sum()
 }
 
+/// The log likelihood ratio of the hits in the cycles of the peak for a peptide that delivers `ions` fragment ions in
+/// its apex cycle and has a Gaussian peak with the standard deviation `width` cycles, against chance alone.
+fn profile_log_likelihood_ratio(
+    evidence: &[FragmentEvidence],
+    chance: &[f64],
+    share: &[f64],
+    ions: f64,
+    width: f64,
+) -> f64 {
+    let mut ratio = 0.0;
+    for (i, fragment) in evidence.iter().enumerate() {
+        for (cycle, hit) in fragment.peak_hits.iter().enumerate() {
+            let Some(hit) = hit else { continue };
+            let distance = (cycle as f64 - PEAK_HALF_WIDTH as f64) / width;
+            let no_ion = (-ions * share[i] * (-0.5 * distance * distance).exp()).exp();
+            ratio += if *hit {
+                (1.0 - (1.0 - chance[i]) * no_ion).ln() - chance[i].ln()
+            } else {
+                no_ion.ln()
+            };
+        }
+    }
+    ratio
+}
+
 /// The apex-localization features of one candidate from the evidence and the library intensity of each fragment.
+/// `flank_hits` holds the number of fragments with signal in each cycle away from the peak.
 pub fn calculate_apex_localization_features(
     evidence: &[FragmentEvidence],
     library_intensities: &[f32],
+    flank_hits: &[u32],
 ) -> ApexLocalizationFeatures {
     let n = evidence.len();
     if n == 0 || library_intensities.len() != n {
@@ -182,6 +238,20 @@ pub fn calculate_apex_localization_features(
             }
         });
 
+    let mut profile = (0.0f64, 0.1f64, 0.0f64);
+    for &width in &PEAK_WIDTHS {
+        for &ions in &ION_GRID {
+            let ratio = profile_log_likelihood_ratio(evidence, &joint, &share, ions, width);
+            if ratio > profile.0 {
+                profile = (ratio, ions, width);
+            }
+        }
+    }
+    let flank_at_least_apex = flank_hits
+        .iter()
+        .filter(|&&hits| hits as usize >= num_at_apex)
+        .count();
+
     ApexLocalizationFeatures {
         window_coincidence: coincidence(&window),
         window_surprise: surprise(&window),
@@ -199,6 +269,12 @@ pub fn calculate_apex_localization_features(
             .filter(|e| e.near_hits > 0)
             .map(|e| -binomial_tail(e.cycle_chance, e.near_cycles, e.near_hits).ln())
             .sum::<f64>() as f32,
+        profile_llr: profile.0 as f32,
+        profile_log_ions: profile.1.log10() as f32,
+        profile_width: profile.2 as f32,
+        burst_coincidence: -((1.0 + flank_at_least_apex as f64) / (1.0 + flank_hits.len() as f64))
+            .log10() as f32,
+        flank_max_fraction: flank_hits.iter().copied().max().unwrap_or(0) as f32 / n as f32,
     }
 }
 
@@ -215,6 +291,7 @@ mod tests {
                 cycle_chance: 0.05,
                 windows: 2 * WINDOWS_PER_SIDE as u32,
                 offsets: OFFSET_STEPS.len() as u32,
+                peak_hits: [Some(false); PEAK_CYCLES],
                 ..Default::default()
             };
             n
@@ -225,7 +302,13 @@ mod tests {
         for e in &mut evidence[fragments] {
             e.at_apex = true;
             e.near_hits = 1;
+            e.peak_hits[PEAK_HALF_WIDTH] = Some(true);
         }
+    }
+
+    /// 14 cycles away from the peak, each with `hits` fragments with signal
+    fn flank(hits: u32) -> Vec<u32> {
+        vec![hits; 14]
     }
 
     #[test]
@@ -240,8 +323,8 @@ mod tests {
         let library = [1.0f32; 6];
 
         // when
-        let rare = calculate_apex_localization_features(&rare, &library);
-        let common = calculate_apex_localization_features(&common, &library);
+        let rare = calculate_apex_localization_features(&rare, &library, &flank(0));
+        let common = calculate_apex_localization_features(&common, &library, &flank(0));
 
         // then: the window features and the joint features fall, the offset features stay
         assert!(rare.window_coincidence > 4.0);
@@ -266,8 +349,8 @@ mod tests {
         let library = [1.0f32; 6];
 
         // when
-        let quiet_scan = calculate_apex_localization_features(&quiet_scan, &library);
-        let crowded_scan = calculate_apex_localization_features(&crowded_scan, &library);
+        let quiet_scan = calculate_apex_localization_features(&quiet_scan, &library, &flank(0));
+        let crowded_scan = calculate_apex_localization_features(&crowded_scan, &library, &flank(0));
 
         // then
         assert!(quiet_scan.offset_coincidence > 4.0);
@@ -289,8 +372,8 @@ mod tests {
         hit(&mut weak, 2..4);
 
         // when
-        let strong = calculate_apex_localization_features(&strong, &library);
-        let weak = calculate_apex_localization_features(&weak, &library);
+        let strong = calculate_apex_localization_features(&strong, &library, &flank(0));
+        let weak = calculate_apex_localization_features(&weak, &library, &flank(0));
 
         // then: the same hits count, so the coincidence is the same, but the peptide explains the strong hits better
         assert_eq!(strong.joint_coincidence, weak.joint_coincidence);
@@ -304,13 +387,61 @@ mod tests {
         let evidence = quiet(5);
 
         // when
-        let features = calculate_apex_localization_features(&evidence, &[1.0; 5]);
+        let features = calculate_apex_localization_features(&evidence, &[1.0; 5], &flank(0));
 
         // then
         assert_eq!(features.presence_llr, 0.0);
         assert_eq!(features.presence_log_ions, -1.0);
         assert_eq!(features.near_surprise, 0.0);
         assert!(features.joint_coincidence.abs() < 1e-6);
+        assert_eq!(features.profile_llr, 0.0);
+        assert_eq!(features.profile_width, 0.0);
+        assert!(features.burst_coincidence.abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_profile_favours_a_peak_over_hits_spread_over_the_cycles() {
+        // given: 4 fragments with 3 hits each, once in the apex cycle and the two next to it, once in the apex
+        // cycle and the two outer cycles
+        let mut peak = quiet(4);
+        hit(&mut peak, 0..4);
+        let mut spread = peak.clone();
+        for e in &mut peak {
+            e.peak_hits[PEAK_HALF_WIDTH - 1] = Some(true);
+            e.peak_hits[PEAK_HALF_WIDTH + 1] = Some(true);
+        }
+        for e in &mut spread {
+            e.peak_hits[0] = Some(true);
+            e.peak_hits[PEAK_CYCLES - 1] = Some(true);
+        }
+        let library = [1.0f32; 4];
+
+        // when
+        let peak = calculate_apex_localization_features(&peak, &library, &flank(0));
+        let spread = calculate_apex_localization_features(&spread, &library, &flank(0));
+
+        // then: the apex features are the same, the profile separates them
+        assert_eq!(peak.presence_llr, spread.presence_llr);
+        assert!(peak.profile_llr > spread.profile_llr + 1.0);
+        assert!(peak.profile_llr > peak.presence_llr);
+    }
+
+    #[test]
+    fn test_fragments_that_reappear_together_make_the_apex_less_surprising() {
+        // given: 4 of 6 fragments hit the apex; away from the peak the fragments hit never, or 4 at a time
+        let mut evidence = quiet(6);
+        hit(&mut evidence, 0..4);
+        let library = [1.0f32; 6];
+
+        // when
+        let alone = calculate_apex_localization_features(&evidence, &library, &flank(0));
+        let reappearing = calculate_apex_localization_features(&evidence, &library, &flank(4));
+
+        // then: -log10(1 / 15) against -log10(15 / 15)
+        assert!((alone.burst_coincidence - 1.176).abs() < 1e-3);
+        assert!(reappearing.burst_coincidence.abs() < 1e-6);
+        assert_eq!(alone.flank_max_fraction, 0.0);
+        assert!((reappearing.flank_max_fraction - 4.0 / 6.0).abs() < 1e-6);
     }
 
     #[test]
@@ -322,8 +453,8 @@ mod tests {
         three_cycles[0].near_hits = 3;
 
         // when
-        let one_cycle = calculate_apex_localization_features(&one_cycle, &[1.0]);
-        let three_cycles = calculate_apex_localization_features(&three_cycles, &[1.0]);
+        let one_cycle = calculate_apex_localization_features(&one_cycle, &[1.0], &flank(0));
+        let three_cycles = calculate_apex_localization_features(&three_cycles, &[1.0], &flank(0));
 
         // then: -ln(1 - 0.95^3) and -ln(0.05^3)
         assert!((one_cycle.near_surprise - 1.948).abs() < 1e-3);
@@ -338,12 +469,13 @@ mod tests {
             near_hits: 1,
             near_cycles: 1,
             cycle_chance: 0.5,
+            peak_hits: [None, None, Some(true), None, None],
             ..Default::default()
         }];
 
         // when
-        let empty = calculate_apex_localization_features(&[], &[]);
-        let unread = calculate_apex_localization_features(&unread, &[1.0]);
+        let empty = calculate_apex_localization_features(&[], &[], &[]);
+        let unread = calculate_apex_localization_features(&unread, &[1.0], &flank(0));
 
         // then: an unread chance rate is 0.5
         assert_eq!(empty, ApexLocalizationFeatures::default());

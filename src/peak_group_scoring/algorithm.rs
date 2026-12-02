@@ -6,10 +6,11 @@ use crate::candidate::{Candidate, CandidateCollection};
 use crate::dense_xic_observation::DenseXICObservation;
 use crate::peak_group_scoring::apex_coincidence::{
     calculate_apex_coincidence_features, cycle_range, flank_chance_rates, ApexCoincidenceFeatures,
+    FLANK_MIN_DISTANCE,
 };
 use crate::peak_group_scoring::apex_localization::{
     calculate_apex_localization_features, ApexLocalizationFeatures, FragmentEvidence,
-    FIRST_WINDOW_DISTANCE, OFFSET_STEPS, PEPTIDE_MASS_SPACING, WINDOWS_PER_SIDE,
+    FIRST_WINDOW_DISTANCE, OFFSET_STEPS, PEAK_HALF_WIDTH, PEPTIDE_MASS_SPACING, WINDOWS_PER_SIDE,
 };
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
@@ -405,8 +406,18 @@ fn score_apex_localization<T: DIADataTrait>(
                     })
                     .count() as u32,
                 offsets: OFFSET_STEPS.len() as u32,
+                peak_hits: std::array::from_fn(|cycle| {
+                    (apex_column + cycle)
+                        .checked_sub(PEAK_HALF_WIDTH)
+                        .filter(|&column| column < xic.ncols())
+                        .map(|column| xic[[i, column]] > 0.0)
+                }),
             }
         })
         .collect();
-    calculate_apex_localization_features(&evidence, &precursor.fragment_intensity)
+    let flank_hits: Vec<u32> = (0..xic.ncols())
+        .filter(|&column| column.abs_diff(apex_column) >= FLANK_MIN_DISTANCE)
+        .map(|column| xic.column(column).iter().filter(|&&x| x > 0.0).count() as u32)
+        .collect();
+    calculate_apex_localization_features(&evidence, &precursor.fragment_intensity, &flank_hits)
 }

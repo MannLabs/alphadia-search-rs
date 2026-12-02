@@ -79,15 +79,7 @@ pub fn calculate_apex_coincidence_features(
         return ApexCoincidenceFeatures::default();
     }
     let hit = |fragment: usize, cycle: usize| dense_xic[[fragment, cycle]] > 0.0;
-    let flank: Vec<usize> = (0..n_cycles)
-        .filter(|&cycle| cycle.abs_diff(apex) >= FLANK_MIN_DISTANCE)
-        .collect();
-    let chance: Vec<f64> = (0..n)
-        .map(|i| {
-            let hits = flank.iter().filter(|&&cycle| hit(i, cycle)).count();
-            (hits as f64 + CHANCE_PSEUDO_HITS) / (flank.len() as f64 + 2.0 * CHANCE_PSEUDO_HITS)
-        })
-        .collect();
+    let chance = flank_chance_rates(dense_xic, apex);
     let at_apex: Vec<bool> = (0..n).map(|i| hit(i, apex)).collect();
     let next_to_apex: Vec<bool> = (0..n)
         .map(|i| (apex > 0 && hit(i, apex - 1)) || (apex + 1 < n_cycles && hit(i, apex + 1)))
@@ -119,9 +111,26 @@ pub fn calculate_apex_coincidence_features(
     }
 }
 
+/// The chance rate of each fragment: the share of the cycles away from the apex in which it has signal.
+pub fn flank_chance_rates(dense_xic: &Array2<f32>, apex: usize) -> Vec<f64> {
+    let (n, n_cycles) = dense_xic.dim();
+    let flank: Vec<usize> = (0..n_cycles)
+        .filter(|&cycle| cycle.abs_diff(apex) >= FLANK_MIN_DISTANCE)
+        .collect();
+    (0..n)
+        .map(|i| {
+            let hits = flank
+                .iter()
+                .filter(|&&cycle| dense_xic[[i, cycle]] > 0.0)
+                .count();
+            (hits as f64 + CHANCE_PSEUDO_HITS) / (flank.len() as f64 + 2.0 * CHANCE_PSEUDO_HITS)
+        })
+        .collect()
+}
+
 /// Probability of at least `min_hits` hits among independent fragments with the hit probabilities `chance`
 /// (the upper tail of the Poisson binomial distribution).
-fn tail_probability(chance: &[f64], min_hits: usize) -> f64 {
+pub(crate) fn tail_probability(chance: &[f64], min_hits: usize) -> f64 {
     // distribution[k]: probability of k hits among the fragments seen so far
     let mut distribution = vec![0.0f64; chance.len() + 1];
     distribution[0] = 1.0;

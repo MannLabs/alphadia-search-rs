@@ -5,7 +5,11 @@ use std::time::Instant;
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::dense_xic_observation::DenseXICObservation;
 use crate::peak_group_scoring::apex_coincidence::{
-    calculate_apex_coincidence_features, cycle_range, ApexCoincidenceFeatures,
+    calculate_apex_coincidence_features, cycle_range, flank_chance_rates, ApexCoincidenceFeatures,
+};
+use crate::peak_group_scoring::apex_localization::{
+    calculate_apex_localization_features, ApexLocalizationFeatures, FragmentEvidence,
+    FIRST_WINDOW_DISTANCE, OFFSET_STEPS, PEPTIDE_MASS_SPACING, WINDOWS_PER_SIDE,
 };
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
@@ -43,6 +47,15 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
         Vec::new()
     };
 
+    let other_windows = if params
+        .feature_set
+        .has_block(FeatureBlockId::ApexLocalization)
+    {
+        other_windows(dia_data)
+    } else {
+        Vec::new()
+    };
+
     // Parallel iteration over candidates to score each one
     let scored: Vec<ScoredCandidate> = candidates
         .par_iter()
@@ -59,6 +72,7 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
                     params,
                     dia_data,
                     &peaks_per_cycle,
+                    &other_windows,
                     &precursor,
                     candidate,
                 )),
@@ -176,6 +190,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     params: &ScoringParameters,
     dia_data: &T,
     peaks_per_cycle: &[Vec<u32>],
+    other_windows: &[Vec<usize>],
     precursor: &Precursor,
     candidate: &Candidate,
 ) -> ScoredCandidate {
@@ -223,6 +238,10 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         (None, None)
     };
 
+    let apex_localization = feature_set
+        .has_block(FeatureBlockId::ApexLocalization)
+        .then(|| score_apex_localization(params, dia_data, other_windows, precursor, candidate));
+
     let feature = CandidateFeature {
         precursor_idx: candidate.precursor_idx,
         rank: candidate.rank,
@@ -230,6 +249,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         ion_coverage,
         library_agreement,
         apex_coincidence,
+        apex_localization,
     };
     ScoredCandidate {
         feature,
@@ -300,4 +320,93 @@ fn score_apex_coincidence<T: DIADataTrait>(
         matched_peaks,
     };
     (features, Some(scan))
+}
+
+/// For each observation, the observations whose isolation windows are `FIRST_WINDOW_DISTANCE` to
+/// `FIRST_WINDOW_DISTANCE + WINDOWS_PER_SIDE - 1` windows below or above its window, in the order of the windows'
+/// lower m/z. Observations without an isolation window (MS1) have none and are none.
+fn other_windows<T: DIADataTrait>(dia_data: &T) -> Vec<Vec<usize>> {
+    let observations = dia_data.quadrupole_observations();
+    let mut by_mz: Vec<usize> = (0..observations.len())
+        .filter(|&i| observations[i].isolation_window()[1] > 0.0)
+        .collect();
+    by_mz.sort_by(|&a, &b| {
+        observations[a].isolation_window()[0].total_cmp(&observations[b].isolation_window()[0])
+    });
+    let mut others = vec![Vec::new(); observations.len()];
+    for (position, &observation) in by_mz.iter().enumerate() {
+        for distance in FIRST_WINDOW_DISTANCE..FIRST_WINDOW_DISTANCE + WINDOWS_PER_SIDE {
+            if position >= distance {
+                others[observation].push(by_mz[position - distance]);
+            }
+            if position + distance < by_mz.len() {
+                others[observation].push(by_mz[position + distance]);
+            }
+        }
+    }
+    others
+}
+
+/// The apex-localization block reads the fragment XICs over the cycles of the apex-coincidence block for the cycle
+/// chance rates, and the apex cycle of other isolation windows and at shifted m/z for the other two chance rates.
+fn score_apex_localization<T: DIADataTrait>(
+    params: &ScoringParameters,
+    dia_data: &T,
+    other_windows: &[Vec<usize>],
+    precursor: &Precursor,
+    candidate: &Candidate,
+) -> ApexLocalizationFeatures {
+    let apex = candidate.cycle_center;
+    let (cycle_start, cycle_stop) = cycle_range(apex, dia_data.rt_index().rt.len());
+    let own = dia_data.get_valid_observations(precursor.mz);
+    if apex >= cycle_stop || own.is_empty() {
+        return ApexLocalizationFeatures::default();
+    }
+    let observation = DenseXICObservation::new(
+        dia_data,
+        precursor.mz,
+        cycle_start,
+        cycle_stop,
+        params.mass_tolerance,
+        &precursor.fragment_mz,
+    );
+    let xic = &observation.dense_xic;
+    let apex_column = apex - cycle_start;
+    let near_columns = apex_column.saturating_sub(1)..(apex_column + 2).min(xic.ncols());
+    let cycle_chance = flank_chance_rates(xic, apex_column);
+    let has_peak = |observation: usize, mz: f32| {
+        dia_data.quadrupole_observations()[observation]
+            .first_peak_in_cycle(dia_data.mz_index(), apex, params.mass_tolerance, mz)
+            .is_some()
+    };
+    let others = &other_windows[own[0]];
+
+    let evidence: Vec<FragmentEvidence> = precursor
+        .fragment_mz
+        .iter()
+        .enumerate()
+        .map(|(i, &mz)| {
+            let shift = PEPTIDE_MASS_SPACING / precursor.fragment_charge[i].max(1) as f32;
+            FragmentEvidence {
+                at_apex: xic[[i, apex_column]] > 0.0,
+                near_hits: near_columns
+                    .clone()
+                    .filter(|&column| xic[[i, column]] > 0.0)
+                    .count() as u32,
+                near_cycles: near_columns.len() as u32,
+                cycle_chance: cycle_chance[i],
+                window_hits: others.iter().filter(|&&other| has_peak(other, mz)).count() as u32,
+                windows: others.len() as u32,
+                offset_hits: OFFSET_STEPS
+                    .iter()
+                    .filter(|&&step| {
+                        own.iter()
+                            .any(|&observation| has_peak(observation, mz + step as f32 * shift))
+                    })
+                    .count() as u32,
+                offsets: OFFSET_STEPS.len() as u32,
+            }
+        })
+        .collect();
+    calculate_apex_localization_features(&evidence, &precursor.fragment_intensity)
 }

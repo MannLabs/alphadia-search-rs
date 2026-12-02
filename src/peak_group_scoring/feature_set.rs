@@ -4,6 +4,7 @@
 use pyo3::prelude::*;
 
 use crate::peak_group_scoring::apex_coincidence::ApexCoincidenceFeatures;
+use crate::peak_group_scoring::apex_localization::ApexLocalizationFeatures;
 use crate::peak_group_scoring::core::CoreFeatures;
 use crate::peak_group_scoring::feature_block::FeatureBlock;
 use crate::peak_group_scoring::ion_coverage::IonCoverageFeatures;
@@ -23,6 +24,7 @@ pub enum FeatureBlockId {
     IonCoverage,
     LibraryAgreement,
     ApexCoincidence,
+    ApexLocalization,
 }
 
 impl FeatureSet {
@@ -35,6 +37,7 @@ impl FeatureSet {
                 FeatureBlockId::IonCoverage,
                 FeatureBlockId::LibraryAgreement,
                 FeatureBlockId::ApexCoincidence,
+                FeatureBlockId::ApexLocalization,
             ],
         }
     }
@@ -58,6 +61,7 @@ impl FeatureBlockId {
             FeatureBlockId::IonCoverage => IonCoverageFeatures::NAMES,
             FeatureBlockId::LibraryAgreement => LibraryAgreementFeatures::NAMES,
             FeatureBlockId::ApexCoincidence => ApexCoincidenceFeatures::NAMES,
+            FeatureBlockId::ApexLocalization => ApexLocalizationFeatures::NAMES,
         }
     }
 }

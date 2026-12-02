@@ -7,6 +7,7 @@ use crate::SpecLibFlat;
 
 mod algorithm;
 pub mod apex_coincidence;
+pub mod apex_localization;
 pub mod core;
 pub mod feature_block;
 pub mod feature_set;

@@ -1457,6 +1457,7 @@ mod feature_sets {
         assert_eq!(apex.ion_coverage, None);
         assert_eq!(apex.library_agreement, None);
         assert_eq!(apex.apex_coincidence, None);
+        assert_eq!(apex.apex_localization, None);
         assert_eq!(apex.core.num_over_80, FRAGMENTS.len() as f32);
     }
 
@@ -1478,5 +1479,8 @@ mod feature_sets {
         assert!(apex_coincidence.scan_log_peaks > 0.0);
         assert!(apex_coincidence.scan_log_candidates >= 0.0);
         assert!(apex_coincidence.claim_rarity > 0.0);
+        let apex_localization = apex.apex_localization.unwrap();
+        assert!(apex_localization.joint_coincidence > 0.0);
+        assert!(apex_localization.presence_llr > 0.0);
     }
 }

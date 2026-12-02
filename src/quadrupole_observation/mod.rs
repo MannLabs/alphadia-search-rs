@@ -130,6 +130,10 @@ impl QuadrupoleObservation {
 
 // Implement the QuadrupoleObservationTrait for QuadrupoleObservation
 impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
+    fn isolation_window(&self) -> [f32; 2] {
+        self.isolation_window
+    }
+
     fn peaks_per_cycle(&self) -> Vec<u32> {
         let mut peaks = vec![0u32; self.num_cycles];
         for &cycle in &self.cycle_indices {

@@ -197,7 +197,6 @@ def run_candidate_scoring(ms_data, alphabase_speclib_flat, candidates_df):
             fwhm_mobility=-1.0,
             num_candidates=3,
             score_cutoff=0.0,
-        )
         ),
         peak_length=5,
         top_k_fragments_selection=12,
@@ -570,7 +569,6 @@ def run_peak_group_quantification(ms_data, spec_lib_flat, candidates_filtered_df
             fwhm_mobility=-1.0,
             num_candidates=3,
             score_cutoff=0.0,
-        )
         ),
         peak_length=5,
         top_k_fragments_selection=12,

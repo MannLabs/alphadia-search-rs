@@ -1,12 +1,15 @@
-use numpy::ndarray::Array1;
+use numpy::ndarray::{s, Array1, Array2};
 use rayon::prelude::*;
 use std::cmp::min;
 use std::time::Instant;
 
-use crate::candidate::{Candidate, CandidateCollection};
+use crate::candidate::{Candidate, CandidateCollection, SELECTION_EVIDENCE_NAMES};
 use crate::convolution::convolution;
 use crate::dense_xic_observation::DenseXICObservation;
 use crate::kernel::GaussianKernel;
+use crate::peak_group_scoring::apex_coincidence::{
+    calculate_apex_coincidence_features, cycle_range,
+};
 use crate::precursor::Precursor;
 use crate::score::axis_log_dot_product;
 use crate::traits::DIADataTrait;
@@ -88,6 +91,32 @@ pub(super) fn find_local_maxima(array: &Array1<f32>, offset: usize) -> (Vec<usiz
     }
 
     (indices, values)
+}
+
+/// The selection evidence of a candidate with its apex in column `apex` of the fragment traces `xic` that selection
+/// extracted over the retention time tolerance, in the order of `SELECTION_EVIDENCE_NAMES`.
+///
+/// The apex-coincidence features are those of the scoring block, on the traces of the fragments that selection uses.
+pub(super) fn selection_evidence(
+    xic: &Array2<f32>,
+    apex: usize,
+    library_intensity: &[f32],
+    abs_delta_rt: f32,
+) -> [f32; SELECTION_EVIDENCE_NAMES.len()] {
+    let (start, stop) = cycle_range(apex, xic.ncols());
+    let window = xic.slice(s![.., start..stop]).to_owned();
+    let features = calculate_apex_coincidence_features(&window, apex - start, library_intensity);
+    [
+        abs_delta_rt,
+        features.apex_coincidence,
+        features.apex_surprise,
+        features.apex_fraction,
+        features.apex_lib_share,
+        features.apex_lib_excess,
+        features.apex_num_persistent,
+        features.apex_num_near,
+        features.flank_hit_rate,
+    ]
 }
 
 /// Generic search function that works with any type implementing DIADataTrait
@@ -213,7 +242,13 @@ fn search_precursor_generic<T: DIADataTrait>(
             cycle_start_idx,
             cycle_center_idx,
             cycle_stop_idx,
-        );
+        )
+        .with_evidence(selection_evidence(
+            &dense_xic_obs.dense_xic,
+            cycle_center_idx - dense_xic_obs.cycle_start_idx,
+            &precursor.fragment_intensity,
+            (dia_data.rt_index().rt[cycle_center_idx] - precursor.rt).abs(),
+        ));
 
         candidates.push(candidate);
     }

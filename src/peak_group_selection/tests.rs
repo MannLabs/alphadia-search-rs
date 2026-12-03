@@ -1,6 +1,10 @@
-use super::algorithm::{add_rt_log_prior, candidate_cycle_limits, find_local_maxima};
+use super::algorithm::{
+    add_rt_log_prior, candidate_cycle_limits, find_local_maxima, selection_evidence,
+};
 use super::parameters::SelectionParameters;
+use crate::candidate::SELECTION_EVIDENCE_NAMES;
 use numpy::ndarray::arr1;
+use numpy::ndarray::Array2;
 use pyo3::types::{PyDict, PyDictMethods};
 use pyo3::Python;
 
@@ -181,4 +185,50 @@ fn test_rt_log_prior_moves_the_best_peak_towards_the_predicted_rt() {
 
     let (indices, _) = find_local_maxima(&score, 0);
     assert_eq!(indices[0], 5);
+}
+
+#[test]
+fn test_selection_evidence_reads_the_traces_around_the_apex() {
+    // given: 4 fragments over 40 cycles; three have signal in the apex cycle 30, one of them also next to it, and
+    // the fourth has signal far from the apex only
+    let mut xic = Array2::<f32>::zeros((4, 40));
+    xic[[0, 30]] = 10.0;
+    xic[[1, 30]] = 10.0;
+    xic[[1, 31]] = 5.0;
+    xic[[2, 30]] = 10.0;
+    xic[[3, 5]] = 10.0;
+    let library = [4.0f32, 3.0, 2.0, 1.0];
+
+    // when
+    let evidence = selection_evidence(&xic, 30, &library, 2.5);
+
+    // then
+    let value = |name: &str| {
+        evidence[SELECTION_EVIDENCE_NAMES
+            .iter()
+            .position(|n| *n == name)
+            .unwrap()]
+    };
+    assert_eq!(value("selection_abs_delta_rt"), 2.5);
+    assert_eq!(value("selection_apex_fraction"), 0.75);
+    assert!((value("selection_apex_lib_share") - 0.9).abs() < 1e-6);
+    assert_eq!(value("selection_apex_num_persistent"), 1.0);
+    assert_eq!(value("selection_apex_num_near"), 3.0);
+    assert!(value("selection_apex_coincidence") > 2.0);
+    // cycle 5 is outside the 10 cycles on each side of the apex, so no trace has signal away from the peak
+    assert!(value("selection_flank_hit_rate") < 0.05);
+}
+
+#[test]
+fn test_selection_evidence_at_the_first_cycle_is_finite() {
+    // given: an apex in the first cycle of the traces
+    let mut xic = Array2::<f32>::zeros((2, 15));
+    xic[[0, 0]] = 1.0;
+
+    // when
+    let evidence = selection_evidence(&xic, 0, &[1.0, 1.0], 0.0);
+
+    // then
+    assert!(evidence.iter().all(|value| value.is_finite()));
+    assert_eq!(evidence[3], 0.5);
 }

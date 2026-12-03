@@ -1,6 +1,23 @@
 use numpy::{ndarray::Array1, IntoPyArray};
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyDictMethods};
 use rayon::prelude::*;
+
+/// Names of the selection evidence of a candidate, in the order of `Candidate::evidence`.
+///
+/// The selection score scales with the intensity. The evidence does not: the distance of the apex to the library
+/// retention time, and the apex-coincidence features of the fragment traces that selection extracted.
+pub const SELECTION_EVIDENCE_NAMES: [&str; 9] = [
+    "selection_abs_delta_rt",
+    "selection_apex_coincidence",
+    "selection_apex_surprise",
+    "selection_apex_fraction",
+    "selection_apex_lib_share",
+    "selection_apex_lib_excess",
+    "selection_apex_num_persistent",
+    "selection_apex_num_near",
+    "selection_flank_hit_rate",
+];
 
 #[derive(Debug)]
 pub struct Candidate {
@@ -13,6 +30,8 @@ pub struct Candidate {
     pub cycle_center: usize,
     pub cycle_start: usize,
     pub cycle_stop: usize,
+    /// what candidate selection measured besides the score, see `SELECTION_EVIDENCE_NAMES`; zeros if not selected here
+    pub evidence: [f32; SELECTION_EVIDENCE_NAMES.len()],
 }
 
 impl Candidate {
@@ -34,7 +53,14 @@ impl Candidate {
             cycle_start,
             cycle_center,
             cycle_stop,
+            evidence: [0.0; SELECTION_EVIDENCE_NAMES.len()],
         }
+    }
+
+    /// The candidate with the evidence of candidate selection.
+    pub fn with_evidence(mut self, evidence: [f32; SELECTION_EVIDENCE_NAMES.len()]) -> Self {
+        self.evidence = evidence;
+        self
     }
 }
 
@@ -113,10 +139,21 @@ impl CandidateCollection {
                 cycle_center: cycle_center[i] as usize,
                 cycle_start: cycle_start[i] as usize,
                 cycle_stop: cycle_stop[i] as usize,
+                evidence: [0.0; SELECTION_EVIDENCE_NAMES.len()],
             });
         }
 
         Ok(Self { candidates })
+    }
+
+    /// The selection evidence of the candidates by name, each array in the order of `to_arrays`.
+    pub fn selection_evidence_arrays(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let dict = PyDict::new(py);
+        for (column, name) in SELECTION_EVIDENCE_NAMES.iter().enumerate() {
+            let values: Array1<f32> = self.candidates.iter().map(|c| c.evidence[column]).collect();
+            dict.set_item(*name, values.into_pyarray(py))?;
+        }
+        Ok(dict.into())
     }
 
     /// Convert the collection to separate arrays for all fields

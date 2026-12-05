@@ -265,3 +265,79 @@ fn test_memory_footprint() {
         + 3 * std::mem::size_of::<Vec<u32>>(); // 3 Vec overheads
     assert!(memory_bytes >= expected_min_size);
 }
+
+/// An observation with the peaks `(cycle, intensity)` of each m/z index.
+fn observation_with_peaks(peaks_per_mz_index: &[&[(u16, f32)]]) -> QuadrupoleObservation {
+    let num_peaks = peaks_per_mz_index.iter().map(|peaks| peaks.len()).sum();
+    let mut obs = QuadrupoleObservation::new_with_capacity(
+        [100.0, 150.0],
+        100,
+        peaks_per_mz_index.len(),
+        num_peaks,
+    );
+    for peaks in peaks_per_mz_index {
+        for &(cycle, intensity) in *peaks {
+            obs.add_peak_data(cycle, intensity);
+        }
+        obs.finalize_slice();
+    }
+    obs
+}
+
+#[test]
+fn test_for_each_peak_gives_the_peaks_of_the_mz_indices_and_cycles() {
+    // Given: three m/z indices with peaks before, in and after the cycles 10 to 20
+    let obs = observation_with_peaks(&[
+        &[(5, 1.0), (10, 2.0), (19, 3.0), (20, 4.0)],
+        &[],
+        &[(12, 5.0)],
+    ]);
+
+    // When: the peaks of the m/z indices 0 to 2 in the cycles 10 to 20 are read
+    let mut peaks = Vec::new();
+    obs.for_each_peak(0..3, 10, 20, |cycle, intensity, mz_idx| {
+        peaks.push((cycle, intensity, mz_idx))
+    });
+
+    // Then: each peak has its cycle from the first cycle, its intensity and its m/z index
+    assert_eq!(peaks, vec![(0, 2.0, 0), (9, 3.0, 0), (2, 5.0, 2)]);
+}
+
+#[test]
+fn test_for_each_peak_gives_all_peaks_of_one_cycle() {
+    // Given: an m/z index with two peaks in the first cycle of the range
+    let obs = observation_with_peaks(&[&[(9, 1.0), (10, 2.0), (10, 3.0), (11, 4.0)]]);
+
+    // When: the XIC of the cycles 10 to 12 is extracted
+    let mut xic = [0.0f32; 2];
+    obs.for_each_peak(0..1, 10, 12, |cycle, intensity, _| xic[cycle] += intensity);
+
+    // Then: the first cycle has the intensity of both peaks
+    assert_eq!(xic, [5.0, 4.0]);
+}
+
+#[test]
+fn test_for_each_peak_searches_many_peaks_of_one_mz_index() {
+    // Given: an m/z index with one peak in each of 100 cycles
+    let peaks: Vec<(u16, f32)> = (0..100).map(|cycle| (cycle, cycle as f32)).collect();
+    let obs = observation_with_peaks(&[&peaks]);
+
+    // When: the peaks of the cycles 60 to 63 are read
+    let mut intensities = Vec::new();
+    obs.for_each_peak(0..1, 60, 63, |_, intensity, _| intensities.push(intensity));
+
+    // Then: only the peaks of these cycles are given
+    assert_eq!(intensities, vec![60.0, 61.0, 62.0]);
+}
+
+#[test]
+fn test_prefetch_peaks_accepts_empty_and_full_ranges() {
+    // Given: an observation with an m/z index without peaks
+    let obs = observation_with_peaks(&[&[(1, 1.0)], &[], &[(2, 2.0)]]);
+
+    // When: ranges with and without peaks are prefetched
+    obs.prefetch_peaks(&[0..3, 1..2, 0..0]);
+
+    // Then: the observation is unchanged
+    assert_eq!(obs.intensities, vec![1.0, 2.0]);
+}

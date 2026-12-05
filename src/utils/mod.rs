@@ -2,9 +2,35 @@ use numpy::ndarray::{Array1, Array2};
 use numpy::PyUntypedArrayMethods;
 use pyo3::exceptions::PyTypeError;
 use pyo3::PyResult;
+use smallvec::SmallVec;
 
 #[cfg(test)]
 mod tests;
+
+/// Asks the CPU to load the memory of `value` into its cache. The call does not wait for the memory.
+///
+/// A lookup in a large array waits for memory. After a prefetch of several lookups, their waits overlap. The
+/// call does nothing on a CPU architecture without a prefetch instruction in stable Rust.
+#[inline(always)]
+pub fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch does not read or write memory, and SSE is part of x86_64.
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch(value as *const T as *const i8, _MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch does not read or write memory.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{address}]",
+            address = in(reg) value as *const T,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = value;
+}
 
 /// Raises `TypeError` unless `array` is C-contiguous.
 ///
@@ -140,7 +166,7 @@ pub fn calculate_median(values: &[f32]) -> f32 {
         return 0.0;
     }
 
-    let mut sorted_values = values.to_vec();
+    let mut sorted_values: SmallVec<[f32; 16]> = SmallVec::from_slice(values);
     sorted_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     let mid = sorted_values.len() / 2;

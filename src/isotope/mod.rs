@@ -10,6 +10,8 @@
 use crate::constants::{AVERAGINE_MPLUS1_RATIO_PER_DA, PPM, PROTON_MASS};
 use crate::precursor::Precursor;
 use crate::speclib_flat::PrecursorView;
+use crate::utils::prefetch;
+use smallvec::SmallVec;
 
 pub use crate::constants::ISOTOPE_SPACING;
 
@@ -33,6 +35,8 @@ const COLLIDING_ISOTOPE_PEAKS: IsotopeOffset = 3;
 /// The XICs of an ion cover M-1 to M+1, and the real peaks of the other ion are M0 to M+2. Thus the largest shift
 /// is the distance from M-1 to M+2, which is 3.
 const MAX_PAIR_ISOTOPE_SHIFT: IsotopeOffset = (COLLIDING_ISOTOPE_PEAKS - 1) - MMINUS1;
+/// Upper bound of the m/z distance between the M0 peak of an ion and its farthest isotope peak in the rules (Th)
+const MAX_ISOTOPE_PEAK_DISTANCE: f32 = COLLIDING_ISOTOPE_PEAKS as f32 * ISOTOPE_SPACING;
 /// Lower bound of the expected M+1 / M0 ratio, so that its logarithm stays finite.
 ///
 /// The bound is not a fitted value. Only ions below 2 Da have a smaller expected ratio, so the bound does not change
@@ -96,7 +100,18 @@ pub fn isotope_eligible_fragments<'a>(
     elution_group: impl IntoIterator<Item = PrecursorView<'a>>,
     mass_tolerance: f32,
 ) -> Vec<bool> {
-    let elution_group: Vec<PrecursorView> = elution_group.into_iter().collect();
+    let elution_group: SmallVec<[PrecursorView; 8]> = elution_group.into_iter().collect();
+    // The library ions of the precursors are at different places of the library columns.
+    for other in &elution_group {
+        if let Some(first) = other.fragment_number.first() {
+            prefetch(first);
+            prefetch(&other.fragment_intensity[0]);
+            prefetch(&other.fragment_type[0]);
+            prefetch(&other.fragment_charge[0]);
+            prefetch(&other.fragment_loss_type[0]);
+            prefetch(&other.fragment_mz_library[0]);
+        }
+    }
     let fragment_mz = &precursor.fragment_mz;
     let fragment_charge = &precursor.fragment_charge;
 
@@ -118,17 +133,26 @@ pub fn isotope_eligible_fragments<'a>(
         })
     };
 
+    // the M0, M+1 and M+2 peaks of every fragment
+    let real_peaks: SmallVec<[[f32; COLLIDING_ISOTOPE_PEAKS as usize]; 16]> = (0..fragment_mz
+        .len())
+        .map(|j| std::array::from_fn(|k| isotope_mz(fragment_mz[j], fragment_charge[j], k as i8)))
+        .collect();
     let collides_with_own_fragment = |i: usize| {
         let neighbours =
             [MPLUS1, MMINUS1].map(|offset| isotope_mz(fragment_mz[i], fragment_charge[i], offset));
-        (0..fragment_mz.len()).filter(|&j| j != i).any(|j| {
-            (0..COLLIDING_ISOTOPE_PEAKS).any(|k| {
-                let peak = isotope_mz(fragment_mz[j], fragment_charge[j], k);
-                neighbours
-                    .iter()
-                    .any(|&neighbour| windows_overlap(neighbour, peak, mass_tolerance))
+        // An isotope peak is less than MAX_ISOTOPE_PEAK_DISTANCE from its M0 peak, so farther fragments cannot collide.
+        let is_near =
+            |j: usize| (fragment_mz[j] - fragment_mz[i]).abs() < 2.0 * MAX_ISOTOPE_PEAK_DISTANCE;
+        (0..fragment_mz.len())
+            .filter(|&j| j != i && is_near(j))
+            .any(|j| {
+                real_peaks[j].iter().any(|&peak| {
+                    neighbours
+                        .iter()
+                        .any(|&neighbour| windows_overlap(neighbour, peak, mass_tolerance))
+                })
             })
-        })
     };
 
     (0..fragment_mz.len())

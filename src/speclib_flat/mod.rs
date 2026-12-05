@@ -506,103 +506,72 @@ pub fn filter_sort_fragments(
     filter_short_ions: bool,
     top_k_fragments: usize,
 ) -> FragmentData {
-    let mut fragment_data: Vec<(f32, f32, f32, u8, u8, u8, u8, u8, u8, usize)> = (0..fragment_mz
-        .len())
-        .map(|idx| {
-            (
-                fragment_mz[idx],
-                fragment_mz_library[idx],
-                fragment_intensity[idx],
-                fragment_cardinality[idx],
-                fragment_charge[idx],
-                fragment_loss_type[idx],
-                fragment_number[idx],
-                fragment_position[idx],
-                fragment_type[idx],
-                idx,
-            )
-        })
+    let selected = selected_fragments(
+        fragment_mz,
+        fragment_intensity,
+        fragment_number,
+        fragment_type,
+        non_zero,
+        filter_y1_ions,
+        filter_short_ions,
+        top_k_fragments,
+    );
+    (
+        gather(&selected, fragment_mz),
+        gather(&selected, fragment_mz_library),
+        gather(&selected, fragment_intensity),
+        gather(&selected, fragment_cardinality),
+        gather(&selected, fragment_charge),
+        gather(&selected, fragment_loss_type),
+        gather(&selected, fragment_number),
+        gather(&selected, fragment_position),
+        gather(&selected, fragment_type),
+    )
+}
+
+/// The positions of the fragments that `filter_sort_fragments` returns, in its order.
+#[allow(clippy::too_many_arguments)]
+fn selected_fragments(
+    fragment_mz: &[f32],
+    fragment_intensity: &[f32],
+    fragment_number: &[u8],
+    fragment_type: &[u8],
+    non_zero: bool,
+    filter_y1_ions: bool,
+    filter_short_ions: bool,
+    top_k_fragments: usize,
+) -> Vec<usize> {
+    let is_y1 =
+        |i: usize| fragment_type[i] == crate::constants::FragmentType::Y && fragment_number[i] == 1;
+    let mut selected: Vec<usize> = (0..fragment_mz.len())
+        .filter(|&i| !non_zero || fragment_intensity[i] > 0.0)
+        .filter(|&i| !filter_y1_ions || !is_y1(i))
+        .filter(|&i| !filter_short_ions || !is_short_ion(fragment_type[i], fragment_number[i]))
         .collect();
 
-    // Filter non-zero intensities if requested
-    if non_zero {
-        fragment_data.retain(|(_, _, intensity, _, _, _, _, _, _, _)| *intensity > 0.0);
-    }
-
-    // Filter out y1 ions if requested (fragment_type = Y (121) AND fragment_number = 1)
-    if filter_y1_ions {
-        fragment_data.retain(|(_, _, _, _, _, _, number, _, fragment_type, _)| {
-            !(*fragment_type == crate::constants::FragmentType::Y && *number == 1)
-        });
-    }
-
-    if filter_short_ions {
-        fragment_data.retain(|(_, _, _, _, _, _, number, _, fragment_type, _)| {
-            !is_short_ion(*fragment_type, *number)
-        });
-    }
-
     // Use partial sorting for top-k selection - much faster than full sort
-    let k = top_k_fragments.min(fragment_data.len());
-    if k < fragment_data.len() {
-        // Partial sort: only sort the k-th element and everything before it
-        fragment_data.select_nth_unstable_by(k, |a, b| {
-            b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+    let k = top_k_fragments.min(selected.len());
+    if k < selected.len() {
+        selected.select_nth_unstable_by(k, |&a, &b| {
+            fragment_intensity[b]
+                .partial_cmp(&fragment_intensity[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
-        fragment_data.truncate(k);
+        selected.truncate(k);
     }
     // Sort by fragment_mz in ascending order
-    fragment_data.sort_by(
-        |(a, _, _, _, _, _, _, _, _, _), (b, _, _, _, _, _, _, _, _, _)| {
-            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-        },
-    );
+    selected.sort_by(|&a, &b| {
+        fragment_mz[a]
+            .partial_cmp(&fragment_mz[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    selected
+}
 
-    let mut mz_vec = Vec::new();
-    let mut mz_library_vec = Vec::new();
-    let mut intensity_vec = Vec::new();
-    let mut cardinality_vec = Vec::new();
-    let mut charge_vec = Vec::new();
-    let mut loss_type_vec = Vec::new();
-    let mut number_vec = Vec::new();
-    let mut position_vec = Vec::new();
-    let mut type_vec = Vec::new();
-
-    for (
-        mz,
-        mz_library,
-        intensity,
-        cardinality,
-        charge,
-        loss_type,
-        number,
-        position,
-        frag_type,
-        _,
-    ) in fragment_data
-    {
-        mz_vec.push(mz);
-        mz_library_vec.push(mz_library);
-        intensity_vec.push(intensity);
-        cardinality_vec.push(cardinality);
-        charge_vec.push(charge);
-        loss_type_vec.push(loss_type);
-        number_vec.push(number);
-        position_vec.push(position);
-        type_vec.push(frag_type);
-    }
-
-    (
-        mz_vec,
-        mz_library_vec,
-        intensity_vec,
-        cardinality_vec,
-        charge_vec,
-        loss_type_vec,
-        number_vec,
-        position_vec,
-        type_vec,
-    )
+/// Sets `target` to `values[i]` for each `i` in `indices`. The memory of `target` is used again.
+fn gather_into<T: Copy>(indices: &[usize], values: &[T], target: &mut Vec<T>) {
+    target.clear();
+    target.extend(indices.iter().map(|&i| values[i]));
 }
 
 /// Returns `values[i]` for each `i` in `indices`.
@@ -936,53 +905,127 @@ impl SpecLibFlat {
         filter_short_ions: bool,
         top_k_fragments: usize,
     ) -> Precursor {
+        let mut precursor = Precursor::default();
+        self.fill_precursor_filtered(
+            index,
+            non_zero,
+            filter_y1_ions,
+            filter_short_ions,
+            top_k_fragments,
+            &mut precursor,
+        );
+        precursor
+    }
+
+    /// Sets `precursor` to the precursor that `get_precursor_filtered` returns. The memory of `precursor` is used
+    /// again, so that a search over many precursors does not get new memory for each one.
+    pub fn fill_precursor_filtered(
+        &self,
+        index: usize,
+        non_zero: bool,
+        filter_y1_ions: bool,
+        filter_short_ions: bool,
+        top_k_fragments: usize,
+        precursor: &mut Precursor,
+    ) {
         let data = &self.data;
         let row = self.rows[index];
         let range = self.fragment_range(index);
+        let fragment_mz = self.fragment_mz_of(index);
 
-        let (
+        let selected = selected_fragments(
             fragment_mz,
-            fragment_mz_library,
-            fragment_intensity,
-            fragment_cardinality,
-            fragment_charge,
-            fragment_loss_type,
-            fragment_number,
-            fragment_position,
-            fragment_type,
-        ) = filter_sort_fragments(
-            self.fragment_mz_of(index),
-            &data.fragment_mz_library[range.clone()],
             &data.fragment_intensity[range.clone()],
-            &data.fragment_cardinality[range.clone()],
-            &data.fragment_charge[range.clone()],
-            &data.fragment_loss_type[range.clone()],
             &data.fragment_number[range.clone()],
-            &data.fragment_position[range.clone()],
-            &data.fragment_type[range],
+            &data.fragment_type[range.clone()],
             non_zero,
             filter_y1_ions,
             filter_short_ions,
             top_k_fragments,
         );
 
-        Precursor {
-            precursor_idx: data.precursor_idx[row],
-            mz: self.precursor_mz[index],
-            mz_library: data.precursor_mz_library[row],
-            rt: self.precursor_rt[index],
-            rt_library: self.precursor_rt_library[index],
-            naa: data.precursor_naa[row],
-            fragment_mz,
-            fragment_mz_library,
-            fragment_intensity,
-            fragment_cardinality,
-            fragment_charge,
-            fragment_loss_type,
-            fragment_number,
-            fragment_position,
-            fragment_isotope: vec![MONOISOTOPIC; fragment_type.len()],
-            fragment_type,
+        precursor.precursor_idx = data.precursor_idx[row];
+        precursor.mz = self.precursor_mz[index];
+        precursor.mz_library = data.precursor_mz_library[row];
+        precursor.rt = self.precursor_rt[index];
+        precursor.rt_library = self.precursor_rt_library[index];
+        precursor.naa = data.precursor_naa[row];
+        gather_into(&selected, fragment_mz, &mut precursor.fragment_mz);
+        gather_into(
+            &selected,
+            &data.fragment_mz_library[range.clone()],
+            &mut precursor.fragment_mz_library,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_intensity[range.clone()],
+            &mut precursor.fragment_intensity,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_cardinality[range.clone()],
+            &mut precursor.fragment_cardinality,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_charge[range.clone()],
+            &mut precursor.fragment_charge,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_loss_type[range.clone()],
+            &mut precursor.fragment_loss_type,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_number[range.clone()],
+            &mut precursor.fragment_number,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_position[range.clone()],
+            &mut precursor.fragment_position,
+        );
+        gather_into(
+            &selected,
+            &data.fragment_type[range],
+            &mut precursor.fragment_type,
+        );
+        precursor.fragment_isotope.clear();
+        precursor
+            .fragment_isotope
+            .resize(selected.len(), MONOISOTOPIC);
+    }
+
+    /// Whether the precursor `precursor_idx` is in this view.
+    pub fn has_precursor(&self, precursor_idx: usize) -> bool {
+        self.position_of(precursor_idx).is_some()
+    }
+
+    /// Sets `precursor` to the precursor `precursor_idx` as `fill_precursor_filtered` does. Returns false and leaves
+    /// `precursor` as it is if the precursor is not in this view.
+    pub fn fill_precursor_by_idx_filtered(
+        &self,
+        precursor_idx: usize,
+        non_zero: bool,
+        filter_y1_ions: bool,
+        filter_short_ions: bool,
+        top_k_fragments: usize,
+        precursor: &mut Precursor,
+    ) -> bool {
+        match self.position_of(precursor_idx) {
+            Some(index) => {
+                self.fill_precursor_filtered(
+                    index,
+                    non_zero,
+                    filter_y1_ions,
+                    filter_short_ions,
+                    top_k_fragments,
+                    precursor,
+                );
+                true
+            }
+            None => false,
         }
     }
 

@@ -8,17 +8,16 @@
 //!    at its default) if the feature set has no such block.
 //! 2. The block's own file exposes `set_cross_candidate_fields`, which reads that field of all candidates and writes
 //!    the cross-candidate fields of the block.
-//! 3. `set_cross_candidate_features` calls these steps in block order and frees each input field after its step.
+//! 3. `set_cross_candidate_features` calls these steps in block order.
 //!    The inputs are only collected if `has_cross_candidate_blocks` is true.
 //!
 //! The inputs are held for every candidate at once, so they dominate the memory of scoring: keep them as small as
 //! possible (indices and a few numbers, never XICs).
 
-use rayon::prelude::*;
-
 use crate::peak_group_scoring::feature_set::{FeatureBlockId, FeatureSet};
 use crate::peak_group_scoring::features::CandidateFeature;
 use crate::peak_group_scoring::ion_coverage::{self, IonEvidence};
+use crate::peak_group_scoring::utils::FragmentValues;
 use crate::peak_group_scoring::window_share::{self, WindowShareEntry};
 
 /// What one candidate hands to the cross-candidate steps, one field per block. Held for all candidates at once, so
@@ -26,8 +25,8 @@ use crate::peak_group_scoring::window_share::{self, WindowShareEntry};
 #[derive(Debug, Default)]
 pub struct CrossCandidateInput {
     /// ion-coverage block: the fragment evidence for the noise model of `ion_fisher_lib` (about 12 bytes per
-    /// fragment), freed after its step
-    pub ion_evidence: Vec<IonEvidence>,
+    /// fragment)
+    pub ion_evidence: FragmentValues<IonEvidence>,
     /// window-share block: where the candidate's share is compared (12 bytes); unused (all 0) without the block
     pub window_share: WindowShareEntry,
 }
@@ -45,15 +44,12 @@ pub fn set_cross_candidate_features(
     feature_set: FeatureSet,
     top_k_fragments: usize,
     features: &mut [CandidateFeature],
-    mut inputs: Vec<CrossCandidateInput>,
+    inputs: Vec<CrossCandidateInput>,
 ) {
     debug_assert_eq!(features.len(), inputs.len());
 
     if feature_set.has_block(FeatureBlockId::IonCoverage) {
         ion_coverage::set_cross_candidate_fields(features, &inputs, top_k_fragments);
-        inputs
-            .par_iter_mut()
-            .for_each(|input| input.ion_evidence = Vec::new());
     }
 
     if feature_set.has_block(FeatureBlockId::WindowShare) {

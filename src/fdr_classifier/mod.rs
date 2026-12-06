@@ -5,8 +5,10 @@
 //! object, and a warm start gives the previous parameters back to the training. Computation runs
 //! on the rayon thread pool (`set_num_threads`) with the GIL released.
 
+mod linear;
 mod network;
 pub(crate) mod quantile;
+mod svm;
 #[cfg(test)]
 #[rustfmt::skip]
 mod sklearn_fixture;
@@ -171,4 +173,141 @@ pub fn fdr_mlp_predict<'py>(
         .detach(|| network::predict(values, n_rows, n_features, &hidden_layers, params))
         .map_err(PyValueError::new_err)?;
     Ok(logits.into_pyarray(py))
+}
+
+/// Fits a semi-supervised linear discriminant on the `fit_rows` of `x` (float32
+/// `[rows, features]`, usually quantile-transformed) with labels `y` (float32, 1 decoy, 0 target).
+///
+/// After the first fit, the discriminant is fit `iterations` more times on the decoys and the
+/// targets up to `confident_qval` of the previous fit (row-level q-value). A refit stops early if
+/// fewer than `min_confident_targets` targets are confident. Returns the float64 weights and the
+/// offset of the decoy score `x @ weights + offset` (a higher score is more decoy-like). Raises
+/// `ValueError` if a class has fewer than two rows.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    fit_rows,
+    iterations = 2,
+    confident_qval = 0.05,
+    min_confident_targets = 50,
+    ridge = 1e-3,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn fdr_linear_fit<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'py, f32>,
+    y: PyReadonlyArray1<'py, f32>,
+    fit_rows: PyReadonlyArray1<'py, i64>,
+    iterations: usize,
+    confident_qval: f64,
+    min_confident_targets: usize,
+    ridge: f64,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, f64)> {
+    let (values, n_rows, n_features) = matrix(&x, "x")?;
+    let labels = y.as_slice()?;
+    if labels.len() != n_rows {
+        return Err(PyValueError::new_err(format!(
+            "x has {n_rows} rows, y has {} labels",
+            labels.len()
+        )));
+    }
+    let rows: Vec<usize> = fit_rows
+        .as_slice()?
+        .iter()
+        .map(|&r| {
+            usize::try_from(r).map_err(|_| PyValueError::new_err("fit_rows must not be negative"))
+        })
+        .collect::<PyResult<_>>()?;
+    let config = linear::LinearConfig {
+        iterations,
+        confident_qval,
+        min_confident_targets,
+        ridge,
+    };
+    let (weights, offset) = py
+        .detach(|| linear::fit(values, n_features, labels, &rows, &config))
+        .map_err(PyValueError::new_err)?;
+    Ok((weights.into_pyarray(py), offset))
+}
+
+/// The decoy score `x @ weights + offset` (float32) of every row of `x`.
+#[pyfunction]
+#[pyo3(signature = (x, weights, offset))]
+pub fn fdr_linear_score<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'py, f32>,
+    weights: PyReadonlyArray1<'py, f64>,
+    offset: f64,
+) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    let (values, _, n_features) = matrix(&x, "x")?;
+    let weights = weights.as_slice()?;
+    if weights.len() != n_features {
+        return Err(PyValueError::new_err(format!(
+            "{} weights for {n_features} features",
+            weights.len()
+        )));
+    }
+    let scores = py.detach(|| linear::score(values, n_features, weights, offset));
+    Ok(scores.into_pyarray(py))
+}
+
+/// Fits a semi-supervised linear SVM on the `fit_rows` of `x` (float32 `[rows, features]`,
+/// usually quantile-transformed) with labels `y` (float32, 1 decoy, 0 target), as in Percolator.
+///
+/// The fit starts from the single feature and sign with the most targets up to `train_qval`.
+/// Each of the `iterations` then fits an L2-regularised squared-hinge SVM (penalty `c` per row)
+/// on the targets up to `train_qval` of the previous score (`fallback_qval` if fewer than
+/// `min_positives` pass) against all decoys. Returns the float64 weights and the offset of the
+/// decoy score `x @ weights + offset` (a higher score is more decoy-like). Raises `ValueError` if
+/// the fit rows have no targets or no decoys.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    fit_rows,
+    iterations = 3,
+    train_qval = 0.01,
+    fallback_qval = 0.05,
+    min_positives = 10,
+    c = 1.0,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn fdr_svm_fit<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'py, f32>,
+    y: PyReadonlyArray1<'py, f32>,
+    fit_rows: PyReadonlyArray1<'py, i64>,
+    iterations: usize,
+    train_qval: f64,
+    fallback_qval: f64,
+    min_positives: usize,
+    c: f64,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, f64)> {
+    let (values, n_rows, n_features) = matrix(&x, "x")?;
+    let labels = y.as_slice()?;
+    if labels.len() != n_rows {
+        return Err(PyValueError::new_err(format!(
+            "x has {n_rows} rows, y has {} labels",
+            labels.len()
+        )));
+    }
+    let rows: Vec<usize> = fit_rows
+        .as_slice()?
+        .iter()
+        .map(|&r| {
+            usize::try_from(r).map_err(|_| PyValueError::new_err("fit_rows must not be negative"))
+        })
+        .collect::<PyResult<_>>()?;
+    let config = svm::SvmConfig {
+        iterations,
+        train_qval,
+        fallback_qval,
+        min_positives,
+        c,
+    };
+    let (weights, offset) = py
+        .detach(|| svm::fit(values, n_features, labels, &rows, &config))
+        .map_err(PyValueError::new_err)?;
+    Ok((weights.into_pyarray(py), offset))
 }

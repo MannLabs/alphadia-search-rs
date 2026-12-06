@@ -8,7 +8,6 @@
 mod linear;
 mod network;
 pub(crate) mod quantile;
-mod svm;
 #[cfg(test)]
 #[rustfmt::skip]
 mod sklearn_fixture;
@@ -250,64 +249,4 @@ pub fn fdr_linear_score<'py>(
     }
     let scores = py.detach(|| linear::score(values, n_features, weights, offset));
     Ok(scores.into_pyarray(py))
-}
-
-/// Fits a semi-supervised linear SVM on the `fit_rows` of `x` (float32 `[rows, features]`,
-/// usually quantile-transformed) with labels `y` (float32, 1 decoy, 0 target), as in Percolator.
-///
-/// The fit starts from the single feature and sign with the most targets up to `train_qval`.
-/// Each of the `iterations` then fits an L2-regularised squared-hinge SVM (penalty `c` per row)
-/// on the targets up to `train_qval` of the previous score (`fallback_qval` if fewer than
-/// `min_positives` pass) against all decoys. Returns the float64 weights and the offset of the
-/// decoy score `x @ weights + offset` (a higher score is more decoy-like). Raises `ValueError` if
-/// the fit rows have no targets or no decoys.
-#[pyfunction]
-#[pyo3(signature = (
-    x,
-    y,
-    fit_rows,
-    iterations = 3,
-    train_qval = 0.01,
-    fallback_qval = 0.05,
-    min_positives = 10,
-    c = 1.0,
-))]
-#[allow(clippy::too_many_arguments)]
-pub fn fdr_svm_fit<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f32>,
-    y: PyReadonlyArray1<'py, f32>,
-    fit_rows: PyReadonlyArray1<'py, i64>,
-    iterations: usize,
-    train_qval: f64,
-    fallback_qval: f64,
-    min_positives: usize,
-    c: f64,
-) -> PyResult<(Bound<'py, PyArray1<f64>>, f64)> {
-    let (values, n_rows, n_features) = matrix(&x, "x")?;
-    let labels = y.as_slice()?;
-    if labels.len() != n_rows {
-        return Err(PyValueError::new_err(format!(
-            "x has {n_rows} rows, y has {} labels",
-            labels.len()
-        )));
-    }
-    let rows: Vec<usize> = fit_rows
-        .as_slice()?
-        .iter()
-        .map(|&r| {
-            usize::try_from(r).map_err(|_| PyValueError::new_err("fit_rows must not be negative"))
-        })
-        .collect::<PyResult<_>>()?;
-    let config = svm::SvmConfig {
-        iterations,
-        train_qval,
-        fallback_qval,
-        min_positives,
-        c,
-    };
-    let (weights, offset) = py
-        .detach(|| svm::fit(values, n_features, labels, &rows, &config))
-        .map_err(PyValueError::new_err)?;
-    Ok((weights.into_pyarray(py), offset))
 }

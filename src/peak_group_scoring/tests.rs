@@ -1663,6 +1663,8 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
         ms1_apex: None,
         ms1: None,
         detection: Some(Default::default()),
+        apex_coincidence: None,
+        scan_context: None,
     };
     let mut features = vec![candidate(), candidate()];
     let inputs = vec![
@@ -1685,6 +1687,49 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
     assert_close(low.apex_window_signal_frac, 0.1);
     assert_close(low.apex_window_signal_frac_rank, 0.0);
     assert_close(high.apex_window_signal_frac_rank, 1.0);
+}
+
+#[test]
+fn test_set_cross_candidate_features_sets_the_whole_scan_context_block() {
+    use super::cross_candidate::{set_cross_candidate_features, CrossCandidateInput};
+    use super::feature_set::FeatureSet;
+    use super::features::CandidateFeature;
+    use super::ion_coverage::IonCoverageFeatures;
+    // Given: two candidates in the same apex scan and one in another window group of the same cycle
+    let candidate = || CandidateFeature {
+        precursor_idx: 0,
+        rank: 0,
+        core: Default::default(),
+        ion_coverage: Some(IonCoverageFeatures::default()),
+        library_agreement: None,
+        window_share: None,
+        fragment_isotope: None,
+        ms1: None,
+        detection: None,
+        ms1_apex: None,
+        apex_coincidence: None,
+        scan_context: None,
+    };
+    let mut features = vec![candidate(), candidate(), candidate()];
+    let inputs = [(1, 5), (1, 5), (2, 5)]
+        .into_iter()
+        .map(|(window_group, apex_cycle)| CrossCandidateInput {
+            window_share: window_share_entry(window_group, apex_cycle, 0.1),
+            ..Default::default()
+        })
+        .collect();
+
+    // When: the cross-candidate features are set
+    set_cross_candidate_features(FeatureSet::Full, 12, &mut features, inputs);
+
+    // Then: every candidate has the block, with the count of its own scan
+    let scan_log_candidates: Vec<f32> = features
+        .iter()
+        .map(|feature| feature.scan_context.unwrap().scan_log_candidates)
+        .collect();
+    assert_close(scan_log_candidates[0], 2.0f32.log10());
+    assert_close(scan_log_candidates[1], 2.0f32.log10());
+    assert_close(scan_log_candidates[2], 0.0);
 }
 
 #[cfg(test)]
@@ -1728,6 +1773,8 @@ fn test_set_cross_candidate_features_fills_the_faint_terms_from_the_evidence() {
             shadow_lib_share: 0.25,
             ..Default::default()
         }),
+        apex_coincidence: None,
+        scan_context: None,
     };
     let evidence = [detection_evidence(1000.0), detection_evidence(0.0)];
     let mut features = vec![candidate(), candidate()];
@@ -2022,6 +2069,8 @@ pub(crate) mod feature_sets {
         assert_eq!(apex.library_agreement, None);
         assert_eq!(apex.window_share, None);
         assert_eq!(apex.fragment_isotope, None);
+        assert_eq!(apex.apex_coincidence, None);
+        assert_eq!(apex.scan_context, None);
         assert_eq!(apex.core.num_over_80, FRAGMENTS.len() as f32);
     }
 
@@ -2038,6 +2087,10 @@ pub(crate) mod feature_sets {
         assert!(ion_coverage.lib_share_over_50 > 0.99);
         assert!(ion_coverage.ion_fisher_lib > 0.0);
         assert!(library_agreement.ent_sim > 0.99);
+        assert!(apex.apex_coincidence.unwrap().apex_lib_excess > 0.0);
+        // the two candidates have different apex cycles, so each is alone in its apex scan
+        assert_eq!(apex.scan_context.unwrap().scan_log_candidates, 0.0);
+        assert!(apex.scan_context.unwrap().claim_rarity > 0.0);
     }
 
     #[test]
@@ -2187,6 +2240,84 @@ pub(crate) mod feature_sets {
 
         // Then: the summed traces add nothing to the decoy
         assert_eq!(full.core, calibration.core);
+    }
+
+    #[test]
+    fn test_the_context_cycles_leave_the_xics_of_the_candidate_unchanged() {
+        use crate::isotope::isotope_eligible_fragments;
+        use crate::peak_group_scoring::observation::PeakGroupObservation;
+
+        // Given: a candidate in a run with isotope peaks, and a context range wider than the candidate on both sides
+        let run = dia_data_with_isotopes();
+        let lib = library();
+        let params = ScoringParameters::new();
+        let precursor = lib
+            .get_precursor_by_idx_filtered(0, true, true, false, params.top_k_fragments)
+            .unwrap();
+        let eligible = isotope_eligible_fragments(
+            &precursor,
+            lib.elution_group_members(0),
+            params.mass_tolerance,
+        );
+        let candidate = Candidate::new(0, 0, 1.0, APEX_CYCLE - 3, APEX_CYCLE, APEX_CYCLE + 3);
+        let observe = |(start, stop), context_cycles| {
+            PeakGroupObservation::extract(
+                &run,
+                &precursor,
+                &candidate,
+                params.mass_tolerance,
+                Some(&eligible),
+                start,
+                stop,
+                context_cycles,
+            )
+            .0
+        };
+
+        // When: the candidate is observed with and without the context range
+        let without_context = observe((candidate.cycle_start, candidate.cycle_stop), None);
+        let (context_start, context_stop) = (candidate.cycle_start - 5, candidate.cycle_stop + 5);
+        let with_context = observe(
+            (context_start, context_stop),
+            Some((context_start, context_stop)),
+        );
+
+        // Then: the candidate's XICs are the same, and the context XICs hold them at the candidate's cycles
+        assert_eq!(with_context.dense_xic, without_context.dense_xic);
+        assert_eq!(with_context.dense_mz, without_context.dense_mz);
+        assert_eq!(with_context.correlations, without_context.correlations);
+        let (with_isotopes, without_isotopes) = (
+            with_context.isotope_xics.unwrap(),
+            without_context.isotope_xics.unwrap(),
+        );
+        assert_eq!(with_isotopes.mplus1, without_isotopes.mplus1);
+        assert_eq!(with_isotopes.mminus1, without_isotopes.mminus1);
+        let context = with_context.context_xic.unwrap();
+        assert_eq!(context.dense_xic.ncols(), context_stop - context_start);
+        let first = candidate.cycle_start - context_start;
+        let last = candidate.cycle_stop - context_start;
+        assert_eq!(
+            context.dense_xic.slice(numpy::ndarray::s![.., first..last]),
+            without_context.dense_xic
+        );
+    }
+
+    #[test]
+    fn test_apex_coincidence_counts_the_mplus1_signal_of_the_fragments() {
+        // Given: a run in which the fragments have signal in their M+1 peaks only
+        let mplus1_only: Vec<(f32, f32)> = FRAGMENTS
+            .iter()
+            .map(|&(mz, intensity)| (mz + ISOTOPE_SPACING, intensity))
+            .collect();
+        let run = dia_data_from_spectrum(&mplus1_only);
+
+        // When: the candidates are scored with the full feature set
+        let full = score_run(&run, FeatureSet::Full);
+
+        // Then: the fragments have signal in the apex cycle, as in the fragment XICs of the other blocks
+        let apex = full.iter().find(|f| f.rank == 0).unwrap();
+        assert!(apex.core.num_over_80 > 0.0);
+        assert!(apex.apex_coincidence.unwrap().apex_lib_excess > 0.5);
     }
 
     #[test]
@@ -2601,6 +2732,8 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         ms1_apex: None,
         ms1: None,
         detection: Some(Default::default()),
+        apex_coincidence: None,
+        scan_context: None,
     };
     let evidence = vec![
         vec![fragment(90, true, true), fragment(0, false, false)],
@@ -2614,6 +2747,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
             ion_evidence: ion_evidence.clone(),
             window_share: window_share_entry(1, 0, 0.0),
             detection: detection_evidence(0.0),
+            ..Default::default()
         })
         .collect();
 

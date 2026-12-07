@@ -6,6 +6,7 @@ use crate::peak_group_scoring::features::CandidateFeatureCollection;
 use crate::SpecLibFlat;
 
 mod algorithm;
+pub mod apex_coincidence;
 pub mod core;
 pub mod cross_candidate;
 pub mod detection;
@@ -18,6 +19,7 @@ pub mod library_agreement;
 pub mod ms1;
 pub mod observation;
 pub mod parameters;
+pub mod scan_context;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod utils;

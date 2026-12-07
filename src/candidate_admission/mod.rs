@@ -30,7 +30,7 @@ pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 
 const ADMISSION_SHARE_VARIABLE: &str = "ADMISSION_SHARE";
 /// The share that is admitted when the variable is not set. None: as many as are above the score cutoff.
-const FIXED_ADMISSION_SHARE: Option<f64> = None;
+const FIXED_ADMISSION_SHARE: Option<f64> = Some(0.0025);
 
 /// The fitted rule that says which candidates are admitted to scoring.
 pub struct AdmissionRule {

@@ -28,6 +28,10 @@ pub use evidence_weight::{fold_of, Example};
 /// minimum weight. More precursors make both more precise, and more candidates are held until the rule is fitted.
 pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 
+const ADMISSION_SHARE_VARIABLE: &str = "ADMISSION_SHARE";
+/// The share that is admitted when the variable is not set. None: as many as are above the score cutoff.
+const FIXED_ADMISSION_SHARE: Option<f64> = None;
+
 /// The fitted rule that says which candidates are admitted to scoring.
 pub struct AdmissionRule {
     evidence_weight: EvidenceWeight,
@@ -53,10 +57,18 @@ impl AdmissionRule {
         let representative: Vec<usize> = (0..sample.len())
             .filter(|&i| is_representative[i])
             .collect();
-        let num_above_cutoff = representative
-            .iter()
-            .filter(|&&i| sample[i].score > score_cutoff)
-            .count();
+        // Research switch: admit a fixed share of the representative candidates, whatever the score cutoff is.
+        let fixed_share = std::env::var(ADMISSION_SHARE_VARIABLE)
+            .ok()
+            .map(|share| share.parse().expect("ADMISSION_SHARE is a number"))
+            .or(FIXED_ADMISSION_SHARE);
+        let num_above_cutoff = match fixed_share {
+            Some(share) => (share * representative.len() as f64).round() as usize,
+            None => representative
+                .iter()
+                .filter(|&&i| sample[i].score > score_cutoff)
+                .count(),
+        };
         let mut weights: Vec<f64> = representative
             .iter()
             .map(|&i| evidence_weight.of(&sample[i], folds[i]))

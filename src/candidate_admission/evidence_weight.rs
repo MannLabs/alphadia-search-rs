@@ -3,6 +3,7 @@
 
 use super::logistic_regression::LogisticRegression;
 use crate::candidate::{Candidate, SelectionEvidence};
+use std::sync::LazyLock;
 
 /// The elution groups are split into this many folds. A candidate is weighed by a regression that was fitted
 /// without its fold.
@@ -11,6 +12,14 @@ pub const NUM_FOLDS: usize = 2;
 const MIN_EXAMPLES_PER_CLASS: usize = 50;
 /// The selection score and the selection evidence
 const NUM_FEATURES: usize = 1 + SelectionEvidence::NUM_VALUES;
+
+/// The last values of the evidence, which the research switch leaves out of the weight
+const NUM_NEW_VALUES: usize = 4;
+const WITHOUT_NEW_EVIDENCE_DEFAULT: bool = false;
+/// Research switch: weigh the candidates without the new values of the evidence.
+static WITHOUT_NEW_EVIDENCE: LazyLock<bool> = LazyLock::new(|| {
+    WITHOUT_NEW_EVIDENCE_DEFAULT || std::env::var("ADMISSION_WITHOUT_NEW_EVIDENCE").is_ok()
+});
 
 /// What the regressions learn from a candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +89,9 @@ fn features(candidate: &Candidate) -> [f64; NUM_FEATURES] {
         .zip(candidate.selection_evidence.values())
     {
         *feature = value as f64;
+    }
+    if *WITHOUT_NEW_EVIDENCE {
+        features[NUM_FEATURES - NUM_NEW_VALUES..].fill(0.0);
     }
     features
 }

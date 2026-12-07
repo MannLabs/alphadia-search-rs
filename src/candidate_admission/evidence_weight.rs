@@ -15,7 +15,7 @@ const NUM_FEATURES: usize = 1 + SelectionEvidence::NUM_VALUES;
 
 /// The last values of the evidence, which the research switch leaves out of the weight
 const NUM_NEW_VALUES: usize = 4;
-const WITHOUT_NEW_EVIDENCE_DEFAULT: bool = false;
+const WITHOUT_NEW_EVIDENCE_DEFAULT: bool = true;
 /// Research switch: weigh the candidates without the new values of the evidence.
 static WITHOUT_NEW_EVIDENCE: LazyLock<bool> = LazyLock::new(|| {
     WITHOUT_NEW_EVIDENCE_DEFAULT || std::env::var("ADMISSION_WITHOUT_NEW_EVIDENCE").is_ok()

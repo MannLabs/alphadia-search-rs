@@ -246,7 +246,7 @@ fn test_selection_evidence_reads_the_traces_around_the_apex() {
     let library_intensities = [4.0f32, 3.0, 2.0, 1.0];
 
     // when
-    let evidence = selection_evidence(&fragment_xics, 30, &library_intensities, 2.5);
+    let evidence = selection_evidence(&fragment_xics, 30, &library_intensities, 2.5, &[], 0.0);
 
     // then
     let apex_coincidence = evidence.apex_coincidence;
@@ -267,7 +267,7 @@ fn test_selection_evidence_at_the_first_cycle_is_finite() {
     fragment_xics[[0, 0]] = 1.0;
 
     // when
-    let evidence = selection_evidence(&fragment_xics, 0, &[1.0, 1.0], 0.0);
+    let evidence = selection_evidence(&fragment_xics, 0, &[1.0, 1.0], 0.0, &[], 0.0);
 
     // then
     assert!(evidence.values().iter().all(|value| value.is_finite()));

@@ -102,6 +102,59 @@ pub fn calculate_apex_coincidence_features(
     }
 }
 
+/// How far the apex intensities of the fragments with signal are from the library pattern: the sum of squares of
+/// ln(apex intensity / library intensity) around its mean. 0 with fewer than two such fragments.
+///
+/// The fragments of a real peak differ from the library by one common factor, so the sum is small. Chance hits
+/// have unrelated intensities.
+pub fn library_ratio_sum_of_squares(
+    dense_xic: &Array2<f32>,
+    apex: usize,
+    library_intensities: &[f32],
+) -> f32 {
+    let log_ratios: Vec<f64> = (0..dense_xic.nrows())
+        .filter(|&i| dense_xic[[i, apex]] > 0.0 && library_intensities[i] > 0.0)
+        .map(|i| (dense_xic[[i, apex]] as f64).ln() - (library_intensities[i] as f64).ln())
+        .collect();
+    if log_ratios.len() < 2 {
+        return 0.0;
+    }
+    let mean = log_ratios.iter().sum::<f64>() / log_ratios.len() as f64;
+    log_ratios
+        .iter()
+        .map(|ratio| (ratio - mean).powi(2))
+        .sum::<f64>() as f32
+}
+
+/// How rarely the flank cycles of the fragments reach their apex intensity: the library-share weighted sum of
+/// -ln((1 + flank cycles with at least the apex intensity) / (1 + flank cycles)) over the fragments with signal in
+/// the apex cycle.
+///
+/// On a trace with signal in most cycles a hit in the apex cycle says nothing, but an apex intensity above every
+/// flank cycle still does.
+pub fn intensity_surprise(
+    dense_xic: &Array2<f32>,
+    apex: usize,
+    library_intensities: &[f32],
+) -> f32 {
+    let (n, n_cycles) = dense_xic.dim();
+    let flank: Vec<usize> = (0..n_cycles)
+        .filter(|&cycle| cycle.abs_diff(apex) >= FLANK_MIN_DISTANCE)
+        .collect();
+    let library: Vec<f64> = library_intensities.iter().map(|&x| x as f64).collect();
+    let library_share = shares(&library);
+    (0..n)
+        .filter(|&i| dense_xic[[i, apex]] > 0.0)
+        .map(|i| {
+            let reached = flank
+                .iter()
+                .filter(|&&cycle| dense_xic[[i, cycle]] >= dense_xic[[i, apex]])
+                .count();
+            -library_share[i] * ((1.0 + reached as f64) / (1.0 + flank.len() as f64)).ln()
+        })
+        .sum::<f64>() as f32
+}
+
 /// Probability of at least `min_hits` hits among independent fragments with the hit probabilities `chance`
 /// (the upper tail of the Poisson binomial distribution).
 fn tail_probability(chance: &[f64], min_hits: usize) -> f64 {
@@ -203,6 +256,60 @@ mod tests {
         assert!(features.apex_coincidence.abs() < 1e-6);
         assert_eq!(features.apex_fraction, 0.0);
         assert!(features.values().iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn test_library_ratio_sum_of_squares_is_zero_for_the_library_pattern_at_any_scale() {
+        // given: fragments 0 to 2 follow the library times 50, fragment 3 has no signal
+        let (mut scaled, apex) = empty_xic(4);
+        let library = [4.0f32, 2.0, 1.0, 1.0];
+        for i in 0..3 {
+            scaled[[i, apex]] = 50.0 * library[i];
+        }
+        let mut distorted = scaled.clone();
+        distorted[[0, apex]] *= std::f32::consts::E;
+
+        // when / then: one fragment off by a factor e gives (2/3)^2 + 2 (1/3)^2 = 2/3
+        assert!(library_ratio_sum_of_squares(&scaled, apex, &library).abs() < 1e-6);
+        assert!(
+            (library_ratio_sum_of_squares(&distorted, apex, &library) - 2.0 / 3.0).abs() < 1e-5
+        );
+    }
+
+    #[test]
+    fn test_library_ratio_sum_of_squares_is_zero_with_fewer_than_two_apex_fragments() {
+        // given
+        let (mut xic, apex) = empty_xic(3);
+        xic[[0, apex]] = 7.0;
+
+        // when / then
+        assert_eq!(
+            library_ratio_sum_of_squares(&xic, apex, &[1.0, 2.0, 3.0]),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_intensity_surprise_counts_the_flank_cycles_that_reach_the_apex_intensity() {
+        // given: fragment 0 above all of its flank, fragment 1 reached by every flank cycle, fragment 2 no signal
+        let (mut xic, apex) = empty_xic(3);
+        xic[[0, apex]] = 10.0;
+        xic[[1, apex]] = 10.0;
+        let flank: Vec<usize> = (0..2 * HALF_WIDTH + 1)
+            .filter(|c| c.abs_diff(apex) >= FLANK_MIN_DISTANCE)
+            .collect();
+        for &cycle in &flank {
+            xic[[0, cycle]] = 1.0;
+            xic[[1, cycle]] = 20.0;
+        }
+        let library = [2.0f32, 1.0, 1.0];
+
+        // when
+        let surprise = intensity_surprise(&xic, apex, &library);
+
+        // then: only fragment 0 (library share 0.5) contributes, with ln(1 + flank cycles)
+        let expected = 0.5 * (1.0 + flank.len() as f64).ln();
+        assert!((surprise as f64 - expected).abs() < 1e-6);
     }
 
     #[test]

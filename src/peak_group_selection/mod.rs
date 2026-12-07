@@ -2,6 +2,8 @@ use pyo3::prelude::*;
 
 use crate::candidate::CandidateCollection;
 use crate::dia_data::DIAData;
+use crate::peak_group_scoring::window_share::cycle_intensity_sums;
+use crate::traits::DIADataTrait;
 use crate::SpecLibFlat;
 
 mod algorithm;
@@ -33,17 +35,23 @@ impl PeakGroupSelection {
         lib: &SpecLibFlat,
         identified_precursor_idx: Option<Vec<usize>>,
     ) -> CandidateCollection {
+        let cycle_intensities: Vec<Vec<f32>> = dia_data
+            .quadrupole_observations()
+            .iter()
+            .map(cycle_intensity_sums)
+            .collect();
         match (self.params.score_cutoff, identified_precursor_idx) {
             (Some(score_cutoff), Some(identified_precursor_idx)) => {
                 algorithm::search_with_admission_generic(
                     &self.params,
                     dia_data,
                     lib,
+                    &cycle_intensities,
                     score_cutoff,
                     &identified_precursor_idx,
                 )
             }
-            _ => algorithm::search_generic(&self.params, dia_data, lib),
+            _ => algorithm::search_generic(&self.params, dia_data, lib, &cycle_intensities),
         }
     }
 }

@@ -22,6 +22,7 @@ fn candidate(precursor_idx: usize, score: f32, has_evidence: bool) -> Candidate 
             apex_fraction: apex_fraction + 0.01 * (precursor_idx % 10) as f32,
             ..Default::default()
         },
+        ..Default::default()
     })
 }
 

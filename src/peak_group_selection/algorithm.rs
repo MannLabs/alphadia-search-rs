@@ -8,9 +8,11 @@ use crate::candidate::{Candidate, CandidateCollection, SelectionEvidence};
 use crate::candidate_admission::{fold_of, AdmissionRule, Example, NUM_REPRESENTATIVE_PRECURSORS};
 use crate::convolution::convolution;
 use crate::dense_xic_observation::DenseXICObservation;
+use crate::isotope::{isotope_mz, MPLUS1};
 use crate::kernel::GaussianKernel;
 use crate::peak_group_scoring::apex_coincidence::{
-    calculate_apex_coincidence_features, cycle_range,
+    calculate_apex_coincidence_features, cycle_range, intensity_surprise,
+    library_ratio_sum_of_squares,
 };
 use crate::score::axis_log_dot_product;
 use crate::traits::DIADataTrait;
@@ -98,22 +100,39 @@ pub(super) fn find_local_maxima(array: &Array1<f32>, offset: usize) -> (Vec<usiz
 ///
 /// `fragment_xics` holds the traces (fragments x cycles) that selection extracted over the retention time
 /// tolerance. `library_intensities` holds one value per fragment, and `abs_delta_rt` is the distance in seconds of
-/// the apex to the retention time of the precursor.
+/// the apex to the retention time of the precursor. `mplus1_apex` holds the intensity at the M+1 m/z of each
+/// fragment in the apex cycle, and `window_intensity` the summed MS2 intensity of the isolation windows of the
+/// precursor in the apex cycle.
 pub(super) fn selection_evidence(
     fragment_xics: &Array2<f32>,
     apex: usize,
     library_intensities: &[f32],
     abs_delta_rt: f32,
+    mplus1_apex: &[f32],
+    window_intensity: f32,
 ) -> SelectionEvidence {
     let (start, stop) = cycle_range(apex, fragment_xics.ncols());
     let xics_around_apex = fragment_xics.slice(s![.., start..stop]).to_owned();
+    let apex_around = apex - start;
     SelectionEvidence {
         abs_delta_rt,
         apex_coincidence: calculate_apex_coincidence_features(
             &xics_around_apex,
-            apex - start,
+            apex_around,
             library_intensities,
         ),
+        library_ratio_ss: library_ratio_sum_of_squares(
+            &xics_around_apex,
+            apex_around,
+            library_intensities,
+        ),
+        log_window_intensity: window_intensity.ln_1p(),
+        num_mplus1_only: mplus1_apex
+            .iter()
+            .enumerate()
+            .filter(|&(i, &mplus1)| mplus1 > 0.0 && fragment_xics[[i, apex]] <= 0.0)
+            .count() as f32,
+        intensity_surprise: intensity_surprise(&xics_around_apex, apex_around, library_intensities),
     }
 }
 
@@ -163,12 +182,20 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     lib: &SpecLibFlat,
+    cycle_intensities: &[Vec<f32>],
 ) -> CandidateCollection {
     let admission = match params.score_cutoff {
         Some(score_cutoff) => Admission::ScoreAbove(score_cutoff),
         None => Admission::All,
     };
-    search_all_precursors(params, dia_data, lib, &admission, &Preselected::default())
+    search_all_precursors(
+        params,
+        dia_data,
+        lib,
+        cycle_intensities,
+        &admission,
+        &Preselected::default(),
+    )
 }
 
 /// Selects the candidates of all precursors and keeps about as many as have a score above `score_cutoff`: those
@@ -185,6 +212,7 @@ pub(super) fn search_with_admission_generic<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     lib: &SpecLibFlat,
+    cycle_intensities: &[Vec<f32>],
     score_cutoff: f32,
     identified_precursor_idx: &[usize],
 ) -> CandidateCollection {
@@ -202,9 +230,17 @@ pub(super) fn search_with_admission_generic<T: DIADataTrait + Sync>(
         .into_par_iter()
         .filter(|&index| is_at_stride(index) || identified.contains(&index))
         .flat_map_iter(|index| {
-            search_precursor(params, dia_data, &kernel, lib, index, &Admission::All)
-                .into_iter()
-                .map(move |candidate| (index, candidate))
+            search_precursor(
+                params,
+                dia_data,
+                &kernel,
+                lib,
+                cycle_intensities,
+                index,
+                &Admission::All,
+            )
+            .into_iter()
+            .map(move |candidate| (index, candidate))
         })
         .unzip();
     let sample = Preselected {
@@ -249,7 +285,14 @@ pub(super) fn search_with_admission_generic<T: DIADataTrait + Sync>(
         Some(rule) => Admission::ByEvidence(rule),
         None => Admission::ScoreAbove(score_cutoff),
     };
-    search_all_precursors(params, dia_data, lib, &admission, &sample)
+    search_all_precursors(
+        params,
+        dia_data,
+        lib,
+        cycle_intensities,
+        &admission,
+        &sample,
+    )
 }
 
 /// The kernel that the fragment traces are convolved with.
@@ -269,6 +312,7 @@ fn search_all_precursors<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     lib: &SpecLibFlat,
+    cycle_intensities: &[Vec<f32>],
     admission: &Admission,
     preselected: &Preselected,
 ) -> CandidateCollection {
@@ -279,7 +323,15 @@ fn search_all_precursors<T: DIADataTrait + Sync>(
         .flat_map_iter(|index| {
             let found_before = preselected.candidates_of(index);
             if found_before.is_empty() {
-                return search_precursor(params, dia_data, &kernel, lib, index, admission);
+                return search_precursor(
+                    params,
+                    dia_data,
+                    &kernel,
+                    lib,
+                    cycle_intensities,
+                    index,
+                    admission,
+                );
             }
             let fold = fold_of(lib.elution_group_idx(index));
             found_before
@@ -304,6 +356,7 @@ fn search_precursor<T: DIADataTrait>(
     dia_data: &T,
     kernel: &GaussianKernel,
     lib: &SpecLibFlat,
+    cycle_intensities: &[Vec<f32>],
     index: usize,
     admission: &Admission,
 ) -> Vec<Candidate> {
@@ -354,6 +407,12 @@ fn search_precursor<T: DIADataTrait>(
     // Take top maxima (they're already sorted by value in descending order)
     let max_count = std::cmp::min(params.candidate_count, local_maxima_indices.len());
     let fold = fold_of(lib.elution_group_idx(index));
+    let mplus1_mz: Vec<f32> = precursor
+        .fragment_mz
+        .iter()
+        .zip(&precursor.fragment_charge)
+        .map(|(&mz, &charge)| isotope_mz(mz, charge, MPLUS1))
+        .collect();
 
     let mut candidates = Vec::new();
 
@@ -374,6 +433,19 @@ fn search_precursor<T: DIADataTrait>(
             dia_data.rt_index().len(),
         );
 
+        let mplus1_apex = DenseXICObservation::new(
+            dia_data,
+            precursor.mz,
+            cycle_center_idx,
+            cycle_center_idx + 1,
+            params.mass_tolerance,
+            &mplus1_mz,
+        );
+        let window_intensity: f32 = dense_xic_obs
+            .contributing_obs_indices
+            .iter()
+            .filter_map(|&observation| cycle_intensities.get(observation)?.get(cycle_center_idx))
+            .sum();
         let candidate = Candidate::new(
             precursor.precursor_idx,
             i,
@@ -387,6 +459,8 @@ fn search_precursor<T: DIADataTrait>(
             cycle_center_idx - dense_xic_obs.cycle_start_idx,
             &precursor.fragment_intensity,
             (dia_data.rt_index().rt[cycle_center_idx] - precursor.rt).abs(),
+            mplus1_apex.dense_xic.column(0).as_slice().unwrap_or(&[]),
+            window_intensity,
         ));
 
         // The evidence weight does not follow the score order: a later candidate can be admitted when an

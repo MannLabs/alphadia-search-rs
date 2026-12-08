@@ -1,5 +1,5 @@
 use super::evidence_weight::EvidenceWeight;
-use super::{fold_of, AdmissionRule, Example};
+use super::{fold_of, AdmissionRule, Example, CANDIDATES_PER_IDENTIFICATION, EVIDENCE_FDR};
 use crate::candidate::{Candidate, SelectionEvidence};
 use crate::peak_group_scoring::apex_coincidence::ApexCoincidenceFeatures;
 
@@ -8,8 +8,6 @@ const NUM_PRECURSORS: usize = 400;
 const INTENSE: f32 = 100.0;
 /// Selection score of a candidate with weak fragments
 const WEAK: f32 = 10.0;
-/// A score cutoff that the intense candidates are above and the weak candidates are not
-const SCORE_CUTOFF: f32 = (WEAK + INTENSE) / 2.0;
 
 /// A candidate with the best selection score of its precursor. A candidate with `has_evidence` has signal of its
 /// fragments in the apex cycle, a candidate without has none.
@@ -98,62 +96,75 @@ fn test_evidence_weight_needs_examples_of_both_classes() {
     assert!(EvidenceWeight::fit(&sample, &without_identified, &folds).is_none());
 }
 
+/// Number of precursors without signal that are added to the sample, half of them targets and half decoys
+const NUM_WITHOUT_SIGNAL: usize = 20_000;
+
+/// `sample_with_examples`, and after it precursors without evidence that are targets and decoys in turn: the bulk
+/// of a library, of which nothing can be identified.
+fn sample_with_bulk() -> (Vec<Candidate>, Vec<Example>, Vec<usize>) {
+    let (mut sample, mut examples, mut folds) = sample_with_examples();
+    for i in 0..NUM_WITHOUT_SIGNAL {
+        let precursor_idx = NUM_PRECURSORS + i;
+        // a target and the decoy after it have the same score and evidence
+        sample.push(candidate(NUM_PRECURSORS + i / 2, WEAK, false));
+        sample[precursor_idx].precursor_idx = precursor_idx;
+        examples.push(if i % 2 == 0 {
+            Example::Unlabelled
+        } else {
+            Example::Decoy
+        });
+        folds.push(fold_of(i / 2));
+    }
+    (sample, examples, folds)
+}
+
+fn num_admitted(rule: &AdmissionRule, sample: &[Candidate], folds: &[usize], of: &[bool]) -> usize {
+    (0..sample.len())
+        .filter(|&i| of[i] && rule.admits(&sample[i], folds[i]))
+        .count()
+}
+
 #[test]
-fn test_rule_admits_as_many_as_are_above_the_cutoff_and_chooses_by_evidence() {
-    // given: half of the sample is above the score cutoff
-    let (sample, examples, folds) = sample_with_examples();
-    let is_representative = vec![true; NUM_PRECURSORS];
+fn test_rule_admits_the_candidates_with_evidence_and_a_number_of_the_others() {
+    // given: 200 targets with evidence, half of them weak, in a bulk of precursors without signal
+    let (sample, examples, folds) = sample_with_bulk();
+    let is_representative = vec![true; sample.len()];
+    let num_with_evidence = NUM_PRECURSORS / 2;
 
     // when
-    let rule =
-        AdmissionRule::fit(&sample, &examples, &folds, &is_representative, SCORE_CUTOFF).unwrap();
+    let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative).unwrap();
 
-    // then: the rule admits all targets, the weak ones too, and no decoy
-    for (candidate, &fold) in sample.iter().zip(&folds) {
-        assert_eq!(
-            rule.admits(candidate, fold),
-            is_target(candidate.precursor_idx)
-        );
-    }
+    // then: every target with evidence is admitted, whatever its score
+    assert!((0..NUM_PRECURSORS)
+        .filter(|&i| is_target(sample[i].precursor_idx))
+        .all(|i| rule.admits(&sample[i], folds[i])));
+    // and the number of admitted candidates follows the targets with evidence, which the evidence weight
+    // identifies. A few targets of the bulk are counted with them until the decoys reach the allowed share.
+    let admitted = num_admitted(&rule, &sample, &folds, &is_representative);
+    let max_identified = (num_with_evidence as f64 * (1.0 + 2.0 * EVIDENCE_FDR)) as usize;
+    assert!(admitted >= CANDIDATES_PER_IDENTIFICATION * num_with_evidence);
+    assert!(admitted <= CANDIDATES_PER_IDENTIFICATION * max_identified);
 }
 
 #[test]
 fn test_rule_counts_only_the_representative_candidates() {
-    // given: the identified targets were added to the sample as examples. Of the representative candidates,
-    // which are the other targets and the decoys, the intense decoys are above the score cutoff: a third.
-    let (sample, examples, folds) = sample_with_examples();
+    // given: the identified targets were added to the sample as examples. The representative candidates are the
+    // other 100 targets with evidence and the precursors without.
+    let (sample, examples, folds) = sample_with_bulk();
     let is_representative: Vec<bool> = examples
         .iter()
         .map(|&example| example != Example::Identified)
         .collect();
+    let num_with_evidence = NUM_PRECURSORS / 4;
 
     // when
-    let rule =
-        AdmissionRule::fit(&sample, &examples, &folds, &is_representative, SCORE_CUTOFF).unwrap();
+    let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative).unwrap();
 
-    // then: a third of the representative candidates is admitted, and they are the weak targets
-    for i in (0..NUM_PRECURSORS).filter(|&i| is_representative[i]) {
-        assert_eq!(
-            rule.admits(&sample[i], folds[i]),
-            is_target(sample[i].precursor_idx)
-        );
-    }
-}
-
-#[test]
-fn test_rule_admits_nothing_when_no_candidate_is_above_the_cutoff() {
-    // given
-    let (sample, examples, folds) = sample_with_examples();
-    let is_representative = vec![true; NUM_PRECURSORS];
-
-    // when
-    let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative, INTENSE).unwrap();
-
-    // then
-    assert!(sample
-        .iter()
-        .zip(&folds)
-        .all(|(candidate, &fold)| !rule.admits(candidate, fold)));
+    // then: the number of admitted representative candidates follows the representative targets with evidence
+    let admitted = num_admitted(&rule, &sample, &folds, &is_representative);
+    let max_identified = (num_with_evidence as f64 * (1.0 + 2.0 * EVIDENCE_FDR)) as usize;
+    assert!(admitted >= CANDIDATES_PER_IDENTIFICATION * num_with_evidence);
+    assert!(admitted <= CANDIDATES_PER_IDENTIFICATION * max_identified);
 }
 
 #[test]
@@ -164,7 +175,7 @@ fn test_rule_needs_examples() {
     let is_representative = vec![true; NUM_PRECURSORS];
 
     // when
-    let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative, SCORE_CUTOFF);
+    let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative);
 
     // then
     assert!(rule.is_none());

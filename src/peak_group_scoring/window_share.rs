@@ -67,11 +67,37 @@ pub fn window_share_entry(
     cycle_intensities: &[Vec<f32>],
     window_group: u32,
 ) -> WindowShareEntry {
+    let weights: Vec<(usize, f32)> = quadrupole_observation_indices
+        .iter()
+        .map(|&idx| (idx, 1.0))
+        .collect();
+    window_share_entry_weighted(
+        dense_xic,
+        median_profile,
+        cycle_start,
+        cycle_center,
+        &weights,
+        cycle_intensities,
+        window_group,
+    )
+}
+
+/// Like `window_share_entry`, with a weight per quadrupole observation: the window intensity is the weighted sum,
+/// with the weights that made the fragment XICs out of the XICs of these observations.
+pub fn window_share_entry_weighted(
+    dense_xic: &Array2<f32>,
+    median_profile: &[f32],
+    cycle_start: usize,
+    cycle_center: usize,
+    observation_weights: &[(usize, f32)],
+    cycle_intensities: &[Vec<f32>],
+    window_group: u32,
+) -> WindowShareEntry {
     let apex = apex_column(median_profile, cycle_center.saturating_sub(cycle_start));
     let apex_cycle = cycle_start + apex;
-    let window_intensity: f32 = quadrupole_observation_indices
+    let window_intensity: f32 = observation_weights
         .iter()
-        .filter_map(|&idx| cycle_intensities.get(idx)?.get(apex_cycle))
+        .filter_map(|&(idx, weight)| Some(weight * cycle_intensities.get(idx)?.get(apex_cycle)?))
         .sum();
     WindowShareEntry {
         window_group,

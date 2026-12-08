@@ -16,11 +16,11 @@ pub struct QuantificationParameters {
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
 
-    /// Whether a fragment row holds the signal of all isolation windows that isolate a part of the precursor
-    /// isotope peaks, not only the signal of the window of the monoisotopic precursor peak. Requires
+    /// Whether a fragment row holds the signal of all isolation windows that record a part of the precursor, not
+    /// only the signal of the window of the monoisotopic precursor peak (see `crate::isolation`). Requires
     /// `fragment_isotopes`.
     #[pyo3(get, set)]
-    pub isotope_windows: bool,
+    pub isolation_windows: bool,
 }
 
 #[pymethods]
@@ -34,7 +34,7 @@ impl QuantificationParameters {
             // very large number to capture them all by default
             top_k_fragments: 10000,
             fragment_isotopes: true,
-            isotope_windows: false,
+            isolation_windows: false,
         }
     }
 
@@ -48,8 +48,8 @@ impl QuantificationParameters {
         if let Some(value) = config.get_item("fragment_isotopes")? {
             self.fragment_isotopes = value.extract::<bool>()?;
         }
-        if let Some(value) = config.get_item("isotope_windows")? {
-            self.isotope_windows = value.extract::<bool>()?;
+        if let Some(value) = config.get_item("isolation_windows")? {
+            self.isolation_windows = value.extract::<bool>()?;
         }
         Ok(())
     }

@@ -4,7 +4,8 @@ use numpy::ndarray::{Array2, Axis};
 
 use crate::candidate::Candidate;
 use crate::dense_xic_observation::XicExtractor;
-use crate::isotope::{isotope_mz, IsotopeOffset, MMINUS1, MPLUS1};
+use crate::isolation::{matched_filter, IsolatedPrecursor, OWN_WINDOW};
+use crate::isotope::{isotope_mz, IsotopeOffset, MMINUS1, MONOISOTOPIC, MPLUS1};
 use crate::peak_group_scoring::fragment_isotope::counts_for_isotope_features;
 use crate::peak_group_scoring::utils::{
     correlation_axis_0, filter_non_zero, median_axis_0, normalize_profiles,
@@ -25,6 +26,8 @@ pub struct IsotopeXics {
     pub monoisotopic: Array2<f32>,
     /// monoisotopic intensity per fragment, summed over the candidate's cycles
     pub monoisotopic_intensities: Vec<f32>,
+    /// expected M+1 / M0 ratio per fragment in the scans of the XICs; None: the ratio of the fragment alone
+    pub mplus1_ratio: Option<Vec<f32>>,
 }
 
 pub struct PeakGroupObservation {
@@ -50,6 +53,9 @@ pub struct PeakGroupObservation {
     /// the quadrupole observations the XICs were extracted from: all whose isolation window contains the precursor
     /// m/z, so more than one where isolation windows overlap
     pub quadrupole_observation_indices: Vec<usize>,
+    /// with the isolation: the weight of each quadrupole observation in the summed fragment XICs (see
+    /// `IsolatedPrecursor::observation_weights`), for the window share
+    pub observation_weights: Option<Vec<(usize, f32)>>,
 }
 
 impl PeakGroupObservation {
@@ -64,6 +70,28 @@ impl PeakGroupObservation {
         candidate: &Candidate,
         mass_tolerance: f32,
         isotope_eligible: Option<&[bool]>,
+    ) -> Self {
+        Self::with_isolation(
+            dia_data,
+            precursor,
+            candidate,
+            mass_tolerance,
+            isotope_eligible,
+            None,
+        )
+    }
+
+    /// Like `new`. With `isolation`, each fragment XIC is the matched-filter estimate over all isolation windows and
+    /// isotope peaks of the fragment (see `crate::isolation`), in units of the monoisotopic signal of the fully
+    /// transmitted precursor, so that it compares directly with the library intensity. The isotope features still
+    /// read the XICs of the own window, with the expected M+1 ratio of the own window.
+    pub fn with_isolation<T: DIADataTrait>(
+        dia_data: &T,
+        precursor: &Precursor,
+        candidate: &Candidate,
+        mass_tolerance: f32,
+        isotope_eligible: Option<&[bool]>,
+        isolation: Option<&IsolatedPrecursor>,
     ) -> Self {
         let extractor = XicExtractor::new(
             dia_data,
@@ -81,17 +109,32 @@ impl PeakGroupObservation {
             precursor.fragment_mz.iter().copied().enumerate(),
         );
 
-        let (dense_xic, isotopes) = match isotope_eligible {
-            None => (monoisotopic, None),
-            Some(eligible) => {
-                let mut mplus1 = Array2::zeros(shape);
-                extractor.fill_rows(&mut mplus1, isotope_rows(precursor, eligible, MPLUS1));
-                (
-                    &monoisotopic + &mplus1,
-                    Some((monoisotopic, mplus1, eligible.to_vec())),
-                )
-            }
+        let mplus1 = isotope_eligible.map(|eligible| {
+            let mut mplus1 = Array2::zeros(shape);
+            extractor.fill_rows(&mut mplus1, isotope_rows(precursor, eligible, MPLUS1));
+            mplus1
+        });
+        // with the isolation: one matched-filter estimate per fragment over all windows and isotope peaks
+        let isolated = isolation.map(|isolation| {
+            isolated_xic(
+                dia_data,
+                precursor,
+                candidate,
+                mass_tolerance,
+                isolation,
+                isotope_eligible,
+                (extractor.obs_indices(), &monoisotopic, mplus1.as_ref()),
+            )
+        });
+        let (dense_xic, observation_weights, monoisotopic) = match (isolated, &mplus1) {
+            (Some((estimate, weights)), _) => (estimate, Some(weights), Some(monoisotopic)),
+            (None, Some(mplus1)) => (&monoisotopic + mplus1, None, Some(monoisotopic)),
+            (None, None) => (monoisotopic, None, None),
         };
+        let isotopes = isotope_eligible
+            .zip(mplus1)
+            .zip(monoisotopic)
+            .map(|((eligible, mplus1), monoisotopic)| (monoisotopic, mplus1, eligible.to_vec()));
 
         let normalized_xic = normalize_profiles(&dense_xic, 1);
         let filtered_xic = filter_non_zero(&normalized_xic);
@@ -122,6 +165,16 @@ impl PeakGroupObservation {
                 mminus1,
                 monoisotopic,
                 monoisotopic_intensities,
+                mplus1_ratio: isolation.map(|isolation| {
+                    (0..precursor.fragment_mz.len())
+                        .map(|i| {
+                            isolation.own_window_mplus1_ratio(
+                                precursor.fragment_mz[i],
+                                precursor.fragment_charge[i],
+                            )
+                        })
+                        .collect()
+                }),
             }
         });
 
@@ -136,6 +189,7 @@ impl PeakGroupObservation {
             matched_mask,
             isotope_xics,
             quadrupole_observation_indices: extractor.into_obs_indices(),
+            observation_weights,
         }
     }
 
@@ -145,6 +199,51 @@ impl PeakGroupObservation {
             .as_ref()
             .map_or(&self.dense_xic, |isotopes| &isotopes.monoisotopic)
     }
+}
+
+/// The matched-filter estimate of each fragment over the isolation windows and isotope peaks (see
+/// `crate::isolation`), and the weight of each quadrupole observation in it. `own_window` holds the observations
+/// and the monoisotopic and M+1 XICs already extracted for the candidate; if the observations are those of the own
+/// window, its rows are not extracted again.
+fn isolated_xic<T: DIADataTrait>(
+    dia_data: &T,
+    precursor: &Precursor,
+    candidate: &Candidate,
+    mass_tolerance: f32,
+    isolation: &IsolatedPrecursor,
+    isotope_eligible: Option<&[bool]>,
+    own_window: (&[usize], &Array2<f32>, Option<&Array2<f32>>),
+) -> (Array2<f32>, Vec<(usize, f32)>) {
+    let (obs_indices, monoisotopic, mplus1) = own_window;
+    let (eligible, max_isotope) = isotope_eligible.map_or((&[][..], MONOISOTOPIC), |e| (e, MPLUS1));
+    let rows = isolation.signal_rows(precursor, eligible, max_isotope);
+    let mut xic = Array2::zeros((rows.len(), monoisotopic.ncols()));
+    let own_extracted = obs_indices == isolation.windows[OWN_WINDOW].obs_indices;
+    if own_extracted {
+        for (index, row) in rows.iter().enumerate() {
+            let source = match (row.window, row.isotope) {
+                (OWN_WINDOW, MONOISOTOPIC) => Some(monoisotopic),
+                (OWN_WINDOW, _) => mplus1,
+                _ => None,
+            };
+            if let Some(source) = source {
+                xic.row_mut(index).assign(&source.row(row.fragment));
+            }
+        }
+    }
+    isolation.fill_xics(
+        dia_data,
+        precursor,
+        &rows,
+        (candidate.cycle_start, candidate.cycle_stop),
+        mass_tolerance,
+        &mut xic,
+        None,
+        |window| !(own_extracted && window == OWN_WINDOW),
+    );
+    let (_, estimate, _) = matched_filter(&rows, &xic, None, |row| row.fragment, true);
+    let weights = isolation.observation_weights(&rows, precursor.fragment_mz.len());
+    (estimate, weights)
 }
 
 /// The (row, m/z) pairs of the isotope peak `offset` of the fragments that `rows` marks.

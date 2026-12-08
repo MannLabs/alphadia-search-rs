@@ -127,11 +127,14 @@ pub fn calculate_fragment_isotope_features(
 
         let mplus1_observed = mplus1_intensities[i];
         let mplus1_ratio_error = if mplus1_observed > 0.0 {
-            ((mplus1_observed / observed)
-                / expected_mplus1_ratio(fragment_mz[i], fragment_charge[i]))
-            .ln()
-            .abs()
-            .min(MAX_LOG_RATIO_ERROR)
+            let expected = isotopes.mplus1_ratio.as_ref().map_or_else(
+                || expected_mplus1_ratio(fragment_mz[i], fragment_charge[i]),
+                |ratio| ratio[i],
+            );
+            ((mplus1_observed / observed) / expected)
+                .ln()
+                .abs()
+                .min(MAX_LOG_RATIO_ERROR)
         } else {
             MAX_LOG_RATIO_ERROR
         };

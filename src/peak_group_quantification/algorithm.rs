@@ -16,7 +16,7 @@ use numpy::ndarray::Axis;
 
 use super::isotope_windows;
 use super::QuantificationParameters;
-use crate::isolation::IsolatedPrecursor;
+use crate::isolation::{IsolationWindows, Transmission};
 
 pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     params: &QuantificationParameters,
@@ -25,6 +25,9 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     candidates: &CandidateCollection,
 ) -> SpecLibFlatQuantified {
     let start_time = Instant::now();
+    let isolation_windows = params
+        .isolation_windows
+        .then(|| IsolationWindows::new(dia_data));
 
     let quantified_precursors: Vec<PrecursorQuantified> = candidates
         .par_iter()
@@ -45,15 +48,15 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
                         lib.elution_group_members(precursor.precursor_idx),
                         params.tolerance_ppm,
                     );
-                    if params.isotope_windows {
-                        // None if the precursor charge is unknown: then only the own window is quantified
-                        if let Some(isolation) =
-                            IsolatedPrecursor::new(dia_data, precursor.mz, precursor.charge)
-                        {
-                            return isotope_windows::quantify(
-                                params, dia_data, &precursor, &eligible, &isolation, candidate,
-                            );
-                        }
+                    // None without the parameter or if the precursor charge is unknown: then only the own window
+                    // is quantified
+                    let isolation = isolation_windows.as_ref().and_then(|windows| {
+                        windows.isolate(precursor.mz, precursor.charge, &Transmission::default())
+                    });
+                    if let Some(isolation) = isolation {
+                        return isotope_windows::quantify(
+                            params, dia_data, &precursor, &eligible, &isolation, candidate,
+                        );
                     }
                     quantify_precursor(
                         params,

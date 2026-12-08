@@ -1,11 +1,11 @@
 //! Quantification of a candidate over the isolation windows that hold its fragment signal (see `crate::isolation`).
 
-use numpy::ndarray::{Array2, Axis};
+use numpy::ndarray::Axis;
 
 use super::QuantificationParameters;
 use crate::candidate::Candidate;
-use crate::isolation::{IsolatedPrecursor, SignalRow, OWN_WINDOW};
-use crate::isotope::{isotope_mz, IsotopeOffset, MONOISOTOPIC, MPLUS1};
+use crate::isolation::{matched_filter, IsolatedPrecursor, SignalRow, OWN_WINDOW};
+use crate::isotope::{isotope_mz, MONOISOTOPIC, MPLUS1};
 use crate::peak_group_scoring::utils::{
     correlation_axis_0, filter_non_zero, median_axis_0, normalize_profiles,
 };
@@ -14,19 +14,15 @@ use crate::precursor_quantified::PrecursorQuantified;
 use crate::traits::DIADataTrait;
 use crate::utils::calculate_fragment_mz_and_errors;
 
-/// Smallest expected signal of a (window, fragment, isotope peak) that is added to a fragment row, relative to the
-/// monoisotopic signal of the fragment of the fully isolated precursor.
-///
-/// A window without signal of the precursor holds signal of other precursors of about 2 % of the monoisotopic
-/// fragment signal. Windows with less expected signal than the threshold add more of that signal than they add
-/// precision, which compresses fold changes.
-const MIN_EXPECTED_SIGNAL: f64 = 0.2;
-
 /// Quantifies one candidate with one row for the M0 peak of each fragment and one for the M+1 peak of each
-/// isotope-eligible fragment, like `quantify_precursor`. The XIC of a row is the sum over the isolation windows with
-/// an expected signal of at least `MIN_EXPECTED_SIGNAL` for the row. The library intensity of a row is the library
-/// intensity of its fragment times the summed expected signal, so that the library pattern of the precursor
-/// predicts all rows.
+/// isotope-eligible fragment, like `quantify_precursor`, over all isolation windows that record a part of the
+/// precursor.
+///
+/// The XIC of a row is the matched-filter estimate over the windows (see `crate::isolation::matched_filter`), times
+/// the summed expected signal of the windows. This keeps the row on the scale of the observed signal: with one
+/// window that transmits the whole precursor, it is the XIC of that window. The library intensity of a row is the
+/// library intensity of its fragment times the same sum, so that the library pattern predicts all rows. The
+/// variance model of the precursor quantities reads both on this scale.
 ///
 /// The correlation of every row is against the median profile of the monoisotopic rows.
 pub(super) fn quantify<T: DIADataTrait>(
@@ -45,8 +41,7 @@ pub(super) fn quantify<T: DIADataTrait>(
     if cycle_stop == cycle_start || cycle_center < cycle_start || cycle_center >= cycle_stop {
         return None;
     }
-    let window_rows =
-        isolation.signal_rows(precursor, isotope_eligible, MPLUS1, MIN_EXPECTED_SIGNAL);
+    let window_rows = isolation.signal_rows(precursor, isotope_eligible, MPLUS1);
     let (window_xic, window_mz) = isolation.extract(
         dia_data,
         precursor,
@@ -55,7 +50,28 @@ pub(super) fn quantify<T: DIADataTrait>(
         cycle_stop,
         params.tolerance_ppm,
     );
-    let (rows, xic, mz) = sum_over_windows(&window_rows, &window_xic, &window_mz);
+    let (keys, mut xic, Some(mz)) = matched_filter(
+        &window_rows,
+        &window_xic,
+        Some(&window_mz),
+        |row| (row.isotope, row.fragment),
+        false,
+    ) else {
+        unreachable!("the matched filter returns the m/z if it gets the m/z")
+    };
+    let rows: Vec<SignalRow> = keys
+        .into_iter()
+        .enumerate()
+        .map(|(index, ((isotope, fragment), total))| {
+            xic.row_mut(index).mapv_inplace(|v| v * total as f32);
+            SignalRow {
+                window: OWN_WINDOW,
+                fragment,
+                isotope,
+                expected: total,
+            }
+        })
+        .collect();
 
     let row_mz: Vec<f32> = rows.iter().map(|row| row.mz(precursor)).collect();
     let (mz_observed, mass_error) = calculate_fragment_mz_and_errors(&mz, &xic, &row_mz);
@@ -111,46 +127,4 @@ pub(super) fn quantify<T: DIADataTrait>(
         fragment_mass_error_observed: mass_error,
     }
     .filter_fragments_by_intensity(0.0)
-}
-
-/// One row for each (fragment, isotope peak), with the XICs and the expected signals of the windows added. The
-/// rows are in the order of `quantify_precursor`: the monoisotopic rows in fragment order, then the M+1 rows. The
-/// observed m/z of a cycle is the one of the window with the highest intensity in that cycle.
-fn sum_over_windows(
-    rows: &[SignalRow],
-    xic: &Array2<f32>,
-    mz: &Array2<f32>,
-) -> (Vec<SignalRow>, Array2<f32>, Array2<f32>) {
-    let mut keys: Vec<(IsotopeOffset, usize)> =
-        rows.iter().map(|row| (row.isotope, row.fragment)).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut summed: Vec<SignalRow> = keys
-        .iter()
-        .map(|&(isotope, fragment)| SignalRow {
-            window: OWN_WINDOW,
-            fragment,
-            isotope,
-            expected: 0.0,
-        })
-        .collect();
-    let shape = (keys.len(), xic.ncols());
-    let mut summed_xic = Array2::<f32>::zeros(shape);
-    let mut summed_mz = Array2::<f32>::zeros(shape);
-    let mut highest = Array2::<f32>::zeros(shape);
-    for (index, row) in rows.iter().enumerate() {
-        let target = keys
-            .binary_search(&(row.isotope, row.fragment))
-            .expect("every row has a key");
-        summed[target].expected += row.expected;
-        for cycle in 0..xic.ncols() {
-            let value = xic[[index, cycle]];
-            summed_xic[[target, cycle]] += value;
-            if value > highest[[target, cycle]] {
-                highest[[target, cycle]] = value;
-                summed_mz[[target, cycle]] = mz[[index, cycle]];
-            }
-        }
-    }
-    (summed, summed_xic, summed_mz)
 }

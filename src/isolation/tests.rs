@@ -1,15 +1,18 @@
 use super::*;
 use crate::isotope::MPLUS1;
+use numpy::ndarray::array;
 
-fn isolated(windows: &[[bool; N_PRECURSOR_ISOTOPES]], mass: f32) -> IsolatedPrecursor {
+const OBSERVATIONS: [usize; 4] = [0, 1, 2, 3];
+
+fn isolated(windows: &[[bool; N_PRECURSOR_ISOTOPES]], mass: f32) -> IsolatedPrecursor<'static> {
     IsolatedPrecursor {
         mass,
         windows: windows
             .iter()
             .enumerate()
             .map(|(index, &isolates)| IsolatedWindow {
-                obs_indices: vec![index],
-                isolates,
+                obs_indices: &OBSERVATIONS[index..=index],
+                transmission: isolates.map(|i| if i { 1.0 } else { 0.0 }),
             })
             .collect(),
     }
@@ -89,4 +92,74 @@ fn test_monoisotopic_fragment_in_the_next_window_comes_from_heavy_atoms_off_the_
         (isolation.expected(1, fragment_mz, 1, MONOISOTOPIC) - 0.6 * precursor_mplus1).abs() < 1e-6
     );
     assert!((isolation.expected(1, fragment_mz, 1, MPLUS1) - 0.4 * precursor_mplus1).abs() < 1e-6);
+}
+
+#[test]
+fn test_astral_transmission_has_a_sharp_lower_and_a_soft_upper_edge() {
+    // Given the Astral transmission of a window from 500 to 502
+    let t = |mz: f64| Transmission::ASTRAL.at(mz, 500.0, 502.0);
+
+    // Then the centre is fully transmitted, the lower edge is sharp and the upper edge is soft
+    assert!(t(501.0) > 0.999);
+    assert!(t(499.8) < 0.05 && t(500.2) > 0.99);
+    assert!((t(502.0) - 0.63).abs() < 0.01);
+    assert!((t(502.2) - 0.39).abs() < 0.01);
+}
+
+#[test]
+fn test_box_transmission_is_one_inside_the_limits_and_zero_outside() {
+    let t = |mz: f64| Transmission::BOX.at(mz, 500.0, 502.0);
+    assert_eq!(
+        (t(499.99), t(500.0), t(501.99), t(502.0)),
+        (0.0, 1.0, 1.0, 0.0)
+    );
+}
+
+#[test]
+fn test_matched_filter_is_the_least_squares_amplitude_of_its_rows() {
+    // Given two rows of one fragment with expected signal 1 and 0.5 that observe 10 and 8
+    let row = |window, expected| SignalRow {
+        window,
+        fragment: 0,
+        isotope: MONOISOTOPIC,
+        expected,
+    };
+    let rows = [row(0, 1.0), row(1, 0.5)];
+    let xic = array![[10.0f32], [8.0]];
+    let mz = array![[300.0f32], [300.1]];
+
+    // When they are combined
+    let (keys, estimate, estimate_mz) =
+        matched_filter(&rows, &xic, Some(&mz), |r| r.fragment, true);
+
+    // Then the estimate is (1 * 10 + 0.5 * 8) / (1 + 0.25), with the summed expected signal and the m/z of the
+    // row with the larger weighted intensity
+    assert_eq!(keys, vec![(0, 1.5)]);
+    assert!((estimate[[0, 0]] - 14.0 / 1.25).abs() < 1e-5);
+    assert_eq!(estimate_mz.unwrap()[[0, 0]], 300.0);
+}
+
+#[test]
+fn test_observation_weights_are_one_for_one_fully_transmitted_window() {
+    // Given one window that transmits the whole precursor and the monoisotopic rows of three fragments
+    let isolation = isolated(&[[true; N_PRECURSOR_ISOTOPES]], 1500.0);
+    let rows: Vec<SignalRow> = (0..3)
+        .map(|fragment| SignalRow {
+            window: OWN_WINDOW,
+            fragment,
+            isotope: MONOISOTOPIC,
+            expected: isolation.expected(
+                OWN_WINDOW,
+                300.0 + 100.0 * fragment as f32,
+                1,
+                MONOISOTOPIC,
+            ),
+        })
+        .collect();
+
+    // Then the weight of its observation is the mean of 1 / E over the fragments, which is close to 1
+    let weights = isolation.observation_weights(&rows, 3);
+    assert_eq!(weights.len(), 1);
+    let mean_inverse: f64 = rows.iter().map(|r| 1.0 / r.expected).sum::<f64>() / 3.0;
+    assert!((weights[0].1 as f64 - mean_inverse).abs() < 1e-5);
 }

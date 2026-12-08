@@ -42,6 +42,7 @@ fn isotope_xics(mplus1: &Array2<f32>, mminus1: &Array2<f32>, eligible: &[bool]) 
         mminus1: mminus1.clone(),
         monoisotopic: fragment_xic(),
         monoisotopic_intensities: OBSERVED.to_vec(),
+        mplus1_ratio: None,
     }
 }
 

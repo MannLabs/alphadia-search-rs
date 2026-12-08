@@ -216,7 +216,10 @@ fn isolated_xic<T: DIADataTrait>(
 ) -> (Array2<f32>, Vec<(usize, f32)>) {
     let (obs_indices, monoisotopic, mplus1) = own_window;
     let (eligible, max_isotope) = isotope_eligible.map_or((&[][..], MONOISOTOPIC), |e| (e, MPLUS1));
-    let rows = isolation.signal_rows(precursor, eligible, max_isotope);
+    let mut rows = isolation.signal_rows(precursor, eligible, max_isotope);
+    static NB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let nb = *NB.get_or_init(|| std::env::var("ISO_NB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+    rows.retain(|row| row.window == OWN_WINDOW || row.expected >= nb);
     let mut xic = Array2::zeros((rows.len(), monoisotopic.ncols()));
     let own_extracted = obs_indices == isolation.windows[OWN_WINDOW].obs_indices;
     if own_extracted {

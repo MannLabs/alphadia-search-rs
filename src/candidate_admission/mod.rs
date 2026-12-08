@@ -8,22 +8,29 @@
 //! - It admits the candidates with an evidence weight above a minimum, see `evidence_weight`. The evidence weight
 //!   combines the selection score with the selection evidence, which does not scale with intensity. It is learned
 //!   in each run from the precursors that the calibration identified and from the decoys.
-//! - The minimum follows from where the precursors that the calibration identified are in the ranking by evidence
-//!   weight. The reference depth is the number of best candidates that hold half of them, and
-//!   `CANDIDATES_PER_REFERENCE_CANDIDATE` times as many candidates are admitted. A cutoff from the weakest of the
-//!   identified precursors differs from search to search of the same file; where half of them are does not. The
-//!   less the evidence weight tells in a run, the deeper they are and the more candidates are admitted, up to all.
+//! - The minimum is where the targets stop outnumbering the decoys in the ranking by evidence weight: the lowest
+//!   weight down to which the q-value of the precursors is at most `MAX_EVIDENCE_Q_VALUE`, see `evidence_q_value`.
+//!   It rests on all precursors above it and is nearly the same in every search of a file, unlike a cutoff from
+//!   the weakest identified precursors.
+//! - Where the evidence weight tells little, the q-value is high from the top on and would admit next to nothing.
+//!   So at least `MIN_CANDIDATES_PER_REFERENCE_CANDIDATE` times the reference depth is admitted, the number of
+//!   best candidates that hold half of the precursors that the calibration identified. The less the evidence
+//!   weight tells, the deeper they are and the more candidates are admitted, up to all.
 //!
 //! The rule is fitted on the candidates of a sample of the library. Selection then applies it to each candidate
 //! of the other precursors as soon as it is found. Only the candidates of the sample are held before the
 //! admission, whatever the size of the library.
 
+mod evidence_q_value;
 mod evidence_weight;
 mod logistic_regression;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use crate::candidate::Candidate;
+use evidence_q_value::{lowest_weight_within, PrecursorWeight};
 use evidence_weight::EvidenceWeight;
 pub use evidence_weight::{fold_of, Example};
 
@@ -31,10 +38,13 @@ pub use evidence_weight::{fold_of, Example};
 /// minimum weight. More precursors make both more precise, and more candidates are held until the rule is fitted.
 pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 
-/// Number of candidates that are admitted for each candidate of the reference depth. The precursors that scoring
-/// identifies are weaker than those of the calibration and far deeper in the ranking. Fewer admitted candidates
-/// lose identifications, and they leave more false targets for each decoy among the admitted candidates.
-const CANDIDATES_PER_REFERENCE_CANDIDATE: usize = 200;
+/// Candidates are admitted down to the evidence weight at which the q-value of the precursors reaches this value.
+/// Scoring identifies precursors far below those that the evidence weight identifies by itself: in searches that
+/// wrote out every candidate, nearly all of them were above this q-value, and a lower one lost them.
+const MAX_EVIDENCE_Q_VALUE: f64 = 0.95;
+
+/// At least this many candidates are admitted for each candidate of the reference depth.
+const MIN_CANDIDATES_PER_REFERENCE_CANDIDATE: usize = 100;
 
 /// The fitted rule that says which candidates are admitted to scoring.
 pub struct AdmissionRule {
@@ -47,9 +57,9 @@ impl AdmissionRule {
     /// examples.
     ///
     /// `examples[i]`, `folds[i]` and `is_representative[i]` belong to `sample[i]`. The examples fit the evidence
-    /// weight. The representative candidates are those of precursors that were sampled whatever they are: the
-    /// reference depth is counted in them, and `CANDIDATES_PER_REFERENCE_CANDIDATE` times as many of them are
-    /// admitted. The other candidates of the sample are there only as examples.
+    /// weight. The representative candidates are those of precursors that were sampled whatever they are, and every
+    /// candidate of a decoy among them has to be a `Decoy` example: the q-value and the reference depth are
+    /// counted in them. The other candidates of the sample are there only as examples.
     pub fn fit(
         sample: &[Candidate],
         examples: &[Example],
@@ -58,29 +68,46 @@ impl AdmissionRule {
     ) -> Option<Self> {
         let evidence_weight = EvidenceWeight::fit(sample, examples, folds)?;
         let weight_of = |i: usize| evidence_weight.of(&sample[i], folds[i]);
-        let mut weights: Vec<f64> = (0..sample.len())
+        let representative: Vec<usize> = (0..sample.len())
             .filter(|&i| is_representative[i])
-            .map(weight_of)
             .collect();
+        let mut weights: Vec<f64> = representative.iter().map(|&i| weight_of(i)).collect();
+
+        let mut best_of_precursor: HashMap<usize, PrecursorWeight> = HashMap::new();
+        for (&i, &weight) in representative.iter().zip(&weights) {
+            best_of_precursor
+                .entry(sample[i].precursor_idx)
+                .and_modify(|best| best.weight = best.weight.max(weight))
+                .or_insert(PrecursorWeight {
+                    weight,
+                    is_decoy: examples[i] == Example::Decoy,
+                });
+        }
+        let lowest_weight = lowest_weight_within(
+            best_of_precursor.into_values().collect(),
+            MAX_EVIDENCE_Q_VALUE,
+        );
+
         weights.sort_unstable_by(|a, b| b.total_cmp(a));
+        let num_at_least = |weight: f64| weights.partition_point(|&other| other >= weight);
+        let num_within_q_value = lowest_weight.map_or(0, num_at_least);
 
         // Depth of an identified example: the number of representative candidates with at least its weight.
         let mut depths: Vec<usize> = (0..sample.len())
             .filter(|&i| examples[i] == Example::Identified)
-            .map(|i| {
-                let weight = weight_of(i);
-                weights.partition_point(|&other| other >= weight)
-            })
+            .map(|i| num_at_least(weight_of(i)))
             .collect();
         depths.sort_unstable();
         let reference_depth = depths[depths.len() / 2];
 
-        let num_admitted =
-            (CANDIDATES_PER_REFERENCE_CANDIDATE * reference_depth).clamp(1, weights.len());
+        let num_admitted = num_within_q_value
+            .max(MIN_CANDIDATES_PER_REFERENCE_CANDIDATE * reference_depth)
+            .clamp(1, weights.len());
         let min_weight = weights[num_admitted - 1];
         println!(
-            "Admission rule: the best {reference_depth} sampled candidates hold half of the identified precursors; an \
-             evidence weight of at least {min_weight:.3} admits {num_admitted} of {} sampled candidates",
+            "Admission rule: {num_within_q_value} sampled candidates within the q-value of {MAX_EVIDENCE_Q_VALUE}, \
+             the best {reference_depth} hold half of the identified precursors; an evidence weight of at least \
+             {min_weight:.3} admits {num_admitted} of {} sampled candidates",
             weights.len()
         );
         Some(Self {

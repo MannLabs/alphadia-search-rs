@@ -50,13 +50,15 @@ pub(super) fn quantify<T: DIADataTrait>(
         cycle_stop,
         params.tolerance_ppm,
     );
-    let (keys, mut xic, mz) = matched_filter(
+    let (keys, mut xic, Some(mz)) = matched_filter(
         &window_rows,
         &window_xic,
-        &window_mz,
+        Some(&window_mz),
         |row| (row.isotope, row.fragment),
         false,
-    );
+    ) else {
+        unreachable!("the matched filter returns the m/z if it gets the m/z")
+    };
     let rows: Vec<SignalRow> = keys
         .into_iter()
         .enumerate()

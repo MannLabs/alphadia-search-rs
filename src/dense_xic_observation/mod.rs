@@ -1,11 +1,12 @@
 use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 use numpy::ndarray::Array2;
+use std::borrow::Cow;
 
 /// The quadrupole observations of one precursor m/z and the cycles of one candidate, for the XICs of any list of m/z.
 pub struct XicExtractor<'a, T: DIADataTrait> {
     dia_data: &'a T,
     /// the quadrupole observations whose isolation window contains the precursor m/z
-    obs_indices: Vec<usize>,
+    obs_indices: Cow<'a, [usize]>,
     cycle_start_idx: usize,
     cycle_stop_idx: usize,
     mass_tolerance: f32,
@@ -21,7 +22,7 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     ) -> Self {
         Self {
             dia_data,
-            obs_indices: dia_data.get_valid_observations(precursor_mz),
+            obs_indices: Cow::Owned(dia_data.get_valid_observations(precursor_mz)),
             cycle_start_idx,
             cycle_stop_idx,
             mass_tolerance,
@@ -31,14 +32,14 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     /// The extractor of given quadrupole observations.
     pub fn for_observations(
         dia_data: &'a T,
-        obs_indices: Vec<usize>,
+        obs_indices: &'a [usize],
         cycle_start_idx: usize,
         cycle_stop_idx: usize,
         mass_tolerance: f32,
     ) -> Self {
         Self {
             dia_data,
-            obs_indices,
+            obs_indices: Cow::Borrowed(obs_indices),
             cycle_start_idx,
             cycle_stop_idx,
             mass_tolerance,
@@ -50,8 +51,13 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     }
 
     /// The quadrupole observations that the XICs come from.
+    pub fn obs_indices(&self) -> &[usize] {
+        &self.obs_indices
+    }
+
+    /// The quadrupole observations that the XICs come from.
     pub fn into_obs_indices(self) -> Vec<usize> {
-        self.obs_indices
+        self.obs_indices.into_owned()
     }
 
     /// Adds the XIC at each (row, m/z) pair of `rows` to that row of `xic` (rows x cycles).
@@ -59,7 +65,7 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     where
         I: IntoIterator<Item = (usize, f32)> + Clone,
     {
-        for &obs_idx in &self.obs_indices {
+        for &obs_idx in self.obs_indices.iter() {
             let obs = &self.dia_data.quadrupole_observations()[obs_idx];
             for (row, mz) in rows.clone() {
                 obs.fill_xic_slice(
@@ -79,7 +85,7 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     where
         I: IntoIterator<Item = (usize, f32)> + Clone,
     {
-        for &obs_idx in &self.obs_indices {
+        for &obs_idx in self.obs_indices.iter() {
             let obs = &self.dia_data.quadrupole_observations()[obs_idx];
             for (row, mz) in rows.clone() {
                 obs.fill_xic_and_mz_slice(

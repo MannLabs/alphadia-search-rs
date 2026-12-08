@@ -190,10 +190,11 @@ mod isotope_windows {
     use crate::candidate::Candidate;
     use crate::dia_data::{AlphaRawView, DIAData};
     use crate::dia_data_builder::DIADataBuilder;
-    use crate::isolation::{IsolatedPrecursor, Transmission};
-    use crate::isotope::{isotope_eligible_fragments, MONOISOTOPIC};
+    use crate::isolation::{matched_filter, IsolationWindows, Transmission};
+    use crate::isotope::{isotope_eligible_fragments, MONOISOTOPIC, MPLUS1};
     use crate::peak_group_quantification::algorithm::quantify_precursor;
     use crate::peak_group_quantification::isotope_windows::quantify;
+    use crate::peak_group_scoring::observation::PeakGroupObservation;
     use crate::peak_group_scoring::tests::feature_sets::{
         dia_data_with_isotopes, library, APEX_CYCLE, FRAGMENTS,
     };
@@ -282,9 +283,10 @@ mod isotope_windows {
         let (precursor, eligible) = precursor();
 
         // When: the precursor is quantified over its isolation windows and with the M+1 rows of the own window
-        let isolation =
-            IsolatedPrecursor::new(&run, precursor.mz, precursor.charge, &Transmission::BOX)
-                .unwrap();
+        let windows = IsolationWindows::new(&run);
+        let isolation = windows
+            .isolate(precursor.mz, precursor.charge, &Transmission::BOX)
+            .unwrap();
         let over_windows =
             quantify(&params, &run, &precursor, &eligible, &isolation, &apex()).unwrap();
         let (precursor, eligible) = self::precursor();
@@ -316,9 +318,10 @@ mod isotope_windows {
         let run = two_window_run();
         let params = QuantificationParameters::new();
         let (precursor, eligible) = precursor();
-        let isolation =
-            IsolatedPrecursor::new(&run, precursor.mz, precursor.charge, &Transmission::BOX)
-                .unwrap();
+        let windows = IsolationWindows::new(&run);
+        let isolation = windows
+            .isolate(precursor.mz, precursor.charge, &Transmission::BOX)
+            .unwrap();
 
         // When: the precursor is quantified over its isolation windows and in its own window
         let over_windows =
@@ -355,5 +358,42 @@ mod isotope_windows {
             let fragment_library = own_window.fragment_intensity_library[fragment] as f64;
             assert!((library / (fragment_library * (own + next)) - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_scoring_xics_over_both_windows_reuse_the_own_window_and_equal_a_full_extraction() {
+        // Given: the two-window run, in which the own window holds the M0 and M+1 rows of the fragments
+        let run = two_window_run();
+        let (precursor, eligible) = precursor();
+        let windows = IsolationWindows::new(&run);
+        let isolation = windows
+            .isolate(precursor.mz, precursor.charge, &Transmission::BOX)
+            .unwrap();
+        let candidate = apex();
+
+        // When: the scoring observation combines the windows, which reads the own window once for both the
+        // isotope features and the matched filter
+        let observation = PeakGroupObservation::with_isolation(
+            &run,
+            &precursor,
+            &candidate,
+            7.0,
+            Some(&eligible),
+            Some(&isolation),
+        );
+
+        // Then: its fragment XICs are the matched filter over all rows extracted from the raw data
+        let rows = isolation.signal_rows(&precursor, &eligible, MPLUS1);
+        let (xic, _) = isolation.extract(
+            &run,
+            &precursor,
+            &rows,
+            candidate.cycle_start,
+            candidate.cycle_stop,
+            7.0,
+        );
+        let (_, expected, _) = matched_filter(&rows, &xic, None, |row| row.fragment, true);
+        assert!(observation.dense_xic.sum() > 0.0);
+        assert_eq!(observation.dense_xic, expected);
     }
 }

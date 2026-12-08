@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::dia_data::DIAData;
-use crate::isolation::{IsolatedPrecursor, Transmission};
+use crate::isolation::{IsolationWindows, Transmission};
 use crate::isotope::isotope_eligible_fragments;
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::cross_candidate::{
@@ -57,6 +57,9 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     let start_time = Instant::now();
 
     let sums_isotopes = params.feature_set.sums_fragment_isotopes();
+    let isolation_windows = params
+        .isolation_windows
+        .then(|| IsolationWindows::new(dia_data));
 
     // Parallel iteration over candidates to score each one
     // each candidate's feature, with the cross-candidate fields at 0, and the input to fill them
@@ -83,6 +86,7 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
                     &precursor,
                     candidate,
                     isotope_eligible.as_deref(),
+                    isolation_windows.as_ref(),
                     window_share_run_inputs,
                 )
             }
@@ -139,20 +143,13 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     precursor: &Precursor,
     candidate: &Candidate,
     isotope_eligible: Option<&[bool]>,
+    isolation_windows: Option<&IsolationWindows>,
     window_share_run_inputs: Option<&WindowShareRunInputs>,
 ) -> Option<(CandidateFeature, CrossCandidateInput)> {
     // None without the parameter or if the precursor charge is unknown: then only the own window is scored
-    let isolation = params
-        .isolation_windows
-        .then(|| {
-            IsolatedPrecursor::new(
-                dia_data,
-                precursor.mz,
-                precursor.charge,
-                &Transmission::default(),
-            )
-        })
-        .flatten();
+    let isolation = isolation_windows.and_then(|windows| {
+        windows.isolate(precursor.mz, precursor.charge, &Transmission::default())
+    });
     let observation = PeakGroupObservation::with_isolation(
         dia_data,
         precursor,

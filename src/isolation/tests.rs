@@ -2,14 +2,16 @@ use super::*;
 use crate::isotope::MPLUS1;
 use numpy::ndarray::array;
 
-fn isolated(windows: &[[bool; N_PRECURSOR_ISOTOPES]], mass: f32) -> IsolatedPrecursor {
+const OBSERVATIONS: [usize; 4] = [0, 1, 2, 3];
+
+fn isolated(windows: &[[bool; N_PRECURSOR_ISOTOPES]], mass: f32) -> IsolatedPrecursor<'static> {
     IsolatedPrecursor {
         mass,
         windows: windows
             .iter()
             .enumerate()
             .map(|(index, &isolates)| IsolatedWindow {
-                obs_indices: vec![index],
+                obs_indices: &OBSERVATIONS[index..=index],
                 transmission: isolates.map(|i| if i { 1.0 } else { 0.0 }),
             })
             .collect(),
@@ -127,13 +129,14 @@ fn test_matched_filter_is_the_least_squares_amplitude_of_its_rows() {
     let mz = array![[300.0f32], [300.1]];
 
     // When they are combined
-    let (keys, estimate, estimate_mz) = matched_filter(&rows, &xic, &mz, |r| r.fragment, true);
+    let (keys, estimate, estimate_mz) =
+        matched_filter(&rows, &xic, Some(&mz), |r| r.fragment, true);
 
     // Then the estimate is (1 * 10 + 0.5 * 8) / (1 + 0.25), with the summed expected signal and the m/z of the
     // row with the larger weighted intensity
     assert_eq!(keys, vec![(0, 1.5)]);
     assert!((estimate[[0, 0]] - 14.0 / 1.25).abs() < 1e-5);
-    assert_eq!(estimate_mz[[0, 0]], 300.0);
+    assert_eq!(estimate_mz.unwrap()[[0, 0]], 300.0);
 }
 
 #[test]

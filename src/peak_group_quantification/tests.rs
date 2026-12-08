@@ -190,7 +190,7 @@ mod isotope_windows {
     use crate::candidate::Candidate;
     use crate::dia_data::{AlphaRawView, DIAData};
     use crate::dia_data_builder::DIADataBuilder;
-    use crate::isolation::IsolatedPrecursor;
+    use crate::isolation::{IsolatedPrecursor, Transmission};
     use crate::isotope::{isotope_eligible_fragments, MONOISOTOPIC};
     use crate::peak_group_quantification::algorithm::quantify_precursor;
     use crate::peak_group_quantification::isotope_windows::quantify;
@@ -274,14 +274,17 @@ mod isotope_windows {
     }
 
     #[test]
-    fn test_one_window_that_isolates_all_isotope_peaks_gives_the_intensities_of_the_mplus1_rows() {
+    fn test_one_window_that_transmits_the_whole_precursor_gives_the_intensities_of_the_own_window()
+    {
         // Given: a run with one wide isolation window
         let run = dia_data_with_isotopes();
         let params = QuantificationParameters::new();
         let (precursor, eligible) = precursor();
 
-        // When: the precursor is quantified over its isotope windows and with the M+1 rows of the own window
-        let isolation = IsolatedPrecursor::new(&run, precursor.mz, precursor.charge).unwrap();
+        // When: the precursor is quantified over its isolation windows and with the M+1 rows of the own window
+        let isolation =
+            IsolatedPrecursor::new(&run, precursor.mz, precursor.charge, &Transmission::BOX)
+                .unwrap();
         let over_windows =
             quantify(&params, &run, &precursor, &eligible, &isolation, &apex()).unwrap();
         let (precursor, eligible) = self::precursor();
@@ -297,51 +300,60 @@ mod isotope_windows {
         assert_eq!(isolation.windows.len(), 1);
         assert_eq!(over_windows.fragment_isotope, own_window.fragment_isotope);
         assert_eq!(over_windows.fragment_number, own_window.fragment_number);
-        assert_eq!(
-            over_windows.fragment_intensity,
-            own_window.fragment_intensity
-        );
+        for (a, b) in over_windows
+            .fragment_intensity
+            .iter()
+            .zip(&own_window.fragment_intensity)
+        {
+            assert!((a / b - 1.0).abs() < 1e-5, "{a} {b}");
+        }
     }
 
     #[test]
-    fn test_signal_of_the_next_window_is_added_only_where_the_model_expects_enough_of_it() {
-        // Given: a run in which the second window isolates the M+1 to M+3 peaks of the precursor
+    fn test_rows_are_the_matched_filter_over_both_windows_on_the_observed_scale() {
+        // Given: a run in which the second window isolates the M+1 to M+3 peaks of the precursor and records the
+        // fragments with SECOND_WINDOW_SIGNAL of the intensity of the first
         let run = two_window_run();
         let params = QuantificationParameters::new();
         let (precursor, eligible) = precursor();
-        let isolation = IsolatedPrecursor::new(&run, precursor.mz, precursor.charge).unwrap();
+        let isolation =
+            IsolatedPrecursor::new(&run, precursor.mz, precursor.charge, &Transmission::BOX)
+                .unwrap();
 
-        // When: the precursor is quantified over its isotope windows and in its own window
+        // When: the precursor is quantified over its isolation windows and in its own window
         let over_windows =
             quantify(&params, &run, &precursor, &eligible, &isolation, &apex()).unwrap();
         let own_window = quantify_precursor(&params, &run, &precursor, &apex()).unwrap();
 
-        // Then: the smallest fragment (300 of 998 Da: most heavy atoms are off the fragment) gets the signal of both
-        // windows, and the largest fragment (800 Da) only the signal of the own window
+        // Then: each monoisotopic row is (E_own x_own + E_next x_next) / (E_own^2 + E_next^2) * (E_own + E_next),
+        // with x_next = SECOND_WINDOW_SIGNAL * x_own, and the library intensity is scaled by E_own + E_next
         assert_eq!(isolation.windows.len(), 2);
         let monoisotopic: Vec<usize> = (0..over_windows.fragment_mz.len())
             .filter(|&i| over_windows.fragment_isotope[i] == MONOISOTOPIC)
             .collect();
-        let (first, last) = (monoisotopic[0], monoisotopic[FRAGMENTS.len() - 1]);
-        let ratio = |row: usize, fragment: usize| {
-            over_windows.fragment_intensity[row] / own_window.fragment_intensity[fragment]
-        };
-        assert!(
-            (ratio(first, 0) - (1.0 + SECOND_WINDOW_SIGNAL)).abs() < 1e-4,
-            "{}",
-            ratio(first, 0)
-        );
-        assert!(
-            (ratio(last, FRAGMENTS.len() - 1) - 1.0).abs() < 1e-4,
-            "{}",
-            ratio(last, FRAGMENTS.len() - 1)
-        );
-        // the library intensity of the first fragment grows with its expected signal in the second window
-        assert!(
-            over_windows.fragment_intensity_library[first]
-                / over_windows.fragment_intensity_library[last]
-                > own_window.fragment_intensity_library[0]
-                    / own_window.fragment_intensity_library[FRAGMENTS.len() - 1]
-        );
+        for (fragment, &row) in monoisotopic.iter().enumerate() {
+            let expected = |window| {
+                isolation.expected(
+                    window,
+                    precursor.fragment_mz[fragment],
+                    precursor.fragment_charge[fragment],
+                    MONOISOTOPIC,
+                )
+            };
+            let (own, next) = (expected(0), expected(1));
+            assert!(next >= crate::isolation::MIN_EXTRACTED_SIGNAL);
+            let x = own_window.fragment_intensity[fragment] as f64;
+            let predicted = (own * x + next * SECOND_WINDOW_SIGNAL as f64 * x)
+                / (own * own + next * next)
+                * (own + next);
+            let observed = over_windows.fragment_intensity[row] as f64;
+            assert!(
+                (observed / predicted - 1.0).abs() < 1e-4,
+                "{observed} {predicted}"
+            );
+            let library = over_windows.fragment_intensity_library[row] as f64;
+            let fragment_library = own_window.fragment_intensity_library[fragment] as f64;
+            assert!((library / (fragment_library * (own + next)) - 1.0).abs() < 1e-4);
+        }
     }
 }

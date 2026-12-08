@@ -12,6 +12,11 @@ pub struct ScoringParameters {
     pub top_k_fragments: usize,
     #[pyo3(get)]
     pub feature_set: FeatureSet,
+    /// Whether the fragment XICs combine all isolation windows that record a part of the precursor (see
+    /// `crate::isolation`), not only the window of the monoisotopic precursor peak. With it, the expected M+1 ratio
+    /// of the fragment isotope features is the one of the own window.
+    #[pyo3(get)]
+    pub isolation_windows: bool,
 }
 
 #[pymethods]
@@ -24,6 +29,7 @@ impl ScoringParameters {
             // maximum number of fragments to use for scoring per precursor. depends on the number of fragments in the precursor.
             top_k_fragments: 100,
             feature_set: FeatureSet::Full,
+            isolation_windows: false,
         }
     }
 
@@ -36,6 +42,9 @@ impl ScoringParameters {
         }
         if let Some(value) = config.get_item("feature_set")? {
             self.feature_set = value.extract::<FeatureSet>()?;
+        }
+        if let Some(value) = config.get_item("isolation_windows")? {
+            self.isolation_windows = value.extract::<bool>()?;
         }
         Ok(())
     }

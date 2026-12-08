@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::dia_data::DIAData;
+use crate::isolation::{IsolatedPrecursor, Transmission};
 use crate::isotope::isotope_eligible_fragments;
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::cross_candidate::{
@@ -14,7 +15,9 @@ use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_feat
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
 use crate::peak_group_scoring::observation::PeakGroupObservation;
-use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
+use crate::peak_group_scoring::window_share::{
+    window_share_entry, window_share_entry_weighted, WindowShareRunInputs,
+};
 use crate::precursor::Precursor;
 use crate::traits::DIADataTrait;
 use crate::SpecLibFlat;
@@ -138,12 +141,25 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     isotope_eligible: Option<&[bool]>,
     window_share_run_inputs: Option<&WindowShareRunInputs>,
 ) -> Option<(CandidateFeature, CrossCandidateInput)> {
-    let observation = PeakGroupObservation::new(
+    // None without the parameter or if the precursor charge is unknown: then only the own window is scored
+    let isolation = params
+        .isolation_windows
+        .then(|| {
+            IsolatedPrecursor::new(
+                dia_data,
+                precursor.mz,
+                precursor.charge,
+                &Transmission::default(),
+            )
+        })
+        .flatten();
+    let observation = PeakGroupObservation::with_isolation(
         dia_data,
         precursor,
         candidate,
         params.mass_tolerance,
         isotope_eligible,
+        isolation.as_ref(),
     );
 
     let core = calculate_core_features(&observation, precursor, candidate, &dia_data.rt_index().rt);
@@ -187,15 +203,26 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     });
 
     if let Some(run_inputs) = window_share_run_inputs {
-        cross_candidate_input.window_share = window_share_entry(
-            &observation.dense_xic,
-            &observation.median_profile_filtered,
-            candidate.cycle_start,
-            candidate.cycle_center,
-            &observation.quadrupole_observation_indices,
-            &run_inputs.cycle_intensities,
-            run_inputs.window_groups.group_of(precursor.mz),
-        );
+        cross_candidate_input.window_share = match &observation.observation_weights {
+            Some(weights) => window_share_entry_weighted(
+                &observation.dense_xic,
+                &observation.median_profile_filtered,
+                candidate.cycle_start,
+                candidate.cycle_center,
+                weights,
+                &run_inputs.cycle_intensities,
+                run_inputs.window_groups.group_of(precursor.mz),
+            ),
+            None => window_share_entry(
+                &observation.dense_xic,
+                &observation.median_profile_filtered,
+                candidate.cycle_start,
+                candidate.cycle_center,
+                &observation.quadrupole_observation_indices,
+                &run_inputs.cycle_intensities,
+                run_inputs.window_groups.group_of(precursor.mz),
+            ),
+        };
     }
 
     let feature = CandidateFeature {

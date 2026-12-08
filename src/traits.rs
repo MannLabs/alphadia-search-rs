@@ -25,6 +25,9 @@ pub trait DIADataTrait {
 
 /// Trait for quadrupole observation types that support XIC slice filling
 pub trait QuadrupoleObservationTrait {
+    /// lower and upper m/z limit of the isolation window
+    fn isolation_window(&self) -> [f32; 2];
+
     fn fill_xic_slice(
         &self,
         mz_index: &MZIndex,

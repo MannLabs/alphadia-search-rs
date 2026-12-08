@@ -1,29 +1,30 @@
-//! Which isolation windows hold the fragment signal of a precursor.
+//! Which isolation windows record the fragment signal of a precursor, and how much of it.
 //!
-//! A precursor has the isotope peaks k = 0, 1, .. at `m/z + k * 1.00336 / z`. With narrow isolation windows, the
-//! peaks of one precursor are isolated by different windows, so that the scans of the window of the monoisotopic
-//! peak hold only a part of the fragment signal. The heavy atoms of the precursor are on the fragment or on the
-//! rest of the precursor, in proportion to the masses of the two parts. With `p_n(m)` the abundance of the isotope
-//! peak n of a peptide part of mass m relative to its monoisotopic peak (see `isotope_pattern`), the expected signal
-//! of the isotope peak j of fragment f in the scans of window w, relative to the monoisotopic signal of the fully
-//! isolated precursor, is
+//! A precursor has the isotope peaks k = 0, 1, .. at `m/z + k * 1.00336 / z`. The quadrupole transmits a peak with
+//! the transmission `T_w(m/z)` of window w. The edges of a window are not sharp, so that a peak near the limit of two
+//! windows is recorded by both, and the isotope peaks of one precursor are recorded by different windows.
+//!
+//! The heavy atoms of the precursor are on the fragment or on the rest of the precursor, in proportion to the masses
+//! of the two parts. With `p_n(m)` the abundance of the isotope peak n of a peptide part of mass m relative to its
+//! monoisotopic peak (see `isotope_pattern`), the expected signal of the isotope peak j of fragment f in the scans of
+//! window w, relative to the monoisotopic signal of the fragment of the fully transmitted precursor, is
 //!
 //! ```text
-//! E(w, f, j) = p_j(m_f) * sum of p_(k-j)(m_precursor - m_f) over the precursor peaks k >= j that w isolates
+//! E(w, f, j) = p_j(m_f) * sum over the precursor peaks k >= j of T_w(m/z_k) * p_(k-j)(m_precursor - m_f)
 //! ```
 //!
-//! A window isolates a peak if the m/z of the peak is inside the window limits.
-//!
-//! The model uses the precursor m/z and charge, the fragment m/z and charge, and the isolation windows. A decoy has
-//! the precursor m/z and charge of its target, so the model selects the same windows for targets and decoys.
+//! `matched_filter` combines the XICs of all (window, isotope peak) rows of a fragment into one estimate of its
+//! signal. The model uses the precursor m/z and charge (as isotope spacing only), the fragment m/z and charge, and
+//! the isolation windows. A decoy has the precursor m/z and charge of its target, so that targets and decoys get the
+//! same windows and weights.
 
 use numpy::ndarray::Array2;
 
 use crate::constants::{AVERAGINE_MPLUS1_RATIO_PER_DA, ISOTOPE_SPACING, PROTON_MASS};
 use crate::dense_xic_observation::XicExtractor;
-use crate::isotope::{isotope_mz, IsotopeOffset, MONOISOTOPIC};
+use crate::isotope::{isotope_mz, IsotopeOffset, MONOISOTOPIC, MPLUS1};
 use crate::precursor::Precursor;
-use crate::traits::DIADataTrait;
+use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 
 /// Precursor isotope peaks in the model: M0 to M+4. The peaks above M+4 hold less than 2 % of a 3 kDa peptide.
 pub const N_PRECURSOR_ISOTOPES: usize = 5;
@@ -32,15 +33,84 @@ pub const OWN_WINDOW: usize = 0;
 /// Expected number of atoms with two more neutrons (18O, 34S) per Da of an averagine peptide:
 /// (1.4773 O * 0.00205 + 0.0417 S * 0.0425) / 111.1254 Da.
 const AVERAGINE_PLUS2_ATOMS_PER_DA: f64 = 4.32e-5;
-/// Smallest expected signal that is kept as a number, so that a library intensity stays above 0
+/// Rows with a smaller expected signal are not extracted. In the matched filter, such a row has less than 1 / 400
+/// of the weight of a fully transmitted row, so that it cannot change the estimate. The limit only saves time.
+pub const MIN_EXTRACTED_SIGNAL: f64 = 0.05;
+/// Windows whose transmission of every isotope peak is smaller are not part of the isolation of a precursor
+const MIN_TRANSMISSION: f64 = 1e-3;
+/// Smallest expected signal that is kept as a number, so that a weight or a library intensity stays above 0
 const MIN_EXPECTED: f64 = 1e-4;
 
-/// One isolation window that isolates a part of a precursor.
+/// Transmission of the quadrupole at m/z x for a window with the nominal limits `lower` and `upper`: the product of
+/// a normal CDF at each edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transmission {
+    /// m/z of 50 % transmission at the lower edge, relative to the nominal lower limit
+    pub lower_shift: f64,
+    /// width (standard deviation) of the lower edge, 0 for a sharp edge
+    pub lower_sigma: f64,
+    /// m/z of 50 % transmission at the upper edge, relative to the nominal upper limit
+    pub upper_shift: f64,
+    /// width (standard deviation) of the upper edge, 0 for a sharp edge
+    pub upper_sigma: f64,
+}
+
+impl Transmission {
+    /// Fit to the fragment signal of 15,000 precursors in the raw data of the Astral ProteoBench runs (2 Th
+    /// windows): the lower edge is sharp, the upper edge is soft and transmits 63 % at the nominal upper limit and
+    /// 39 % at 0.2 Th above it.
+    pub const ASTRAL: Self = Self {
+        lower_shift: -0.047,
+        lower_sigma: 0.0806,
+        upper_shift: 0.1085,
+        upper_sigma: 0.319,
+    };
+    /// Transmission 1 inside the nominal limits and 0 outside.
+    pub const BOX: Self = Self {
+        lower_shift: 0.0,
+        lower_sigma: 0.0,
+        upper_shift: 0.0,
+        upper_sigma: 0.0,
+    };
+
+    /// Distance beyond the nominal limits up to which the transmission can be above `MIN_TRANSMISSION`.
+    fn reach(&self) -> f64 {
+        const Z: f64 = 3.1; // 1 - Phi(3.1) < 1e-3
+        (self.lower_shift.abs() + Z * self.lower_sigma)
+            .max(self.upper_shift.abs() + Z * self.upper_sigma)
+    }
+
+    /// With sharp edges, the window is `lower <= mz < upper`, like `DIAData::get_valid_observations`.
+    pub fn at(&self, mz: f64, lower: f64, upper: f64) -> f64 {
+        edge(mz - lower - self.lower_shift, self.lower_sigma, true)
+            * edge(upper + self.upper_shift - mz, self.upper_sigma, false)
+    }
+}
+
+impl Default for Transmission {
+    fn default() -> Self {
+        Self::ASTRAL
+    }
+}
+
+/// Transmission at distance `inside` from an edge (positive: inside the window). A sharp edge (`sigma` 0) transmits
+/// at distance 0 only if `closed`.
+fn edge(inside: f64, sigma: f64, closed: bool) -> f64 {
+    if sigma > 0.0 {
+        0.5 * libm::erfc(-inside / sigma * std::f64::consts::FRAC_1_SQRT_2)
+    } else if inside > 0.0 || (closed && inside == 0.0) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// One isolation window that transmits a part of a precursor.
 pub struct IsolatedWindow {
     /// the quadrupole observations of the window
     pub obs_indices: Vec<usize>,
-    /// whether the window isolates each precursor isotope peak
-    pub isolates: [bool; N_PRECURSOR_ISOTOPES],
+    /// transmission of each precursor isotope peak, 0 to 1
+    pub transmission: [f64; N_PRECURSOR_ISOTOPES],
 }
 
 /// One (window, fragment, fragment isotope peak) with expected signal.
@@ -51,7 +121,7 @@ pub struct SignalRow {
     /// index of the fragment in the precursor
     pub fragment: usize,
     pub isotope: IsotopeOffset,
-    /// expected signal relative to the monoisotopic signal of the fragment of the fully isolated precursor
+    /// expected signal relative to the monoisotopic signal of the fragment of the fully transmitted precursor
     pub expected: f64,
 }
 
@@ -65,8 +135,8 @@ impl SignalRow {
     }
 }
 
-/// The isolation of one precursor: the windows that isolate at least one of its isotope peaks. The window of the
-/// monoisotopic peak is first (`OWN_WINDOW`).
+/// The isolation of one precursor: the windows that transmit at least one of its isotope peaks. The window whose
+/// nominal limits hold the monoisotopic m/z is first (`OWN_WINDOW`).
 pub struct IsolatedPrecursor {
     /// neutral monoisotopic mass
     mass: f32,
@@ -74,44 +144,60 @@ pub struct IsolatedPrecursor {
 }
 
 impl IsolatedPrecursor {
-    /// None if no window isolates the precursor m/z or the charge is unknown (0).
-    pub fn new<T: DIADataTrait>(dia_data: &T, precursor_mz: f32, charge: u8) -> Option<Self> {
+    /// None if no window holds the precursor m/z or the charge is unknown (0).
+    pub fn new<T: DIADataTrait>(
+        dia_data: &T,
+        precursor_mz: f32,
+        charge: u8,
+        transmission: &Transmission,
+    ) -> Option<Self> {
         if charge == 0 {
             return None;
         }
-        let mut windows: Vec<IsolatedWindow> = Vec::new();
-        for k in 0..N_PRECURSOR_ISOTOPES {
-            let obs_indices = dia_data
-                .get_valid_observations(precursor_mz + k as f32 * ISOTOPE_SPACING / charge as f32);
-            if obs_indices.is_empty() {
-                if k == 0 {
-                    return None;
-                }
+        let own_limits = dia_data
+            .quadrupole_observations()
+            .get(*dia_data.get_valid_observations(precursor_mz).first()?)?
+            .isolation_window();
+        let peaks: [f64; N_PRECURSOR_ISOTOPES] = std::array::from_fn(|k| {
+            (precursor_mz + k as f32 * ISOTOPE_SPACING / charge as f32) as f64
+        });
+        let reach = transmission.reach();
+        let (first, last) = (peaks[0] - reach, peaks[N_PRECURSOR_ISOTOPES - 1] + reach);
+
+        let mut windows: Vec<([f32; 2], IsolatedWindow)> = Vec::new();
+        for (index, obs) in dia_data.quadrupole_observations().iter().enumerate() {
+            let limits = obs.isolation_window();
+            let (lower, upper) = (limits[0] as f64, limits[1] as f64);
+            if upper < first || lower > last {
                 continue;
             }
-            match windows
-                .iter_mut()
-                .find(|window| window.obs_indices == obs_indices)
-            {
-                Some(window) => window.isolates[k] = true,
-                None => {
-                    let mut isolates = [false; N_PRECURSOR_ISOTOPES];
-                    isolates[k] = true;
-                    windows.push(IsolatedWindow {
-                        obs_indices,
-                        isolates,
-                    });
-                }
+            if let Some((_, window)) = windows.iter_mut().find(|(l, _)| *l == limits) {
+                window.obs_indices.push(index);
+                continue;
             }
+            let transmitted: [f64; N_PRECURSOR_ISOTOPES] =
+                std::array::from_fn(|k| transmission.at(peaks[k], lower, upper));
+            if limits != own_limits && transmitted.iter().all(|&t| t < MIN_TRANSMISSION) {
+                continue;
+            }
+            windows.push((
+                limits,
+                IsolatedWindow {
+                    obs_indices: vec![index],
+                    transmission: transmitted,
+                },
+            ));
         }
+        let own = windows.iter().position(|(l, _)| *l == own_limits)?;
+        windows.swap(OWN_WINDOW, own);
         Some(Self {
             mass: (precursor_mz - PROTON_MASS) * charge as f32,
-            windows,
+            windows: windows.into_iter().map(|(_, window)| window).collect(),
         })
     }
 
     /// Expected signal of the isotope peak `isotope` of a fragment in the scans of `window`, relative to the
-    /// monoisotopic signal of the fragment of the fully isolated precursor.
+    /// monoisotopic signal of the fragment of the fully transmitted precursor.
     pub fn expected(
         &self,
         window: usize,
@@ -124,24 +210,30 @@ impl IsolatedPrecursor {
         let fragment = isotope_pattern(fragment_mass);
         let rest = isotope_pattern(self.mass - fragment_mass);
         let j = (isotope.max(0) as usize).min(N_PRECURSOR_ISOTOPES - 1);
+        let transmission = &self.windows[window].transmission;
         fragment[j]
             * (j..N_PRECURSOR_ISOTOPES)
-                .filter(|&k| self.windows[window].isolates[k])
-                .map(|k| rest[k - j])
+                .map(|k| transmission[k] * rest[k - j])
                 .sum::<f64>()
     }
 
-    /// The signal rows of the fragments of `precursor` with an expected signal of at least `min_expected`.
+    /// Expected ratio of the M+1 signal to the M0 signal of a fragment in the scans of the own window.
+    pub fn own_window_mplus1_ratio(&self, fragment_mz: f32, fragment_charge: u8) -> f32 {
+        let m0 = self.expected(OWN_WINDOW, fragment_mz, fragment_charge, MONOISOTOPIC);
+        let m1 = self.expected(OWN_WINDOW, fragment_mz, fragment_charge, MPLUS1);
+        (m1 / m0.max(MIN_EXPECTED)) as f32
+    }
+
+    /// The signal rows of the fragments of `precursor` with an expected signal of at least `MIN_EXTRACTED_SIGNAL`.
     ///
     /// The monoisotopic rows of the own window are always rows: they are the fragments of the library. Rows of the
     /// isotope peaks above M0 exist only for the fragments that `isotope_eligible` marks (see
-    /// `isotope_eligible_fragments`).
+    /// `isotope_eligible_fragments`), up to `max_fragment_isotope`.
     pub fn signal_rows(
         &self,
         precursor: &Precursor,
         isotope_eligible: &[bool],
         max_fragment_isotope: IsotopeOffset,
-        min_expected: f64,
     ) -> Vec<SignalRow> {
         let mut rows = Vec::new();
         for window in 0..self.windows.len() {
@@ -157,7 +249,7 @@ impl IsolatedPrecursor {
                         isotope,
                     );
                     let is_library_row = window == OWN_WINDOW && isotope == MONOISOTOPIC;
-                    if expected >= min_expected || is_library_row {
+                    if expected >= MIN_EXTRACTED_SIGNAL || is_library_row {
                         rows.push(SignalRow {
                             window,
                             fragment,
@@ -205,6 +297,78 @@ impl IsolatedPrecursor {
         }
         (xic, mz)
     }
+
+    /// The weight of each quadrupole observation in the sum of the matched-filter estimates of all fragments (see
+    /// `matched_filter` with one group per fragment), divided by the number of fragments. With one window and one
+    /// fully transmitted row per fragment, every weight is 1.
+    pub fn observation_weights(&self, rows: &[SignalRow], n_fragments: usize) -> Vec<(usize, f32)> {
+        let mut norm = vec![0.0f64; n_fragments];
+        for row in rows {
+            norm[row.fragment] += row.expected * row.expected;
+        }
+        let mut window_weight = vec![0.0f64; self.windows.len()];
+        for row in rows {
+            if norm[row.fragment] > 0.0 {
+                window_weight[row.window] += row.expected / norm[row.fragment];
+            }
+        }
+        self.windows
+            .iter()
+            .zip(window_weight)
+            .flat_map(|(window, weight)| {
+                let weight = (weight / n_fragments.max(1) as f64) as f32;
+                window.obs_indices.iter().map(move |&idx| (idx, weight))
+            })
+            .collect()
+    }
+}
+
+/// Matched-filter estimate of the signal of the fully transmitted precursor, per group of rows.
+///
+/// A row r of group g observes `x_r = a_g * E_r + noise`, with the same noise in each row. The least-squares
+/// estimate of `a_g` is `sum(E_r x_r) / sum(E_r^2)`. Rows with a small expected signal get a small weight, so that a
+/// window that records little of the precursor adds little of the signal of other precursors.
+///
+/// Returns the groups in sorted order with the summed expected signal of their rows, their estimated XICs, and the
+/// observed m/z of each cycle (the m/z of the row with the largest weighted intensity). Only the monoisotopic rows
+/// give the m/z if `monoisotopic_mz`.
+pub fn matched_filter<K: Ord + Copy>(
+    rows: &[SignalRow],
+    xic: &Array2<f32>,
+    mz: &Array2<f32>,
+    key: impl Fn(&SignalRow) -> K,
+    monoisotopic_mz: bool,
+) -> (Vec<(K, f64)>, Array2<f32>, Array2<f32>) {
+    let mut keys: Vec<K> = rows.iter().map(&key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let shape = (keys.len(), xic.ncols());
+    let mut estimate = Array2::<f32>::zeros(shape);
+    let mut estimate_mz = Array2::<f32>::zeros(shape);
+    let mut highest = Array2::<f32>::zeros(shape);
+    let mut norm = vec![0.0f64; keys.len()];
+    let mut total = vec![0.0f64; keys.len()];
+    for (index, row) in rows.iter().enumerate() {
+        let group = keys.binary_search(&key(row)).expect("every row has a key");
+        norm[group] += row.expected * row.expected;
+        total[group] += row.expected;
+        let weight = row.expected as f32;
+        let gives_mz = !monoisotopic_mz || row.isotope == MONOISOTOPIC;
+        for cycle in 0..xic.ncols() {
+            let value = weight * xic[[index, cycle]];
+            estimate[[group, cycle]] += value;
+            if gives_mz && value > highest[[group, cycle]] {
+                highest[[group, cycle]] = value;
+                estimate_mz[[group, cycle]] = mz[[index, cycle]];
+            }
+        }
+    }
+    for (group, &n) in norm.iter().enumerate() {
+        if n > 0.0 {
+            estimate.row_mut(group).mapv_inplace(|v| v / n as f32);
+        }
+    }
+    (keys.into_iter().zip(total).collect(), estimate, estimate_mz)
 }
 
 /// Abundance of the isotope peaks 0 to 4 of an averagine peptide part of `mass`, relative to its monoisotopic peak.

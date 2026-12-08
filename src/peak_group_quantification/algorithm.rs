@@ -16,7 +16,7 @@ use numpy::ndarray::Axis;
 
 use super::isotope_windows;
 use super::QuantificationParameters;
-use crate::isolation::IsolatedPrecursor;
+use crate::isolation::{IsolatedPrecursor, Transmission};
 
 pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     params: &QuantificationParameters,
@@ -45,11 +45,14 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
                         lib.elution_group_members(precursor.precursor_idx),
                         params.tolerance_ppm,
                     );
-                    if params.isotope_windows {
+                    if params.isolation_windows {
                         // None if the precursor charge is unknown: then only the own window is quantified
-                        if let Some(isolation) =
-                            IsolatedPrecursor::new(dia_data, precursor.mz, precursor.charge)
-                        {
+                        if let Some(isolation) = IsolatedPrecursor::new(
+                            dia_data,
+                            precursor.mz,
+                            precursor.charge,
+                            &Transmission::default(),
+                        ) {
                             return isotope_windows::quantify(
                                 params, dia_data, &precursor, &eligible, &isolation, candidate,
                             );

@@ -8,25 +8,22 @@
 //! - It admits the candidates with an evidence weight above a minimum, see `evidence_weight`. The evidence weight
 //!   combines the selection score with the selection evidence, which does not scale with intensity. It is learned
 //!   in each run from the precursors that the calibration identified and from the decoys.
-//! - The minimum is the one that admits a fixed number of candidates for each precursor that the evidence weight
-//!   identifies by itself, see `evidence_identifications`. A cutoff from the scores of the weakest identified
-//!   precursors differs from search to search of the same file. The number of precursors that the evidence weight
-//!   identifies does not.
+//! - The minimum follows from where the precursors that the calibration identified are in the ranking by evidence
+//!   weight. The reference depth is the number of best candidates that hold half of them, and
+//!   `CANDIDATES_PER_REFERENCE_CANDIDATE` times as many candidates are admitted. A cutoff from the weakest of the
+//!   identified precursors differs from search to search of the same file; where half of them are does not. The
+//!   less the evidence weight tells in a run, the deeper they are and the more candidates are admitted, up to all.
 //!
 //! The rule is fitted on the candidates of a sample of the library. Selection then applies it to each candidate
 //! of the other precursors as soon as it is found. Only the candidates of the sample are held before the
 //! admission, whatever the size of the library.
 
-mod evidence_identifications;
 mod evidence_weight;
 mod logistic_regression;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
 use crate::candidate::Candidate;
-use evidence_identifications::{num_identified, PrecursorWeight};
 use evidence_weight::EvidenceWeight;
 pub use evidence_weight::{fold_of, Example};
 
@@ -34,14 +31,10 @@ pub use evidence_weight::{fold_of, Example};
 /// minimum weight. More precursors make both more precise, and more candidates are held until the rule is fitted.
 pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 
-/// A precursor counts as identified by its evidence weight down to the weight at which the decoys reach this share
-/// of the targets.
-const EVIDENCE_FDR: f64 = 0.05;
-
-/// Number of candidates that are admitted for each precursor that the evidence weight identifies. Scoring identifies
-/// precursors far below those in the ranking by evidence weight. In searches that admitted a given number of
-/// candidates, fewer than this lost identifications and more gained none.
-const CANDIDATES_PER_IDENTIFICATION: usize = 55;
+/// Number of candidates that are admitted for each candidate of the reference depth. The precursors that scoring
+/// identifies are weaker than those of the calibration and far deeper in the ranking. Fewer admitted candidates
+/// lose identifications, and they leave more false targets for each decoy among the admitted candidates.
+const CANDIDATES_PER_REFERENCE_CANDIDATE: usize = 200;
 
 /// The fitted rule that says which candidates are admitted to scoring.
 pub struct AdmissionRule {
@@ -51,13 +44,12 @@ pub struct AdmissionRule {
 
 impl AdmissionRule {
     /// Fits the rule on the candidates of a sample of the library, or returns None if the sample has too few
-    /// examples or the evidence weight identifies no precursor.
+    /// examples.
     ///
     /// `examples[i]`, `folds[i]` and `is_representative[i]` belong to `sample[i]`. The examples fit the evidence
-    /// weight. The representative candidates are those of precursors that were sampled whatever they are, and every
-    /// candidate of a decoy among them has to be a `Decoy` example. `CANDIDATES_PER_IDENTIFICATION` of them are
-    /// admitted for each of their precursors that the evidence weight identifies. The other candidates of the
-    /// sample are there only as examples.
+    /// weight. The representative candidates are those of precursors that were sampled whatever they are: the
+    /// reference depth is counted in them, and `CANDIDATES_PER_REFERENCE_CANDIDATE` times as many of them are
+    /// admitted. The other candidates of the sample are there only as examples.
     pub fn fit(
         sample: &[Candidate],
         examples: &[Example],
@@ -65,37 +57,30 @@ impl AdmissionRule {
         is_representative: &[bool],
     ) -> Option<Self> {
         let evidence_weight = EvidenceWeight::fit(sample, examples, folds)?;
-        let representative: Vec<usize> = (0..sample.len())
+        let weight_of = |i: usize| evidence_weight.of(&sample[i], folds[i]);
+        let mut weights: Vec<f64> = (0..sample.len())
             .filter(|&i| is_representative[i])
+            .map(weight_of)
             .collect();
-        let mut weights: Vec<f64> = representative
-            .iter()
-            .map(|&i| evidence_weight.of(&sample[i], folds[i]))
-            .collect();
+        weights.sort_unstable_by(|a, b| b.total_cmp(a));
 
-        let mut best_of_precursor: HashMap<usize, PrecursorWeight> = HashMap::new();
-        for (&i, &weight) in representative.iter().zip(&weights) {
-            best_of_precursor
-                .entry(sample[i].precursor_idx)
-                .and_modify(|best| best.weight = best.weight.max(weight))
-                .or_insert(PrecursorWeight {
-                    weight,
-                    is_decoy: examples[i] == Example::Decoy,
-                });
-        }
-        let num_identified_precursors =
-            num_identified(best_of_precursor.into_values().collect(), EVIDENCE_FDR);
-        if num_identified_precursors == 0 {
-            return None;
-        }
+        // Depth of an identified example: the number of representative candidates with at least its weight.
+        let mut depths: Vec<usize> = (0..sample.len())
+            .filter(|&i| examples[i] == Example::Identified)
+            .map(|i| {
+                let weight = weight_of(i);
+                weights.partition_point(|&other| other >= weight)
+            })
+            .collect();
+        depths.sort_unstable();
+        let reference_depth = depths[depths.len() / 2];
 
         let num_admitted =
-            (CANDIDATES_PER_IDENTIFICATION * num_identified_precursors).min(weights.len());
-        weights.sort_unstable_by(|a, b| b.total_cmp(a));
+            (CANDIDATES_PER_REFERENCE_CANDIDATE * reference_depth).clamp(1, weights.len());
         let min_weight = weights[num_admitted - 1];
         println!(
-            "Admission rule: the evidence weight identifies {num_identified_precursors} precursors of the sample; an evidence \
-             weight of at least {min_weight:.3} admits {num_admitted} of {} sampled candidates",
+            "Admission rule: the best {reference_depth} sampled candidates hold half of the identified precursors; an \
+             evidence weight of at least {min_weight:.3} admits {num_admitted} of {} sampled candidates",
             weights.len()
         );
         Some(Self {

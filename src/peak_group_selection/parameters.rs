@@ -49,7 +49,8 @@ impl SelectionParameters {
             // width in seconds, df the degrees of freedom. Its log density, zero at the predicted RT, is added to the
             // selection score.
             rt_prior: None,
-            // If set, selection keeps only the peak groups with a score above this value.
+            // If set, selection keeps only the peak groups with a score above this value, or about as many chosen by
+            // their evidence weight, see `PeakGroupSelection::search`.
             score_cutoff: None,
             // A local maximum of the selection score is a candidate only if it is a separate peak: between it and
             // every better candidate of the precursor, the score falls by this value or more below its own score.

@@ -5,6 +5,7 @@ use pyo3::PyErr;
 pub mod benchmark;
 pub mod calibration;
 pub mod candidate;
+pub mod candidate_admission;
 pub mod constants;
 pub mod convolution;
 mod dense_xic_observation;

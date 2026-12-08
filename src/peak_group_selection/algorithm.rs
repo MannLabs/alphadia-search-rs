@@ -1,13 +1,17 @@
-use numpy::ndarray::Array1;
+use numpy::ndarray::{s, Array1, Array2};
 use rayon::prelude::*;
 use std::cmp::min;
+use std::collections::HashSet;
 use std::time::Instant;
 
-use crate::candidate::{Candidate, CandidateCollection};
+use crate::candidate::{Candidate, CandidateCollection, SelectionEvidence};
+use crate::candidate_admission::{fold_of, AdmissionRule, Example, NUM_REPRESENTATIVE_PRECURSORS};
 use crate::convolution::convolution;
 use crate::dense_xic_observation::DenseXICObservation;
 use crate::kernel::GaussianKernel;
-use crate::precursor::Precursor;
+use crate::peak_group_scoring::apex_coincidence::{
+    calculate_apex_coincidence_evidence, cycle_range,
+};
 use crate::score::axis_log_dot_product;
 use crate::traits::DIADataTrait;
 use crate::SpecLibFlat;
@@ -122,45 +126,202 @@ pub(super) fn separate_peaks(
     peaks
 }
 
+/// The selection evidence of a candidate with its apex in column `apex` of `fragment_xics`.
+///
+/// `fragment_xics` holds the traces (fragments x cycles) that selection extracted over the retention time
+/// tolerance. `library_intensities` holds one value per fragment, and `abs_delta_rt` is the distance in seconds of
+/// the apex to the retention time of the precursor.
+pub(super) fn selection_evidence(
+    fragment_xics: &Array2<f32>,
+    apex: usize,
+    library_intensities: &[f32],
+    abs_delta_rt: f32,
+) -> SelectionEvidence {
+    let (start, stop) = cycle_range(apex, fragment_xics.ncols());
+    let xics_around_apex = fragment_xics.slice(s![.., start..stop]).to_owned();
+    SelectionEvidence {
+        abs_delta_rt,
+        apex_coincidence: calculate_apex_coincidence_evidence(
+            &xics_around_apex,
+            apex - start,
+            library_intensities,
+        ),
+    }
+}
+
+/// Which of the candidates of a precursor selection keeps.
+enum Admission<'a> {
+    All,
+    /// the candidates with a selection score above the value
+    ScoreAbove(f32),
+    /// the candidates that the rule admits
+    ByEvidence(&'a AdmissionRule),
+}
+
+impl Admission<'_> {
+    /// Whether a candidate of `fold` is kept.
+    fn keeps(&self, candidate: &Candidate, fold: usize) -> bool {
+        match self {
+            Admission::All => true,
+            Admission::ScoreAbove(score_cutoff) => candidate.score > *score_cutoff,
+            Admission::ByEvidence(rule) => rule.admits(candidate, fold),
+        }
+    }
+}
+
+/// The candidates of the precursors that were selected before the others, without admission.
+#[derive(Default)]
+struct Preselected {
+    /// index in the library of the precursor of each candidate, ascending
+    precursor: Vec<usize>,
+    candidates: Vec<Candidate>,
+}
+
+impl Preselected {
+    /// The candidates of precursor `index`. Empty if the precursor was not selected before, or has no candidate.
+    fn candidates_of(&self, index: usize) -> &[Candidate] {
+        let start = self
+            .precursor
+            .partition_point(|&precursor| precursor < index);
+        let stop = self
+            .precursor
+            .partition_point(|&precursor| precursor <= index);
+        &self.candidates[start..stop]
+    }
+}
+
 /// Generic search function that works with any type implementing DIADataTrait
 pub(super) fn search_generic<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     lib: &SpecLibFlat,
 ) -> CandidateCollection {
-    let start_time = Instant::now();
+    let admission = match params.score_cutoff {
+        Some(score_cutoff) => Admission::ScoreAbove(score_cutoff),
+        None => Admission::All,
+    };
+    search_all_precursors(params, dia_data, lib, &admission, &Preselected::default())
+}
+
+/// Selects the candidates of all precursors and keeps about as many as have a score above `score_cutoff`: those
+/// that an admission rule admits, see `candidate_admission`.
+///
+/// The rule is fitted on the candidates of a sample of the library, which are selected first: about
+/// `NUM_REPRESENTATIVE_PRECURSORS` precursors at a fixed stride, and the precursors in `identified_precursor_idx`.
+/// The best candidates of the identified precursors and the candidates of the decoys at the stride are the
+/// examples. If they are too few for a rule, the candidates with a score above `score_cutoff` are kept.
+///
+/// Only the candidates of the sample are held before the admission. The rule is applied to the candidates of the
+/// other precursors as soon as they are found.
+pub(super) fn search_with_admission_generic<T: DIADataTrait + Sync>(
+    params: &SelectionParameters,
+    dia_data: &T,
+    lib: &SpecLibFlat,
+    score_cutoff: f32,
+    identified_precursor_idx: &[usize],
+) -> CandidateCollection {
+    let kernel = selection_kernel(params, dia_data);
+    let stride = lib
+        .num_precursors()
+        .div_ceil(NUM_REPRESENTATIVE_PRECURSORS)
+        .max(1);
+    let is_at_stride = |index: usize| index.is_multiple_of(stride);
+    let identified: HashSet<usize> = identified_precursor_idx
+        .iter()
+        .filter_map(|&precursor_idx| lib.position_of(precursor_idx))
+        .collect();
+    let (precursor, candidates): (Vec<usize>, Vec<Candidate>) = (0..lib.num_precursors())
+        .into_par_iter()
+        .filter(|&index| is_at_stride(index) || identified.contains(&index))
+        .flat_map_iter(|index| {
+            search_precursor(params, dia_data, &kernel, lib, index, &Admission::All)
+                .into_iter()
+                .map(move |candidate| (index, candidate))
+        })
+        .unzip();
+    let sample = Preselected {
+        precursor,
+        candidates,
+    };
+
+    let examples: Vec<Example> = sample
+        .precursor
+        .iter()
+        .zip(&sample.candidates)
+        .map(|(&index, candidate)| {
+            // Rank 0 is the candidate with the best selection score of its precursor.
+            if candidate.rank == 0 && identified.contains(&index) {
+                Example::Identified
+            } else if lib.is_decoy(index) && is_at_stride(index) {
+                Example::Decoy
+            } else {
+                Example::Unlabelled
+            }
+        })
+        .collect();
+    let folds: Vec<usize> = sample
+        .precursor
+        .iter()
+        .map(|&index| fold_of(lib.elution_group_idx(index)))
+        .collect();
+    let is_representative: Vec<bool> = sample
+        .precursor
+        .iter()
+        .map(|&index| is_at_stride(index))
+        .collect();
+
+    let rule = AdmissionRule::fit(
+        &sample.candidates,
+        &examples,
+        &folds,
+        &is_representative,
+        score_cutoff,
+    );
+    let admission = match &rule {
+        Some(rule) => Admission::ByEvidence(rule),
+        None => Admission::ScoreAbove(score_cutoff),
+    };
+    search_all_precursors(params, dia_data, lib, &admission, &sample)
+}
+
+/// The kernel that the fragment traces are convolved with.
+fn selection_kernel<T: DIADataTrait>(params: &SelectionParameters, dia_data: &T) -> GaussianKernel {
     // fwhm_rt is in seconds, the convolution runs on the cycle grid.
-    let kernel = GaussianKernel::new(
+    GaussianKernel::new(
         params.fwhm_rt,
         1.0, // sigma_scale_rt
         params.kernel_size,
         dia_data.rt_index().delta_t(),
-    );
-    // Parallel iteration over precursor indices with filter_map to collect candidates
+    )
+}
+
+/// The candidates of all precursors of `lib` that `admission` keeps. A precursor with candidates in `preselected`
+/// is not searched again.
+fn search_all_precursors<T: DIADataTrait + Sync>(
+    params: &SelectionParameters,
+    dia_data: &T,
+    lib: &SpecLibFlat,
+    admission: &Admission,
+    preselected: &Preselected,
+) -> CandidateCollection {
+    let start_time = Instant::now();
+    let kernel = selection_kernel(params, dia_data);
     let candidates: Vec<Candidate> = (0..lib.num_precursors())
         .into_par_iter()
-        .filter_map(|i| {
-            let precursor = lib.get_precursor_filtered(
-                i,
-                true, // Always filter non-zero intensities for scoring
-                true, // Filter Y1 ions by default
-                true, // b1, b2, y1 and y2 add signal at many wrong retention times
-                params.top_k_fragments,
-            );
-            search_precursor_generic(
-                params,
-                dia_data,
-                &kernel,
-                &precursor,
-                params.mass_tolerance,
-                params.rt_tolerance,
-                params.candidate_count,
-            )
+        .flat_map_iter(|index| {
+            let found_before = preselected.candidates_of(index);
+            if found_before.is_empty() {
+                return search_precursor(params, dia_data, &kernel, lib, index, admission);
+            }
+            let fold = fold_of(lib.elution_group_idx(index));
+            found_before
+                .iter()
+                .filter(|candidate| admission.keeps(candidate, fold))
+                .cloned()
+                .collect()
         })
-        .flatten()
         .collect();
-    let end_time = Instant::now();
-    let duration = end_time.duration_since(start_time);
+    let duration = start_time.elapsed();
 
     let precursors_per_second = lib.num_precursors() as f32 / duration.as_secs_f32();
     println!("Precursors per second: {precursors_per_second:?}");
@@ -169,24 +330,31 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
     CandidateCollection::from_vec(candidates)
 }
 
-/// Generic precursor search function that works with any type implementing DIADataTrait
-fn search_precursor_generic<T: DIADataTrait>(
+/// The candidates of precursor `index` of `lib` that `admission` keeps.
+fn search_precursor<T: DIADataTrait>(
     params: &SelectionParameters,
     dia_data: &T,
     kernel: &GaussianKernel,
-    precursor: &Precursor,
-    mass_tolerance: f32,
-    rt_tolerance: f32,
-    candidate_count: usize,
-) -> Option<Vec<Candidate>> {
-    let (cycle_start_idx, cycle_stop_idx) =
-        dia_data
-            .rt_index()
-            .get_cycle_idx_limits(precursor.rt, rt_tolerance, params.kernel_size);
+    lib: &SpecLibFlat,
+    index: usize,
+    admission: &Admission,
+) -> Vec<Candidate> {
+    let precursor = lib.get_precursor_filtered(
+        index,
+        true, // Always filter non-zero intensities for scoring
+        true, // Filter Y1 ions by default
+        true, // b1, b2, y1 and y2 add signal at many wrong retention times
+        params.top_k_fragments,
+    );
+    let (cycle_start_idx, cycle_stop_idx) = dia_data.rt_index().get_cycle_idx_limits(
+        precursor.rt,
+        params.rt_tolerance,
+        params.kernel_size,
+    );
 
     // Validate cycle range
     if cycle_stop_idx <= cycle_start_idx {
-        return None;
+        return Vec::new();
     }
 
     // Create dense XIC observation using the filtered precursor fragments
@@ -195,10 +363,9 @@ fn search_precursor_generic<T: DIADataTrait>(
         precursor.mz,
         cycle_start_idx,
         cycle_stop_idx,
-        mass_tolerance,
+        params.mass_tolerance,
         &precursor.fragment_mz,
     );
-
     let convolved_xic = convolution(kernel, &dense_xic_obs.dense_xic);
 
     let mut score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity);
@@ -215,13 +382,15 @@ fn search_precursor_generic<T: DIADataTrait>(
     }
 
     let (local_maxima_indices, _) = find_local_maxima(&score, cycle_start_idx);
+    // Only separate peaks become candidates. The admission then decides which of them are scored.
     let peak_indices = separate_peaks(
         &score,
         &local_maxima_indices,
         cycle_start_idx,
         params.min_prominence,
-        candidate_count,
+        params.candidate_count,
     );
+    let fold = fold_of(lib.elution_group_idx(index));
 
     let mut candidates = Vec::new();
 
@@ -229,8 +398,8 @@ fn search_precursor_generic<T: DIADataTrait>(
         let score = score[cycle_center_idx - cycle_start_idx];
         // The maxima are in descending score order. Thus the candidates above the cutoff come first, and
         // their ranks start at 0 without gaps.
-        if let Some(score_cutoff) = params.score_cutoff {
-            if score.is_nan() || score <= score_cutoff {
+        if let Admission::ScoreAbove(score_cutoff) = admission {
+            if score.is_nan() || score <= *score_cutoff {
                 break;
             }
         }
@@ -248,10 +417,20 @@ fn search_precursor_generic<T: DIADataTrait>(
             cycle_start_idx,
             cycle_center_idx,
             cycle_stop_idx,
-        );
+        )
+        .with_selection_evidence(selection_evidence(
+            &dense_xic_obs.dense_xic,
+            cycle_center_idx - dense_xic_obs.cycle_start_idx,
+            &precursor.fragment_intensity,
+            (dia_data.rt_index().rt[cycle_center_idx] - precursor.rt).abs(),
+        ));
 
-        candidates.push(candidate);
+        // The evidence weight does not follow the score order: a later candidate can be admitted when an
+        // earlier one is not, and the admitted candidates keep their ranks.
+        if admission.keeps(&candidate, fold) {
+            candidates.push(candidate);
+        }
     }
 
-    Some(candidates)
+    candidates
 }

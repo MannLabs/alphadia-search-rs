@@ -17,6 +17,15 @@ use pyo3::types::{PyDict, PyDictMethods};
 
 /// gamma of the quality weights, which come with the fragment censoring correction.
 const QUALITY_EXPONENT: f64 = 1.5;
+/// Experiment only: overrides QUALITY_EXPONENT.
+const QUALITY_EXPONENT_ENV: &str = "ALPHADIA_VARMODEL_QUALITY_EXPONENT";
+
+fn quality_exponent() -> f64 {
+    std::env::var(QUALITY_EXPONENT_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(QUALITY_EXPONENT)
+}
 
 #[doc = include_str!("DOCS.md")]
 #[pyclass]
@@ -107,7 +116,7 @@ impl VarModelQuantification {
             &FitConfig {
                 fragment_censoring_correction,
                 quality_exponent: if fragment_censoring_correction {
-                    QUALITY_EXPONENT
+                    quality_exponent()
                 } else {
                     0.0
                 },

@@ -993,9 +993,43 @@ fn test_calculate_fwhm_rt_no_crossing_clamps_to_window() {
     assert!((fwhm - 2.0).abs() < 1e-6);
 }
 
+/// The ion-coverage features of a candidate of a precursor with these fragments, with the `IonCoverageLibrary` of
+/// the precursor built from the same fragments.
+#[allow(clippy::too_many_arguments)]
+fn ion_coverage_features_of_fragments(
+    library_intensities: &[f32],
+    observation_intensities: &[f32],
+    correlations: &[f32],
+    fragment_types: &[u8],
+    fragment_numbers: &[u8],
+    fragment_charges: &[u8],
+    naa: u8,
+    top_k_fragments: usize,
+) -> (
+    super::ion_coverage::IonCoverageFeatures,
+    super::utils::FragmentValues<super::ion_coverage::IonEvidence>,
+) {
+    let library = super::ion_coverage::IonCoverageLibrary::new(
+        library_intensities,
+        fragment_types,
+        fragment_numbers,
+        fragment_charges,
+        top_k_fragments,
+    );
+    super::ion_coverage::calculate_ion_coverage_features(
+        &library,
+        library_intensities,
+        observation_intensities,
+        correlations,
+        fragment_types,
+        fragment_numbers,
+        fragment_charges,
+        naa,
+    )
+}
+
 #[test]
 fn test_calculate_ion_coverage_features_ion_lengths() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     let fragment_numbers = [2u8, 3, 6, 8];
     let correlations = [0.9f32, 0.2, 0.8, 0.6];
     let intensities = [10.0f32, 10.0, 30.0, 50.0];
@@ -1006,7 +1040,7 @@ fn test_calculate_ion_coverage_features_ion_lengths() {
         FragmentType::Y,
     ];
 
-    let (features, _) = calculate_ion_coverage_features(
+    let (features, _) = ion_coverage_features_of_fragments(
         &[1.0f32; 4],
         &intensities,
         &correlations,
@@ -1029,8 +1063,8 @@ fn test_calculate_ion_coverage_features_ion_lengths() {
 
 #[test]
 fn test_calculate_ion_coverage_features_without_signal() {
-    use super::ion_coverage::{calculate_ion_coverage_features, IonCoverageFeatures};
-    let (features, _) = calculate_ion_coverage_features(
+    use super::ion_coverage::IonCoverageFeatures;
+    let (features, _) = ion_coverage_features_of_fragments(
         &[1.0f32, 1.0],
         &[0.0f32, 0.0],
         &[0.0f32, 0.0],
@@ -1046,7 +1080,6 @@ fn test_calculate_ion_coverage_features_without_signal() {
 
 #[test]
 fn test_calculate_ion_coverage_features() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     let library = [4.0f32, 2.0, 1.0, 1.0];
     let observed = [8.0f32, 4.0, 0.0, 2.0];
     let correlations = [0.75f32, 0.625, 0.0, 0.25];
@@ -1059,7 +1092,7 @@ fn test_calculate_ion_coverage_features() {
     let numbers = [9u8, 2, 5, 3];
     let charges = [1u8, 1, 2, 2];
 
-    let (features, _) = calculate_ion_coverage_features(
+    let (features, _) = ion_coverage_features_of_fragments(
         &library,
         &observed,
         &correlations,
@@ -1086,13 +1119,12 @@ fn test_calculate_ion_coverage_features() {
 
 #[test]
 fn test_calculate_ion_coverage_features_ion_evidence_in_intensity_rank_order() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     // scored in m/z order; the library intensity ranks order them by intensity
     let library = [1.0f32, 4.0, 2.0, 1.0];
     let observed = [0.0f32, 8.0, 4.0, 2.0];
     let correlations = [0.0f32, 0.75, 0.625, -0.25];
 
-    let (_, evidence) = calculate_ion_coverage_features(
+    let (_, evidence) = ion_coverage_features_of_fragments(
         &library,
         &observed,
         &correlations,
@@ -2152,7 +2184,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
     let inputs = evidence
         .iter()
         .map(|ion_evidence| CrossCandidateInput {
-            ion_evidence: ion_evidence.clone(),
+            ion_evidence: ion_evidence.clone().into(),
             window_share: window_share_entry(1, 0, 0.0),
         })
         .collect();
@@ -2169,4 +2201,107 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         assert_eq!(ion_fisher_lib, model.fisher(ion_evidence));
     }
     assert!(features[0].ion_coverage.unwrap().ion_fisher_lib > 0.0);
+}
+
+mod observation_tests {
+    use crate::candidate::Candidate;
+    use crate::dense_xic_observation::DenseXICMZObservation;
+    use crate::dia_data::AlphaRawView;
+    use crate::dia_data_builder::DIADataBuilder;
+    use crate::isotope::MONOISOTOPIC;
+    use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
+    use crate::precursor::Precursor;
+    use crate::utils::calculate_fragment_mz_and_errors;
+    use numpy::ndarray::{ArrayView1, ArrayView4};
+
+    const NUM_CYCLES: usize = 8;
+    const PEAKS_PER_CYCLE: usize = 40;
+    const FRAGMENT_MZ: [f32; 3] = [400.0, 400.02, 650.0];
+
+    fn precursor() -> Precursor {
+        let n = FRAGMENT_MZ.len();
+        Precursor {
+            precursor_idx: 0,
+            mz: 500.0,
+            mz_library: 500.0,
+            rt: 10.0,
+            rt_library: 10.0,
+            naa: 20,
+            fragment_mz: FRAGMENT_MZ.to_vec(),
+            fragment_mz_library: FRAGMENT_MZ.to_vec(),
+            fragment_intensity: vec![1.0; n],
+            fragment_cardinality: vec![1; n],
+            fragment_charge: vec![1; n],
+            fragment_loss_type: vec![0; n],
+            fragment_number: (2..2 + n as u8).collect(),
+            fragment_position: (2..2 + n as u8).collect(),
+            fragment_type: vec![crate::constants::FragmentType::Y; n],
+            fragment_isotope: vec![MONOISOTOPIC; n],
+        }
+    }
+
+    #[test]
+    fn test_mass_errors_are_the_intensity_weighted_mean_of_the_peaks() {
+        // Given: one isolation window with many peaks around two close fragments in every cycle
+        let cycles: Vec<i64> = (0..NUM_CYCLES as i64).collect();
+        let peak_start: Vec<i64> = cycles.iter().map(|c| c * PEAKS_PER_CYCLE as i64).collect();
+        let peak_stop: Vec<i64> = peak_start
+            .iter()
+            .map(|s| s + PEAKS_PER_CYCLE as i64)
+            .collect();
+        let rt: Vec<f32> = cycles.iter().map(|&c| c as f32).collect();
+        let mut state = 7u32;
+        let mut random = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut peak_mz = Vec::new();
+        let mut peak_intensity = Vec::new();
+        for _ in 0..NUM_CYCLES {
+            let mut mz: Vec<f32> = (0..PEAKS_PER_CYCLE)
+                .map(|_| 399.98 + 0.06 * random())
+                .collect();
+            mz.sort_by(f32::total_cmp);
+            peak_intensity.extend(mz.iter().map(|_| 1.0 + 1e6 * random() * random()));
+            peak_mz.extend(mz);
+        }
+        let (delta_scan, lower, upper) = (
+            vec![0i64; NUM_CYCLES],
+            vec![499.0f32; NUM_CYCLES],
+            vec![501.0f32; NUM_CYCLES],
+        );
+        let cycle_data = [5.0f32];
+        let alpha_raw = AlphaRawView {
+            spectrum_delta_scan_idx: ArrayView1::from(&delta_scan),
+            isolation_lower_mz: ArrayView1::from(&lower),
+            isolation_upper_mz: ArrayView1::from(&upper),
+            spectrum_peak_start_idx: ArrayView1::from(&peak_start),
+            spectrum_peak_stop_idx: ArrayView1::from(&peak_stop),
+            spectrum_cycle_idx: ArrayView1::from(&cycles),
+            spectrum_rt: ArrayView1::from(&rt),
+            peak_mz: ArrayView1::from(&peak_mz),
+            peak_intensity: ArrayView1::from(&peak_intensity),
+            cycle: ArrayView4::from_shape([1, 1, 1, 1], &cycle_data).unwrap(),
+        };
+        let dia_data = DIADataBuilder::from_alpha_raw(&alpha_raw);
+        let mass_tolerance = 30.0;
+        let candidate = Candidate::new(0, 0, 1.0, 1, 4, 7);
+
+        // When: the candidate is observed
+        let context = PrecursorContext::new(&dia_data, precursor(), None, mass_tolerance, 12);
+        let mut observation = PeakGroupObservation::default();
+        observation.observe(&dia_data, &context, &candidate);
+
+        // Then: the XICs and the mass errors are those of the dense XIC and m/z matrices
+        let dense =
+            DenseXICMZObservation::new(&dia_data, 500.0, 1, 7, mass_tolerance, &FRAGMENT_MZ);
+        let (_, expected_errors) =
+            calculate_fragment_mz_and_errors(&dense.dense_mz, &dense.dense_xic, &FRAGMENT_MZ);
+        assert_eq!(observation.xic(), dense.dense_xic);
+        assert!(observation.monoisotopic_intensities[0] > 0.0);
+        assert_eq!(observation.mass_errors[2], 0.0);
+        for (error, expected) in observation.mass_errors.iter().zip(&expected_errors) {
+            assert!((error - expected).abs() < 0.2, "{error} != {expected}");
+        }
+    }
 }

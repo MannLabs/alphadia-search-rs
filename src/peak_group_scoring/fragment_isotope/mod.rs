@@ -93,16 +93,14 @@ pub fn calculate_fragment_isotope_features(
     if n == 0 {
         return features;
     }
-    let dense_xic = isotopes.monoisotopic.view();
-    let mplus1_xic = isotopes.mplus1.view();
-    let mminus1_xic = isotopes.mminus1.view();
-    let eligible = &isotopes.eligible;
-    let observation_intensities = &isotopes.monoisotopic_intensities;
+    let dense_xic = isotopes.monoisotopic;
+    let mplus1_xic = isotopes.mplus1;
+    let mminus1_xic = isotopes.mminus1;
+    let eligible = isotopes.eligible;
+    let observation_intensities = isotopes.monoisotopic_intensities;
     let library_intensities = &precursor.fragment_intensity;
     let (fragment_mz, fragment_charge) = (&precursor.fragment_mz, &precursor.fragment_charge);
 
-    let mplus1_intensities = mplus1_xic.sum_axis(Axis(1));
-    let mminus1_intensities = mminus1_xic.sum_axis(Axis(1));
     let library_total: f32 = (0..n)
         .filter(|&i| eligible[i])
         .map(|i| library_intensities[i])
@@ -125,7 +123,7 @@ pub fn calculate_fragment_isotope_features(
         let mplus1_correlation = calculate_correlation_safe(&trace, &row_slice(mplus1_xic, i));
         let mminus1_correlation = calculate_correlation_safe(&trace, &row_slice(mminus1_xic, i));
 
-        let mplus1_observed = mplus1_intensities[i];
+        let mplus1_observed = mplus1_xic.row(i).sum();
         let mplus1_ratio_error = if mplus1_observed > 0.0 {
             ((mplus1_observed / observed)
                 / expected_mplus1_ratio(fragment_mz[i], fragment_charge[i]))
@@ -140,7 +138,7 @@ pub fn calculate_fragment_isotope_features(
         mplus1_correlation_sum += observed * mplus1_correlation;
         mplus1_ratio_error_sum += observed * mplus1_ratio_error;
         mminus1_correlation_sum += observed * mminus1_correlation;
-        mminus1_observed_total += mminus1_intensities[i];
+        mminus1_observed_total += mminus1_xic.row(i).sum();
         if mplus1_correlation > COELUTION_MIN_CORRELATION {
             features.mplus1_count += 1.0;
             mplus1_library += library_intensities[i];

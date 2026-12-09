@@ -13,7 +13,7 @@
 //! All values are finite, never NaN, because NaN rows are dropped before the classifier.
 
 use crate::window_groups::{WindowGroups, NO_WINDOW_GROUP};
-use numpy::ndarray::Array2;
+use numpy::ndarray::{ArrayBase, Data, Ix2};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -58,8 +58,8 @@ pub struct WindowShareEntry {
 /// * `quadrupole_observation_indices` - the quadrupole observations the XICs were extracted from
 /// * `cycle_intensities` - summed MS2 intensity per quadrupole observation and cycle (`cycle_intensity_sums`)
 /// * `window_group` - the window group of the precursor, which the candidate is compared in
-pub fn window_share_entry(
-    dense_xic: &Array2<f32>,
+pub fn window_share_entry<S: Data<Elem = f32>>(
+    dense_xic: &ArrayBase<S, Ix2>,
     median_profile: &[f32],
     cycle_start: usize,
     cycle_center: usize,
@@ -136,7 +136,11 @@ pub fn apex_column(median_profile: &[f32], fallback: usize) -> usize {
 ///
 /// Capped at 1: a raw peak within the m/z tolerance of two fragments is counted in both XIC rows but only once in
 /// `window_intensity`, so the plain ratio can exceed 1.
-pub fn apex_window_signal_frac(xic: &Array2<f32>, apex: usize, window_intensity: f32) -> f32 {
+pub fn apex_window_signal_frac<S: Data<Elem = f32>>(
+    xic: &ArrayBase<S, Ix2>,
+    apex: usize,
+    window_intensity: f32,
+) -> f32 {
     if apex >= xic.shape()[1] || window_intensity <= 0.0 {
         return 0.0;
     }

@@ -922,6 +922,33 @@ impl SpecLibFlat {
             .resize(selected.len(), MONOISOTOPIC);
     }
 
+    /// Sets `precursor` to the precursor `precursor_idx` as `fill_precursor_filtered` does. Returns false and leaves
+    /// `precursor` as it is if the precursor is not in this view.
+    pub fn fill_precursor_by_idx_filtered(
+        &self,
+        precursor_idx: usize,
+        non_zero: bool,
+        filter_y1_ions: bool,
+        filter_short_ions: bool,
+        top_k_fragments: usize,
+        precursor: &mut Precursor,
+    ) -> bool {
+        match self.position_of(precursor_idx) {
+            Some(index) => {
+                self.fill_precursor_filtered(
+                    index,
+                    non_zero,
+                    filter_y1_ions,
+                    filter_short_ions,
+                    top_k_fragments,
+                    precursor,
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn get_precursor_by_idx_filtered(
         &self,
         precursor_idx: usize,

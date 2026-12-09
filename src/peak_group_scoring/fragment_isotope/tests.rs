@@ -34,23 +34,29 @@ fn precursor() -> Precursor {
     }
 }
 
-fn isotope_xics(mplus1: &Array2<f32>, mminus1: &Array2<f32>, eligible: &[bool]) -> IsotopeXics {
-    IsotopeXics {
-        eligible: eligible.to_vec(),
-        mplus1: mplus1.clone(),
-        mminus1: mminus1.clone(),
-        monoisotopic: fragment_xic(),
-        monoisotopic_intensities: OBSERVED.to_vec(),
-    }
-}
-
 fn calculate(
     mplus1_xic: &Array2<f32>,
     mminus1_xic: &Array2<f32>,
     correlations: &[f32],
 ) -> FragmentIsotopeFeatures {
+    calculate_with_eligible(mplus1_xic, mminus1_xic, correlations, &[true, true])
+}
+
+fn calculate_with_eligible(
+    mplus1_xic: &Array2<f32>,
+    mminus1_xic: &Array2<f32>,
+    correlations: &[f32],
+    eligible: &[bool],
+) -> FragmentIsotopeFeatures {
+    let monoisotopic = fragment_xic();
     calculate_fragment_isotope_features(
-        &isotope_xics(mplus1_xic, mminus1_xic, &[true, true]),
+        &IsotopeXics {
+            eligible,
+            mplus1: mplus1_xic.view(),
+            mminus1: mminus1_xic.view(),
+            monoisotopic: monoisotopic.view(),
+            monoisotopic_intensities: &OBSERVED,
+        },
         &precursor(),
         correlations,
     )
@@ -142,11 +148,7 @@ fn test_fragment_isotopes_of_an_ineligible_fragment_do_not_count() {
     let isotope_xic = fragment_xic();
 
     // When: the features are calculated
-    let features = calculate_fragment_isotope_features(
-        &isotope_xics(&isotope_xic, &isotope_xic, &[true, false]),
-        &precursor(),
-        &[0.9, 0.9],
-    );
+    let features = calculate_with_eligible(&isotope_xic, &isotope_xic, &[0.9, 0.9], &[true, false]);
 
     // Then: only the first fragment counts, also in the library-intensity total
     assert_eq!(features.mplus1_count, 1.0);

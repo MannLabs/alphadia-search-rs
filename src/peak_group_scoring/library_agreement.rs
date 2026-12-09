@@ -10,7 +10,7 @@
 //! precursor drops out. Its features describe how |fitted - library| is spread over the fragments after scaling both
 //! to unit sum: evenly small for a correct candidate, a few large misses for a wrong one.
 
-use numpy::ndarray::Array2;
+use numpy::ndarray::{ArrayBase, Data, Ix2};
 use smallvec::smallvec;
 
 use crate::constants::FragmentType;
@@ -57,8 +57,8 @@ feature_block! {
 /// `dense_xic` holds the fragment XICs (fragments x cycles) and `median_profile` their median profile. The slices
 /// hold one value per scored fragment: library intensity, observed intensity (summed over the candidate's cycles),
 /// correlation with the median profile and ion type.
-pub fn calculate_library_agreement_features(
-    dense_xic: &Array2<f32>,
+pub fn calculate_library_agreement_features<S: Data<Elem = f32>>(
+    dense_xic: &ArrayBase<S, Ix2>,
     median_profile: &[f32],
     library_intensities: &[f32],
     observation_intensities: &[f32],
@@ -103,8 +103,8 @@ pub fn calculate_library_agreement_features(
 }
 
 /// The fitted spread features, the other fields 0; all 0 if the XIC rows do not match the fragments.
-fn fitted_spread(
-    dense_xic: &Array2<f32>,
+fn fitted_spread<S: Data<Elem = f32>>(
+    dense_xic: &ArrayBase<S, Ix2>,
     median_profile: &[f32],
     library_intensities: &[f32],
     fragment_types: &[u8],
@@ -140,7 +140,10 @@ fn unit_sum(values: &[f32]) -> FragmentValues<f32> {
 /// Fits every row of `xic` as `a_i * profile` with `a_i >= 0` (least squares) and returns per fragment the
 /// co-eluting intensity `a_i * sum(profile)`; 0 for every fragment if the profile has no signal or does not match
 /// the XIC's cycles.
-pub fn fit_to_profile(xic: &Array2<f32>, profile: &[f32]) -> FragmentValues<f32> {
+pub fn fit_to_profile<S: Data<Elem = f32>>(
+    xic: &ArrayBase<S, Ix2>,
+    profile: &[f32],
+) -> FragmentValues<f32> {
     let n_fragments = xic.nrows();
     let norm_sq: f32 = profile.iter().map(|&m| m * m).sum();
     let profile_sum: f32 = profile.iter().sum();
@@ -226,8 +229,8 @@ fn y_intensity_correlation(
 
 /// Interfered fragments are left out, so the score reads whether the co-eluting fragments have the expected
 /// intensities (in 200 ng ARATH entrapment XICs a decoy-trained model gained 6 % real targets at 1 % decoy FDR with it).
-fn lib_cosine_over_50(
-    dense_xic: &Array2<f32>,
+fn lib_cosine_over_50<S: Data<Elem = f32>>(
+    dense_xic: &ArrayBase<S, Ix2>,
     median_profile: &[f32],
     correlations: &[f32],
     library_intensities: &[f32],

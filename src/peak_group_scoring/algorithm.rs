@@ -13,9 +13,8 @@ use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureColl
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
-use crate::peak_group_scoring::observation::PeakGroupObservation;
+use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
 use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
-use crate::precursor::Precursor;
 use crate::traits::DIADataTrait;
 use crate::SpecLibFlat;
 
@@ -53,61 +52,31 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
 ) -> CandidateFeatureCollection {
     let start_time = Instant::now();
 
-    let sums_isotopes = params.feature_set.sums_fragment_isotopes();
+    let has_cross_candidate_blocks = has_cross_candidate_blocks(params.feature_set);
 
-    // Parallel iteration over candidates to score each one
-    // each candidate's feature, with the cross-candidate fields at 0, and the input to fill them
-    let feature_input_pairs = candidates.par_iter().filter_map(|candidate| {
-        // Find precursor by idx (not array position)
-        match lib.get_precursor_by_idx_filtered(
-            candidate.precursor_idx,
-            true,  // Always filter non-zero intensities for scoring
-            true,  // Filter Y1 ions by default
-            false, // Scoring uses the short ions
-            params.top_k_fragments,
-        ) {
-            Some(precursor) => {
-                let isotope_eligible = sums_isotopes.then(|| {
-                    isotope_eligible_fragments(
-                        &precursor,
-                        lib.elution_group_members(precursor.precursor_idx),
-                        params.mass_tolerance,
-                    )
-                });
-                score_candidate_generic(
-                    params,
-                    dia_data,
-                    &precursor,
-                    candidate,
-                    isotope_eligible.as_deref(),
-                    window_share_run_inputs,
-                )
-            }
-            None => {
-                eprintln!(
-                    "Warning: Candidate precursor_idx {} not found in library. Skipping.",
-                    candidate.precursor_idx
-                );
-                None
-            }
-        }
-    });
-
-    let scored_candidates: Vec<CandidateFeature> = if has_cross_candidate_blocks(params.feature_set)
-    {
+    // Each rayon job scores a contiguous run of candidates with one scorer, so that consecutive candidates of one
+    // precursor share the precursor's context. Every candidate has one result, so the results are written in place.
+    let scored = candidates.par_iter().map_init(
+        || CandidateScorer::new(params, dia_data, lib, window_share_run_inputs),
+        |scorer, candidate| scorer.score(candidate),
+    );
+    let mut scored_candidates: Vec<CandidateFeature> = Vec::new();
+    if has_cross_candidate_blocks {
         // peak memory: one CrossCandidateInput per candidate
-        let (mut features, inputs): (Vec<_>, Vec<_>) = feature_input_pairs.unzip();
+        let mut cross_candidate_inputs = Vec::new();
+        scored.unzip_into_vecs(&mut scored_candidates, &mut cross_candidate_inputs);
         set_cross_candidate_features(
             params.feature_set,
             params.top_k_fragments,
-            &mut features,
-            inputs,
+            &mut scored_candidates,
+            cross_candidate_inputs,
         );
-        features
     } else {
         // no block reads the inputs (calibration rounds), so they are not held for all candidates
-        feature_input_pairs.map(|(feature, _)| feature).collect()
-    };
+        scored
+            .map(|(feature, _)| feature)
+            .collect_into_vec(&mut scored_candidates);
+    }
 
     let feature_collection =
         CandidateFeatureCollection::from_vec(params.feature_set, scored_candidates);
@@ -126,27 +95,115 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     feature_collection
 }
 
-/// Scores one candidate with the blocks of the feature set. The cross-candidate fields stay 0; the returned input
-/// holds what `set_cross_candidate_features` needs to fill them. `isotope_eligible` holds one value per fragment (see
-/// `isotope_eligible_fragments`) if the feature set sums fragment isotopes. `window_share_run_inputs` is None without
-/// the window-share block.
-fn score_candidate_generic<T: DIADataTrait + Sync>(
+/// Scores the candidates of one thread. It holds the observation buffers and the context of the last precursor, which
+/// the next candidate uses if it is of the same precursor.
+struct CandidateScorer<'a, T: DIADataTrait> {
+    params: &'a ScoringParameters,
+    dia_data: &'a T,
+    lib: &'a SpecLibFlat,
+    window_share_run_inputs: Option<&'a WindowShareRunInputs>,
+    context: Option<PrecursorContext>,
+    observation: PeakGroupObservation,
+}
+
+impl<'a, T: DIADataTrait> CandidateScorer<'a, T> {
+    fn new(
+        params: &'a ScoringParameters,
+        dia_data: &'a T,
+        lib: &'a SpecLibFlat,
+        window_share_run_inputs: Option<&'a WindowShareRunInputs>,
+    ) -> Self {
+        Self {
+            params,
+            dia_data,
+            lib,
+            window_share_run_inputs,
+            context: None,
+            observation: PeakGroupObservation::default(),
+        }
+    }
+
+    /// Sets the context to the precursor `precursor_idx` unless it already holds it. Every candidate comes from the
+    /// selection on this library, so its precursor is in the library.
+    fn load_context(&mut self, precursor_idx: usize) {
+        let params = self.params;
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|context| context.precursor.precursor_idx == precursor_idx)
+        {
+            return;
+        }
+        // The precursor of the last context gives its memory to the next precursor.
+        let mut precursor = self
+            .context
+            .take()
+            .map(|context| context.precursor)
+            .unwrap_or_default();
+        let is_in_library = self.lib.fill_precursor_by_idx_filtered(
+            precursor_idx,
+            true,  // Always filter non-zero intensities for scoring
+            true,  // Filter Y1 ions by default
+            false, // Scoring uses the short ions
+            params.top_k_fragments,
+            &mut precursor,
+        );
+        assert!(
+            is_in_library,
+            "the precursor of every candidate is in the library"
+        );
+        let isotope_eligible = params.feature_set.sums_fragment_isotopes().then(|| {
+            isotope_eligible_fragments(
+                &precursor,
+                self.lib.elution_group_members(precursor.precursor_idx),
+                params.mass_tolerance,
+            )
+        });
+        self.context = Some(PrecursorContext::new(
+            self.dia_data,
+            precursor,
+            isotope_eligible,
+            params.mass_tolerance,
+            params.top_k_fragments,
+        ));
+    }
+
+    /// Scores one candidate with the blocks of the feature set. The cross-candidate fields stay 0. The returned
+    /// input holds what `set_cross_candidate_features` needs to fill them.
+    fn score(&mut self, candidate: &Candidate) -> (CandidateFeature, CrossCandidateInput) {
+        self.load_context(candidate.precursor_idx);
+        let context = self
+            .context
+            .as_ref()
+            .expect("load_context sets the context");
+        score_candidate_generic(
+            self.params,
+            self.dia_data,
+            context,
+            candidate,
+            &mut self.observation,
+            self.window_share_run_inputs,
+        )
+    }
+}
+
+/// Scores one candidate of the precursor of `context` with the blocks of the feature set. `observation` holds the
+/// observation of the candidate afterwards. The cross-candidate fields stay 0. The returned input holds what
+/// `set_cross_candidate_features` needs to fill them. `window_share_run_inputs` is None without the window-share
+/// block.
+fn score_candidate_generic<T: DIADataTrait>(
     params: &ScoringParameters,
     dia_data: &T,
-    precursor: &Precursor,
+    context: &PrecursorContext,
     candidate: &Candidate,
-    isotope_eligible: Option<&[bool]>,
+    observation: &mut PeakGroupObservation,
     window_share_run_inputs: Option<&WindowShareRunInputs>,
-) -> Option<(CandidateFeature, CrossCandidateInput)> {
-    let observation = PeakGroupObservation::new(
-        dia_data,
-        precursor,
-        candidate,
-        params.mass_tolerance,
-        isotope_eligible,
-    );
+) -> (CandidateFeature, CrossCandidateInput) {
+    let precursor = &context.precursor;
+    observation.observe(dia_data, context, candidate);
+    let observation = &*observation;
 
-    let core = calculate_core_features(&observation, precursor, candidate, &dia_data.rt_index().rt);
+    let core = calculate_core_features(observation, context, candidate, &dia_data.rt_index().rt);
 
     let feature_set = params.feature_set;
 
@@ -154,6 +211,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
 
     let ion_coverage = if feature_set.has_block(FeatureBlockId::IonCoverage) {
         let (ion_coverage, ion_evidence) = calculate_ion_coverage_features(
+            &context.ion_coverage_library,
             &precursor.fragment_intensity,
             &observation.observation_intensities,
             &observation.correlations,
@@ -161,7 +219,6 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             &precursor.fragment_number,
             &precursor.fragment_charge,
             precursor.naa,
-            params.top_k_fragments,
         );
         cross_candidate_input.ion_evidence = ion_evidence;
         Some(ion_coverage)
@@ -173,7 +230,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         .has_block(FeatureBlockId::LibraryAgreement)
         .then(|| {
             calculate_library_agreement_features(
-                &observation.dense_xic,
+                &observation.xic(),
                 &observation.median_profile_filtered,
                 &precursor.fragment_intensity,
                 &observation.observation_intensities,
@@ -182,17 +239,21 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             )
         });
 
-    let fragment_isotope = observation.isotope_xics.as_ref().map(|isotopes| {
-        calculate_fragment_isotope_features(isotopes, precursor, &observation.correlations)
-    });
+    let fragment_isotope = context
+        .isotope_eligible
+        .as_deref()
+        .and_then(|eligible| observation.isotope_xics(eligible))
+        .map(|isotopes| {
+            calculate_fragment_isotope_features(&isotopes, precursor, &observation.correlations)
+        });
 
     if let Some(run_inputs) = window_share_run_inputs {
         cross_candidate_input.window_share = window_share_entry(
-            &observation.dense_xic,
+            &observation.xic(),
             &observation.median_profile_filtered,
             candidate.cycle_start,
             candidate.cycle_center,
-            &observation.quadrupole_observation_indices,
+            &context.quadrupole_observation_indices,
             &run_inputs.cycle_intensities,
             run_inputs.window_groups.group_of(precursor.mz),
         );
@@ -208,5 +269,5 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         window_share: None,
         fragment_isotope,
     };
-    Some((feature, cross_candidate_input))
+    (feature, cross_candidate_input)
 }

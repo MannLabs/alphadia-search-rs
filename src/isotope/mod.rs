@@ -10,6 +10,7 @@
 use crate::constants::{AVERAGINE_MPLUS1_RATIO_PER_DA, PPM, PROTON_MASS};
 use crate::precursor::Precursor;
 use crate::speclib_flat::PrecursorView;
+use smallvec::SmallVec;
 
 pub use crate::constants::ISOTOPE_SPACING;
 
@@ -96,7 +97,7 @@ pub fn isotope_eligible_fragments<'a>(
     elution_group: impl IntoIterator<Item = PrecursorView<'a>>,
     mass_tolerance: f32,
 ) -> Vec<bool> {
-    let elution_group: Vec<PrecursorView> = elution_group.into_iter().collect();
+    let elution_group: SmallVec<[PrecursorView; 8]> = elution_group.into_iter().collect();
     let fragment_mz = &precursor.fragment_mz;
     let fragment_charge = &precursor.fragment_charge;
 
@@ -118,17 +119,36 @@ pub fn isotope_eligible_fragments<'a>(
         })
     };
 
+    // the M0, M+1 and M+2 peaks of every fragment
+    let real_peaks: SmallVec<[[f32; COLLIDING_ISOTOPE_PEAKS as usize]; 16]> = (0..fragment_mz
+        .len())
+        .map(|j| std::array::from_fn(|k| isotope_mz(fragment_mz[j], fragment_charge[j], k as i8)))
+        .collect();
     let collides_with_own_fragment = |i: usize| {
         let neighbours =
             [MPLUS1, MMINUS1].map(|offset| isotope_mz(fragment_mz[i], fragment_charge[i], offset));
-        (0..fragment_mz.len()).filter(|&j| j != i).any(|j| {
-            (0..COLLIDING_ISOTOPE_PEAKS).any(|k| {
-                let peak = isotope_mz(fragment_mz[j], fragment_charge[j], k);
-                neighbours
-                    .iter()
-                    .any(|&neighbour| windows_overlap(neighbour, peak, mass_tolerance))
+        // A neighbour (M-1 or M+1 of fragment i) and a real peak (M0 to M+2 of fragment j) are at most
+        // MAX_PAIR_ISOTOPE_SHIFT spacings closer than the two fragments. Their pair tolerance is at most the one of the
+        // two fragment m/z shifted up by these spacings. Thus fragments farther apart cannot collide.
+        let is_near = |j: usize| {
+            let shift = MAX_PAIR_ISOTOPE_SHIFT as f32 * ISOTOPE_SPACING;
+            (fragment_mz[j] - fragment_mz[i]).abs()
+                <= shift
+                    + pair_tolerance(
+                        fragment_mz[i] + shift,
+                        fragment_mz[j] + shift,
+                        mass_tolerance,
+                    )
+        };
+        (0..fragment_mz.len())
+            .filter(|&j| j != i && is_near(j))
+            .any(|j| {
+                real_peaks[j].iter().any(|&peak| {
+                    neighbours
+                        .iter()
+                        .any(|&neighbour| windows_overlap(neighbour, peak, mass_tolerance))
+                })
             })
-        })
     };
 
     (0..fragment_mz.len())

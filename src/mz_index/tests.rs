@@ -301,3 +301,49 @@ fn test_global_mz_index_singleton() {
     let range_indices: Vec<usize> = index1.mz_range_indices(400.0, 600.0).collect();
     assert!(!range_indices.is_empty());
 }
+
+mod lower_bound_tests {
+    use super::*;
+
+    #[test]
+    fn lower_bound_is_first_index_at_or_above() {
+        // Given: the global index and m/z values at, between, below and above its values
+        let mz_index = MZIndex::new();
+        let last = mz_index.len() - 1;
+        let mut queries = vec![0.0, 149.9, 150.0, 2000.0, 2500.0, f32::NAN];
+        for idx in (0..last).step_by(50021) {
+            queries.push(mz_index.mz[idx]);
+            queries.push((mz_index.mz[idx] + mz_index.mz[idx + 1]) / 2.0);
+            queries.push(f32::from_bits(mz_index.mz[idx].to_bits() + 1));
+            queries.push(f32::from_bits(mz_index.mz[idx].to_bits() - 1));
+        }
+
+        for query in queries {
+            // When: the lower bound is searched
+            let lower_bound = mz_index.lower_bound(query);
+
+            // Then: it is the first index with an m/z at or above the query
+            let expected = mz_index
+                .mz
+                .iter()
+                .position(|&mz| mz >= query)
+                .unwrap_or(if query.is_nan() { 0 } else { mz_index.len() });
+            assert_eq!(lower_bound, expected, "query {query}");
+        }
+    }
+
+    #[test]
+    fn lower_bound_of_small_index() {
+        // Given: an index with few m/z values
+        let mz_index = MZIndex::from_mz(Array1::from_vec(vec![100.0, 100.001, 100.5, 103.0]));
+
+        // When: the lower bound of values around them is searched
+        let lower_bounds: Vec<usize> = [99.0, 100.0, 100.0005, 100.4, 102.99, 103.0, 104.0]
+            .iter()
+            .map(|&mz| mz_index.lower_bound(mz))
+            .collect();
+
+        // Then: each is the first index at or above the value
+        assert_eq!(lower_bounds, vec![0, 0, 1, 2, 3, 3, 4]);
+    }
+}

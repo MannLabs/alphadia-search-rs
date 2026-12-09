@@ -13,8 +13,8 @@
 //!   It rests on all precursors above it and is nearly the same in every search of a file, unlike a cutoff from
 //!   the weakest identified precursors.
 //! - Where the evidence weight tells little, the q-value is high from the top on and would admit next to nothing.
-//!   So at least `MIN_CANDIDATES_PER_REFERENCE_CANDIDATE` times the reference depth is admitted, the number of
-//!   best candidates that hold half of the precursors that the calibration identified. The less the evidence
+//!   So the candidates are admitted at least down to where `MIN_SHARE_OF_IDENTIFIED` of the precursors that the
+//!   calibration identified are admitted: what the calibration found is not thrown away. The less the evidence
 //!   weight tells, the deeper they are and the more candidates are admitted, up to all.
 //!
 //! The rule is fitted on the candidates of a sample of the library. Selection then applies it to each candidate
@@ -43,8 +43,9 @@ pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 /// wrote out every candidate, nearly all of them were above this q-value, and a lower one lost them.
 const MAX_EVIDENCE_Q_VALUE: f64 = 0.95;
 
-/// At least this many candidates are admitted for each candidate of the reference depth.
-const MIN_CANDIDATES_PER_REFERENCE_CANDIDATE: usize = 100;
+/// At least this share of the identified precursors is admitted. The rest is left to the q-value: about 1 % of
+/// the identified precursors are false, and those are anywhere in the ranking.
+const MIN_SHARE_OF_IDENTIFIED: f64 = 0.98;
 
 /// The fitted rule that says which candidates are admitted to scoring.
 pub struct AdmissionRule {
@@ -58,8 +59,8 @@ impl AdmissionRule {
     ///
     /// `examples[i]`, `folds[i]` and `is_representative[i]` belong to `sample[i]`. The examples fit the evidence
     /// weight. The representative candidates are those of precursors that were sampled whatever they are, and every
-    /// candidate of a decoy among them has to be a `Decoy` example: the q-value and the reference depth are
-    /// counted in them. The other candidates of the sample are there only as examples.
+    /// candidate of a decoy among them has to be a `Decoy` example: the q-value and the depth of the identified
+    /// precursors are counted in them. The other candidates of the sample are there only as examples.
     pub fn fit(
         sample: &[Candidate],
         examples: &[Example],
@@ -98,16 +99,21 @@ impl AdmissionRule {
             .map(|i| num_at_least(weight_of(i)))
             .collect();
         depths.sort_unstable();
-        let reference_depth = depths[depths.len() / 2];
+        let depth_of_share = |share: f64| {
+            depths[((share * depths.len() as f64).ceil() as usize).clamp(1, depths.len()) - 1]
+        };
+        let num_for_identified = depth_of_share(MIN_SHARE_OF_IDENTIFIED);
 
         let num_admitted = num_within_q_value
-            .max(MIN_CANDIDATES_PER_REFERENCE_CANDIDATE * reference_depth)
+            .max(num_for_identified)
             .clamp(1, weights.len());
         let min_weight = weights[num_admitted - 1];
         println!(
             "Admission rule: {num_within_q_value} sampled candidates within the q-value of {MAX_EVIDENCE_Q_VALUE}, \
-             the best {reference_depth} hold half of the identified precursors; an evidence weight of at least \
-             {min_weight:.3} admits {num_admitted} of {} sampled candidates",
+             the best {num_for_identified} hold {MIN_SHARE_OF_IDENTIFIED} of the identified precursors (half: {}, \
+             0.99: {}); an evidence weight of at least {min_weight:.3} admits {num_admitted} of {} sampled candidates",
+            depth_of_share(0.5),
+            depth_of_share(0.99),
             weights.len()
         );
         Some(Self {

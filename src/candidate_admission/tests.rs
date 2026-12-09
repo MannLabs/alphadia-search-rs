@@ -1,5 +1,5 @@
 use super::evidence_weight::EvidenceWeight;
-use super::{fold_of, AdmissionRule, Example, MIN_CANDIDATES_PER_REFERENCE_CANDIDATE};
+use super::{fold_of, AdmissionRule, Example};
 use crate::candidate::{Candidate, SelectionEvidence};
 use crate::peak_group_scoring::apex_coincidence::ApexCoincidenceFeatures;
 
@@ -96,6 +96,11 @@ fn test_evidence_weight_needs_examples_of_both_classes() {
     assert!(EvidenceWeight::fit(&sample, &without_identified, &folds).is_none());
 }
 
+/// Number of precursors after which the evidence of `candidate` repeats, for a target and the decoy after it
+const EVIDENCE_PERIOD: usize = 140;
+/// Share of the candidates that is admitted at least when the evidence weight tells nothing
+const MIN_ADMITTED_SHARE_WITHOUT_INFORMATION: f64 = 0.9;
+
 /// Number of precursors without signal that are added to the sample, half of them targets and half decoys
 const NUM_WITHOUT_SIGNAL: usize = 40_000;
 
@@ -140,11 +145,10 @@ fn test_rule_admits_the_candidates_with_evidence_and_part_of_the_bulk() {
         .filter(|&i| is_target(sample[i].precursor_idx))
         .all(|i| rule.admits(&sample[i], folds[i])));
     // and of the bulk only a part: below the targets with evidence there is a decoy for every target, and the
-    // identified targets are among the best 200 candidates, so the reference depth is at most 200
+    // identified targets are among the best 200 candidates
     let admitted = num_admitted(&rule, &sample, &folds, &is_representative);
     assert!(admitted >= num_with_evidence);
     assert!(admitted < sample.len());
-    let _ = MIN_CANDIDATES_PER_REFERENCE_CANDIDATE;
 }
 
 #[test]
@@ -167,9 +171,13 @@ fn test_rule_counts_in_the_representative_candidates() {
 }
 
 #[test]
-fn test_rule_admits_every_candidate_when_the_evidence_does_not_tell_the_identified_from_the_bulk() {
-    // given: the identified precursors are targets of the bulk, with the same score and evidence as the decoys
-    let num_precursors = 4_000;
+fn test_rule_admits_nearly_every_candidate_when_the_evidence_does_not_tell_the_identified_from_the_bulk(
+) {
+    // given: precursors without evidence, targets and decoys in turn. The evidence of a candidate repeats every
+    // `EVIDENCE_PERIOD` precursors. The targets of every fourth period are identified, so the identified
+    // precursors have the same scores and evidence as the others.
+    let num_precursors = 32 * EVIDENCE_PERIOD;
+    let period_of = |precursor_idx: usize| precursor_idx / EVIDENCE_PERIOD;
     let sample: Vec<Candidate> = (0..num_precursors)
         .map(|precursor_idx| {
             let mut bulk_candidate = candidate(precursor_idx / 2, WEAK, false);
@@ -178,24 +186,28 @@ fn test_rule_admits_every_candidate_when_the_evidence_does_not_tell_the_identifi
         })
         .collect();
     let examples: Vec<Example> = (0..num_precursors)
-        .map(|precursor_idx| match precursor_idx % 8 {
-            0 => Example::Identified,
-            index if index % 2 == 1 => Example::Decoy,
-            _ => Example::Unlabelled,
+        .map(|precursor_idx| {
+            if precursor_idx % 2 == 1 {
+                Example::Decoy
+            } else if period_of(precursor_idx) % 4 == 0 {
+                Example::Identified
+            } else {
+                Example::Unlabelled
+            }
         })
         .collect();
-    // every eighth precursor is identified: the folds change every 8 precursors, so that both hold identified ones
-    let folds: Vec<usize> = (0..num_precursors).map(|i| fold_of(i / 8)).collect();
+    // the folds change every 4 periods, so that both hold identified precursors
+    let folds: Vec<usize> = (0..num_precursors)
+        .map(|precursor_idx| fold_of(period_of(precursor_idx) / 4))
+        .collect();
     let is_representative = vec![true; num_precursors];
 
     // when
     let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative).unwrap();
 
-    // then
-    assert_eq!(
-        num_admitted(&rule, &sample, &folds, &is_representative),
-        num_precursors
-    );
+    // then: the identified precursors are anywhere in the ranking, so nearly all of it is needed to hold them
+    let admitted = num_admitted(&rule, &sample, &folds, &is_representative);
+    assert!(admitted as f64 >= MIN_ADMITTED_SHARE_WITHOUT_INFORMATION * num_precursors as f64);
 }
 
 #[test]

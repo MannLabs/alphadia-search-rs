@@ -382,6 +382,13 @@ fn search_precursor<T: DIADataTrait>(
     }
 
     let (local_maxima_indices, _) = find_local_maxima(&score, cycle_start_idx);
+    // The extraction window is padded for the kernel and never narrower than MIN_CYCLES, so at short cycles it
+    // reaches far beyond the RT tolerance; an apex outside the tolerance is a peak of another precursor.
+    let rt = &dia_data.rt_index().rt;
+    let local_maxima_indices: Vec<usize> = local_maxima_indices
+        .into_iter()
+        .filter(|&idx| (rt[idx] - precursor.rt).abs() <= params.rt_tolerance)
+        .collect();
     // Only separate peaks become candidates. The admission then decides which of them are scored.
     let peak_indices = separate_peaks(
         &score,

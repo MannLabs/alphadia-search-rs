@@ -98,8 +98,6 @@ fn test_evidence_weight_needs_examples_of_both_classes() {
 
 /// Number of precursors after which the evidence of `candidate` repeats, for a target and the decoy after it
 const EVIDENCE_PERIOD: usize = 140;
-/// Share of the candidates that is admitted at least when the evidence weight tells nothing
-const MIN_ADMITTED_SHARE_WITHOUT_INFORMATION: f64 = 0.9;
 
 /// Number of precursors without signal that are added to the sample, half of them targets and half decoys
 const NUM_WITHOUT_SIGNAL: usize = 40_000;
@@ -205,9 +203,11 @@ fn test_rule_admits_nearly_every_candidate_when_the_evidence_does_not_tell_the_i
     // when
     let rule = AdmissionRule::fit(&sample, &examples, &folds, &is_representative).unwrap();
 
-    // then: the identified precursors are anywhere in the ranking, so nearly all of it is needed to hold them
-    let admitted = num_admitted(&rule, &sample, &folds, &is_representative);
-    assert!(admitted as f64 >= MIN_ADMITTED_SHARE_WITHOUT_INFORMATION * num_precursors as f64);
+    // then: the q-value admits next to nothing of the identified precursors, so every candidate is admitted
+    assert_eq!(
+        num_admitted(&rule, &sample, &folds, &is_representative),
+        num_precursors
+    );
 }
 
 #[test]

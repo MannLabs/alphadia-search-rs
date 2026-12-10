@@ -13,9 +13,10 @@
 //!   It rests on all precursors above it and is nearly the same in every search of a file, unlike a cutoff from
 //!   the weakest identified precursors.
 //! - Where the evidence weight tells little, the q-value is high from the top on and would admit next to nothing.
-//!   So the candidates are admitted at least down to where `MIN_SHARE_OF_IDENTIFIED` of the precursors that the
-//!   calibration identified are admitted: what the calibration found is not thrown away. The less the evidence
-//!   weight tells, the deeper they are and the more candidates are admitted, up to all.
+//!   The precursors that the calibration identified show it: if fewer than `MIN_SHARE_OF_IDENTIFIED` of them are
+//!   admitted, the selection evidence cannot choose the candidates of this run, and all of them are admitted.
+//!   Admitting just enough to hold the identified precursors is not enough there: the precursors that scoring
+//!   identifies are weaker than those and spread over the whole ranking.
 //!
 //! The rule is fitted on the candidates of a sample of the library. Selection then applies it to each candidate
 //! of the other precursors as soon as it is found. Only the candidates of the sample are held before the
@@ -43,8 +44,8 @@ pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 /// wrote out every candidate, nearly all of them were above this q-value, and a lower one lost them.
 const MAX_EVIDENCE_Q_VALUE: f64 = 0.95;
 
-/// At least this share of the identified precursors is admitted. The rest is left to the q-value: about 1 % of
-/// the identified precursors are false, and those are anywhere in the ranking.
+/// The rule holds only if it admits at least this share of the identified precursors. It is not asked to admit
+/// all of them: about 1 % of the identified precursors are false, and those are anywhere in the ranking.
 const MIN_SHARE_OF_IDENTIFIED: f64 = 0.98;
 
 /// The fitted rule that says which candidates are admitted to scoring.
@@ -104,10 +105,12 @@ impl AdmissionRule {
         };
         let num_for_identified = depth_of_share(MIN_SHARE_OF_IDENTIFIED);
 
-        let num_admitted = num_within_q_value
-            .max(num_for_identified)
-            .clamp(1, weights.len());
-        let min_weight = weights[num_admitted - 1];
+        let admits_the_identified = num_within_q_value >= num_for_identified;
+        let (num_admitted, min_weight) = if admits_the_identified {
+            (num_within_q_value, weights[num_within_q_value - 1])
+        } else {
+            (weights.len(), f64::NEG_INFINITY)
+        };
         println!(
             "Admission rule: {num_within_q_value} sampled candidates within the q-value of {MAX_EVIDENCE_Q_VALUE}, \
              the best {num_for_identified} hold {MIN_SHARE_OF_IDENTIFIED} of the identified precursors (half: {}, \

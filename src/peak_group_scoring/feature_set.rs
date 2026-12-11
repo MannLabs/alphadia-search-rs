@@ -1,6 +1,7 @@
-//! Which features `PeakGroupScoring` computes: the calibration rounds score the core block only, the final round all
-//! blocks. The window-share, fragment isotope, MS1 and detection blocks come last, in this order, so that the columns
-//! of the other blocks keep their positions. alphaDIA's MS1 calibration scores the core and the MS1 apex block.
+//! Which features `PeakGroupScoring` computes: the calibration rounds score the core block, optionally with the
+//! fragment isotope block, the final round all blocks. The window-share, fragment isotope, MS1 and detection blocks
+//! come last, in this order, so that the columns of the other blocks keep their positions. alphaDIA's MS1 calibration
+//! scores the core and the MS1 apex block.
 
 use pyo3::prelude::*;
 
@@ -21,6 +22,9 @@ pub enum FeatureSet {
     Full,
     Calibration,
     Ms1Calibration,
+    /// The calibration set with the fragment isotope block, for calibration rounds whose classifier should separate
+    /// targets from decoys by more than the core features.
+    CalibrationFragmentIsotope,
 }
 
 /// Identifies one `FeatureBlock` struct.
@@ -44,6 +48,9 @@ impl FeatureSet {
         match self {
             FeatureSet::Calibration => &[FeatureBlockId::Core],
             FeatureSet::Ms1Calibration => &[FeatureBlockId::Core, FeatureBlockId::Ms1Apex],
+            FeatureSet::CalibrationFragmentIsotope => {
+                &[FeatureBlockId::Core, FeatureBlockId::FragmentIsotope]
+            }
             FeatureSet::Full => &[
                 FeatureBlockId::Core,
                 FeatureBlockId::IonCoverage,
@@ -59,7 +66,7 @@ impl FeatureSet {
     }
 
     /// Whether the M+1 XIC of each isotope-eligible fragment adds to its fragment XIC. The feature sets with the
-    /// fragment isotope block do this, because the block reads the same isotope XICs. The calibration rounds use the
+    /// fragment isotope block do this, because the block reads the same isotope XICs. The other feature sets use the
     /// monoisotopic XICs only.
     pub fn sums_fragment_isotopes(self) -> bool {
         self.has_block(FeatureBlockId::FragmentIsotope)

@@ -1644,6 +1644,9 @@ fn test_only_the_full_feature_set_has_cross_candidate_blocks() {
     use super::feature_set::FeatureSet;
     assert!(has_cross_candidate_blocks(FeatureSet::Full));
     assert!(!has_cross_candidate_blocks(FeatureSet::Calibration));
+    assert!(!has_cross_candidate_blocks(
+        FeatureSet::CalibrationFragmentIsotope
+    ));
 }
 
 #[test]
@@ -2095,6 +2098,39 @@ pub(crate) mod feature_sets {
                 .sum::<f32>();
         assert!((fragment_isotope.mminus1_lib_share - first_fragment_library_share).abs() < 1e-5);
         assert!(fragment_isotope.mminus1_intensity_share > 0.0);
+    }
+
+    #[test]
+    fn test_calibration_fragment_isotope_scores_its_two_blocks_like_full() {
+        // Given: a run in which every fragment has its M+1 peak
+        let run = dia_data_with_isotopes();
+        let full = score_run(&run, FeatureSet::Full);
+
+        // When: the candidates are scored with the calibration set that has the fragment isotope block
+        let calibration = score_run(&run, FeatureSet::CalibrationFragmentIsotope);
+
+        // Then: both blocks have the values of the full set, which sums the same isotope XICs, and no other block
+        // is scored
+        assert_eq!(
+            calibration.feature_set(),
+            FeatureSet::CalibrationFragmentIsotope
+        );
+        assert_eq!(calibration.len(), full.len());
+        for (calibration_feature, full_feature) in calibration.iter().zip(full.iter()) {
+            assert_eq!(calibration_feature.core, full_feature.core);
+            assert!(calibration_feature.fragment_isotope.is_some());
+            assert_eq!(
+                calibration_feature.fragment_isotope,
+                full_feature.fragment_isotope
+            );
+            assert_eq!(calibration_feature.ion_coverage, None);
+            assert_eq!(calibration_feature.library_agreement, None);
+            assert_eq!(calibration_feature.window_share, None);
+            assert_eq!(calibration_feature.ms1, None);
+            assert_eq!(calibration_feature.detection, None);
+            assert_eq!(calibration_feature.apex_coincidence, None);
+            assert_eq!(calibration_feature.scan_context, None);
+        }
     }
 
     /// Ion number, m/z and intensity of the long y ion that contains residues 2 and n-1 in the leakage test

@@ -24,6 +24,7 @@ use crate::window_groups::WindowGroups;
 pub struct FragmentCompetition {
     rt_tol_seconds: f32,
     mass_tol_ppm: f32,
+    tie_ratio: f64,
 }
 
 #[pymethods]
@@ -32,11 +33,15 @@ impl FragmentCompetition {
     ///   this value.
     /// * `mass_tol_ppm` - two fragments are the same ion if their m/z are closer than this
     ///   value.
+    /// * `tie_ratio` - a winner whose `proba` is less than this many times the `proba` of a
+    ///   candidate it invalidates is removed as well. Values up to 1 keep every winner.
     #[new]
-    fn new(rt_tol_seconds: f32, mass_tol_ppm: f32) -> Self {
+    #[pyo3(signature = (rt_tol_seconds, mass_tol_ppm, tie_ratio=1.0))]
+    fn new(rt_tol_seconds: f32, mass_tol_ppm: f32, tie_ratio: f64) -> Self {
         Self {
             rt_tol_seconds,
             mass_tol_ppm,
+            tie_ratio,
         }
     }
 
@@ -52,10 +57,14 @@ impl FragmentCompetition {
     /// This method borrows the arrays and does not copy them. The arrays must therefore be
     /// C-contiguous.
     ///
+    /// `tie_group` is optional and only has an effect with a `tie_ratio` above 1: two candidates
+    /// with the same value (the same peptide sequence) are never a near tie.
+    ///
     /// Raises `ValueError` if the array lengths do not agree, if a fragment range is outside
     /// `fragment_mz`, or if a float input contains NaN. Raises `TypeError` if an array is not
     /// contiguous.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (precursor_mz, precursor_idx, proba, rt_observed, frag_start_idx, frag_stop_idx, fragment_mz, dia_data, tie_group=None))]
     fn compete<'py>(
         &self,
         py: Python<'py>,
@@ -67,7 +76,12 @@ impl FragmentCompetition {
         frag_stop_idx: PyReadonlyArray1<'_, i64>,
         fragment_mz: PyReadonlyArray1<'_, f32>,
         dia_data: PyRef<'_, DIAData>,
+        tie_group: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<Bound<'py, PyArray1<bool>>> {
+        let tie_group = match &tie_group {
+            Some(groups) => groups.as_slice()?,
+            None => &[],
+        };
         let valid = algorithm::compete_for_fragments(
             precursor_mz.as_slice()?,
             precursor_idx.as_slice()?,
@@ -79,6 +93,8 @@ impl FragmentCompetition {
             &WindowGroups::of_observations(&dia_data.quadrupole_observations),
             self.rt_tol_seconds,
             self.mass_tol_ppm,
+            self.tie_ratio,
+            tie_group,
         )
         .map_err(PyValueError::new_err)?;
         Ok(valid.into_pyarray(py))

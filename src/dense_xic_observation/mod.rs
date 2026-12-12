@@ -35,9 +35,66 @@ impl DenseXICObservation {
         mass_tolerance: f32,
         fragment_mz: &[f32], // Use slice for better performance
     ) -> Self {
-        let mut dense_xic = Array2::zeros((fragment_mz.len(), cycle_stop_idx - cycle_start_idx));
+        Self::new_with_isolation_margin(
+            dia_data,
+            precursor_mz,
+            cycle_start_idx,
+            cycle_stop_idx,
+            mass_tolerance,
+            fragment_mz,
+            0.0,
+            0.0,
+        )
+    }
 
-        let valid_obs_idxs = dia_data.get_valid_observations(precursor_mz);
+    /// The same with every isolation window widened by `margin_lower` below and `margin_upper` above (m/z):
+    /// an observation contributes when the precursor lies within its widened window. For the fragment intensity
+    /// of scanning-quadrupole data, where the windows of the search hold only the half-maximum range of the
+    /// transmission and the rest of a precursor's signal sits in the neighbouring Q1 steps.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn new_with_isolation_margin<T: DIADataTrait>(
+        dia_data: &T,
+        precursor_mz: f32,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        fragment_mz: &[f32],
+        margin_lower: f32,
+        margin_upper: f32,
+    ) -> Self {
+        let valid_obs_idxs = if margin_lower == 0.0 && margin_upper == 0.0 {
+            dia_data.get_valid_observations(precursor_mz)
+        } else {
+            (0..dia_data.num_observations())
+                .filter(|&obs_idx| {
+                    let window = dia_data.isolation_window(obs_idx);
+                    window[0] - margin_lower <= precursor_mz
+                        && window[1] + margin_upper >= precursor_mz
+                })
+                .collect()
+        };
+        Self::new_for_observations(
+            dia_data,
+            valid_obs_idxs,
+            cycle_start_idx,
+            cycle_stop_idx,
+            mass_tolerance,
+            fragment_mz,
+        )
+    }
+
+    /// The dense XIC summed over the given observations, whatever their isolation windows.
+    #[inline]
+    pub fn new_for_observations<T: DIADataTrait>(
+        dia_data: &T,
+        valid_obs_idxs: Vec<usize>,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+        fragment_mz: &[f32],
+    ) -> Self {
+        let mut dense_xic = Array2::zeros((fragment_mz.len(), cycle_stop_idx - cycle_start_idx));
 
         for &obs_idx in &valid_obs_idxs {
             let obs = &dia_data.quadrupole_observations()[obs_idx];

@@ -23,6 +23,13 @@ pub struct QuantificationParameters {
     #[pyo3(get, set)]
     pub quant_half_cycles: usize,
 
+    /// Half width of that range as a number of cycles that need not be whole: the range is
+    /// `2 x quant_half_width + 1` cycles wide and its two edge cycles count with the remaining fraction. Replaces
+    /// `quant_half_cycles` when above 0. For ranges set from the elution peak width of a run, which must not jump
+    /// between 3 and 5 cycles among the runs of one experiment.
+    #[pyo3(get, set)]
+    pub quant_half_width: f32,
+
     /// First cycle away from the center that counts as off-peak
     #[pyo3(get, set)]
     pub background_inner_cycles: usize,
@@ -37,6 +44,25 @@ pub struct QuantificationParameters {
     /// ZT Scan, 16 ppm wide peaks: slope of mixed-species ratios 1.15 at +-8 ppm, 1.04 at +-24 ppm).
     #[pyo3(get, set)]
     pub intensity_tolerance_ppm: f32,
+
+    /// m/z by which every isolation window is widened below (`_lower`) and above (`_upper`) for the trace the
+    /// fragment INTENSITY is taken from when the background is subtracted. 0 = the windows of the search. For
+    /// scanning-quadrupole data (ZT Scan): the windows of the search hold the half-maximum range of the
+    /// transmission, which is best for identification, but 4 to 33% of a precursor's fragment ions sit in the Q1
+    /// steps outside it, and the share differs between methods (ZenoTOF 8600, 6.4 min runs: 67 to 72% inside with
+    /// regular Zeno pulsing, 84 to 97% without). The observed m/z, the mass error and the correlation keep the
+    /// windows of the search.
+    #[pyo3(get, set)]
+    pub intensity_isolation_margin_lower: f32,
+    #[pyo3(get, set)]
+    pub intensity_isolation_margin_upper: f32,
+
+    /// Width in m/z of the flank on each side of the (widened) isolation windows from which the Q1 baseline of the
+    /// fragment intensity is taken: the off-peak-subtracted signal per Q1 step in the flanks, the lower of the two
+    /// sides, times the number of Q1 steps summed, is subtracted. 0 = no Q1 baseline. A peak of scanning-quadrupole
+    /// data is a peak in Q1 x retention time, so it gets a baseline in both.
+    #[pyo3(get, set)]
+    pub intensity_isolation_flank: f32,
 }
 
 #[pymethods]
@@ -53,9 +79,13 @@ impl QuantificationParameters {
             // runs of a ZenoTOF 8600 (DIA and ZT Scan), the median of the cycles 5 to 20 from the apex removes it
             background_subtraction: true,
             quant_half_cycles: 2,
+            quant_half_width: 0.0,
             background_inner_cycles: 5,
             background_outer_cycles: 20,
             intensity_tolerance_ppm: 0.0,
+            intensity_isolation_margin_lower: 0.0,
+            intensity_isolation_margin_upper: 0.0,
+            intensity_isolation_flank: 0.0,
         }
     }
 
@@ -72,6 +102,9 @@ impl QuantificationParameters {
         if let Some(value) = config.get_item("quant_half_cycles")? {
             self.quant_half_cycles = value.extract::<usize>()?;
         }
+        if let Some(value) = config.get_item("quant_half_width")? {
+            self.quant_half_width = value.extract::<f32>()?;
+        }
         if let Some(value) = config.get_item("background_inner_cycles")? {
             self.background_inner_cycles = value.extract::<usize>()?;
         }
@@ -80,6 +113,15 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("intensity_tolerance_ppm")? {
             self.intensity_tolerance_ppm = value.extract::<f32>()?;
+        }
+        if let Some(value) = config.get_item("intensity_isolation_margin_lower")? {
+            self.intensity_isolation_margin_lower = value.extract::<f32>()?;
+        }
+        if let Some(value) = config.get_item("intensity_isolation_margin_upper")? {
+            self.intensity_isolation_margin_upper = value.extract::<f32>()?;
+        }
+        if let Some(value) = config.get_item("intensity_isolation_flank")? {
+            self.intensity_isolation_flank = value.extract::<f32>()?;
         }
         Ok(())
     }

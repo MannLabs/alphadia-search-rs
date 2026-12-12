@@ -107,6 +107,46 @@ fn test_multiple_fragments() {
 }
 
 #[test]
+fn test_isolation_margin_adds_the_neighbouring_windows() {
+    // Given: one spectrum isolating 199 to 201 m/z with a peak of 1000 at the fragment m/z
+    let alpha_raw = create_simple_alpha_raw();
+    let dia_data = DIADataBuilder::from_alpha_raw(&alpha_raw);
+    let fragment_mz = vec![200.0];
+    let sum = |precursor_mz: f32, lower: f32, upper: f32| {
+        DenseXICObservation::new_with_isolation_margin(
+            &dia_data,
+            precursor_mz,
+            10,
+            11,
+            20.0,
+            &fragment_mz,
+            lower,
+            upper,
+        )
+        .dense_xic
+        .sum()
+    };
+
+    // When / Then: a precursor inside the window is read with and without a margin, and no margin equals `new`
+    assert_eq!(sum(200.0, 0.0, 0.0), 1000.0);
+    assert_eq!(sum(200.0, 1.0, 1.0), 1000.0);
+    assert_eq!(
+        sum(200.0, 0.0, 0.0),
+        DenseXICObservation::new(&dia_data, 200.0, 10, 11, 20.0, &fragment_mz)
+            .dense_xic
+            .sum()
+    );
+    // a precursor 1.5 m/z above the window is read only when the window is widened upwards by at least that
+    assert_eq!(sum(202.5, 0.0, 0.0), 0.0);
+    assert_eq!(sum(202.5, 2.0, 0.0), 0.0);
+    assert_eq!(sum(202.5, 0.0, 1.0), 0.0);
+    assert_eq!(sum(202.5, 0.0, 2.0), 1000.0);
+    // and one 1.5 m/z below only when it is widened downwards
+    assert_eq!(sum(197.5, 0.0, 2.0), 0.0);
+    assert_eq!(sum(197.5, 2.0, 0.0), 1000.0);
+}
+
+#[test]
 fn test_dense_xic_mz_basic_creation() {
     // Given: DIA data with a single spectrum and one fragment m/z
     let alpha_raw = create_simple_alpha_raw();

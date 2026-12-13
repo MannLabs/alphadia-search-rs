@@ -1,22 +1,22 @@
 //! Start positions of the peaks of each m/z bin of an observation, stored compactly.
 
+use std::ops::Range;
+
 const BITS_PER_WORD: usize = u64::BITS as usize;
 
-/// The start of the peaks of each m/z bin, plus the end of the last bin: bin `i` holds `get(i)..get(i + 1)`.
+/// Where the peaks of each m/z bin are: bin `i` holds the peaks `range(i)`.
 ///
-/// Most bins are empty, so only bins with peaks store a start; an empty bin returns the start of the next bin with
-/// peaks. This takes far less memory than a `u32` per bin.
+/// Most bins are empty, so only bins with peaks store a start. This takes far less memory than a `u32` per bin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceStarts {
     /// one bit per bin, set if the bin has peaks
     occupied: Vec<u64>,
     /// number of set bits in the words before each word
     word_rank: Vec<u32>,
-    /// start of each bin with peaks
+    /// start of each bin with peaks, then the end of the last one, so that bin `r` with peaks ends at `starts[r + 1]`
     starts: Vec<u32>,
     /// number of bins plus 1
     len: usize,
-    last: u32,
 }
 
 impl SliceStarts {
@@ -27,30 +27,45 @@ impl SliceStarts {
             word_rank: Vec::with_capacity(num_words),
             starts: Vec::new(),
             len: 0,
-            last: 0,
         }
     }
 
     /// Appends the next position; positions must not decrease.
     pub fn push(&mut self, position: u32) {
-        debug_assert!(self.len == 0 || position >= self.last);
-        if self.len > 0 {
+        if let Some(&last) = self.starts.last() {
+            debug_assert!(position >= last);
             let bin = self.len - 1;
             let word = bin / BITS_PER_WORD;
             if word == self.occupied.len() {
-                self.word_rank.push(self.starts.len() as u32);
+                self.word_rank.push(self.starts.len() as u32 - 1);
                 self.occupied.push(0);
             }
-            if position > self.last {
+            if position > last {
                 self.occupied[word] |= 1 << (bin % BITS_PER_WORD);
-                self.starts.push(self.last);
+                self.starts.push(position);
             }
+        } else {
+            self.starts.push(position);
         }
         self.len += 1;
-        self.last = position;
     }
 
+    /// The peaks of bin `i`. An empty bin costs one memory read.
     #[inline]
+    pub fn range(&self, i: usize) -> Range<usize> {
+        debug_assert!(i + 1 < self.len, "bin {i} is outside the index");
+        let word = i / BITS_PER_WORD;
+        let bits = self.occupied[word];
+        let bit = 1u64 << (i % BITS_PER_WORD);
+        if bits & bit == 0 {
+            return 0..0;
+        }
+        let rank = self.word_rank[word] as usize + (bits & (bit - 1)).count_ones() as usize;
+        self.starts[rank] as usize..self.starts[rank + 1] as usize
+    }
+
+    /// The `i`-th pushed position: the start of the next bin with peaks at or after bin `i`.
+    #[cfg(test)]
     pub fn get(&self, i: usize) -> usize {
         let word = i / BITS_PER_WORD;
         let rank = match self.occupied.get(word) {
@@ -58,12 +73,9 @@ impl SliceStarts {
                 let below = bits & ((1u64 << (i % BITS_PER_WORD)) - 1);
                 self.word_rank[word] as usize + below.count_ones() as usize
             }
-            None => self.starts.len(),
+            None => self.starts.len() - 1,
         };
-        match self.starts.get(rank) {
-            Some(&start) => start as usize,
-            None => self.last as usize,
-        }
+        self.starts[rank] as usize
     }
 
     pub fn len(&self) -> usize {

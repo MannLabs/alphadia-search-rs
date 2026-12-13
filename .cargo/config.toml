@@ -1,0 +1,4 @@
+# x86-64-v2 (every x86-64 CPU since about 2009) has the POPCNT instruction. Without it, count_ones, which
+# SliceStarts runs for each m/z bin with peaks, compiles to a software routine.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

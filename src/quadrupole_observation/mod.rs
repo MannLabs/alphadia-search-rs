@@ -49,13 +49,8 @@ impl QuadrupoleObservation {
 
     /// Get the cycle indices and intensities for a specific mz_index
     pub fn get_slice_data(&self, mz_idx: usize) -> (&[u16], &[f32]) {
-        let start = self.slice_starts.get(mz_idx);
-        let stop = self.slice_starts.get(mz_idx + 1);
-
-        (
-            &self.cycle_indices[start..stop],
-            &self.intensities[start..stop],
-        )
+        let peaks = self.slice_starts.range(mz_idx);
+        (&self.cycle_indices[peaks.clone()], &self.intensities[peaks])
     }
 
     /// Add peak data for a specific mz_index (used during building)

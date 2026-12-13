@@ -28,9 +28,17 @@ fn test_get_returns_the_pushed_positions() {
         // When: the positions are pushed
         let starts = from_positions(&positions);
 
-        // Then: each position is returned unchanged
+        // Then: each position is returned unchanged, and each bin spans the positions from its start to the next
         assert_eq!(starts.len(), positions.len());
         assert_eq!(starts.to_vec(), positions);
+        for (bin, pair) in positions.windows(2).enumerate() {
+            let expected = if pair[0] == pair[1] {
+                0..0
+            } else {
+                pair[0] as usize..pair[1] as usize
+            };
+            assert_eq!(starts.range(bin), expected, "bin {bin}");
+        }
     }
 }
 
@@ -42,7 +50,7 @@ fn test_only_bins_with_peaks_store_a_position() {
     // When: the positions are pushed
     let starts = from_positions(&positions);
 
-    // Then: one bit per bin, a rank per 64 bins and 10 start positions
+    // Then: one bit per bin, a rank per 64 bins, and 10 starts plus the end
     assert_eq!(starts.to_vec(), positions);
-    assert_eq!(starts.memory_footprint_bytes(), 100 * 8 + 100 * 4 + 10 * 4);
+    assert_eq!(starts.memory_footprint_bytes(), 100 * 8 + 100 * 4 + 11 * 4);
 }

@@ -454,6 +454,7 @@ fn observation(
         num_cycles,
         num_bins,
         peaks.len(),
+        peaks.chunk_by(|a, b| a.0 == b.0).count(),
     );
     let mut peaks = peaks.iter().peekable();
     for bin in 0..num_bins {
@@ -462,8 +463,6 @@ fn observation(
         }
         observation.finalize_slice();
     }
-    // the number of bins with peaks is only known now
-    observation.slice_starts.shrink_to_fit();
     observation
 }
 

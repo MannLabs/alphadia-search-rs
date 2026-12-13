@@ -20,12 +20,14 @@ pub struct SliceStarts {
 }
 
 impl SliceStarts {
-    pub fn with_capacity(capacity: usize) -> Self {
-        let num_words = capacity.div_ceil(BITS_PER_WORD);
+    /// An empty index for `num_positions` positions (the number of bins plus 1), of which `num_occupied` bins have
+    /// peaks. With the exact numbers, every array is allocated once at its final size.
+    pub fn with_capacity(num_positions: usize, num_occupied: usize) -> Self {
+        let num_words = num_positions.saturating_sub(1).div_ceil(BITS_PER_WORD);
         Self {
             occupied: Vec::with_capacity(num_words),
             word_rank: Vec::with_capacity(num_words),
-            starts: Vec::new(),
+            starts: Vec::with_capacity(num_occupied + 1),
             len: 0,
         }
     }
@@ -91,10 +93,11 @@ impl SliceStarts {
         (0..self.len()).map(|i| self.get(i) as u32).collect()
     }
 
-    pub fn shrink_to_fit(&mut self) {
-        self.occupied.shrink_to_fit();
-        self.word_rank.shrink_to_fit();
-        self.starts.shrink_to_fit();
+    #[cfg(test)]
+    pub(crate) fn is_allocated_exactly(&self) -> bool {
+        self.occupied.capacity() == self.occupied.len()
+            && self.word_rank.capacity() == self.word_rank.len()
+            && self.starts.capacity() == self.starts.len()
     }
 
     pub fn memory_footprint_bytes(&self) -> usize {

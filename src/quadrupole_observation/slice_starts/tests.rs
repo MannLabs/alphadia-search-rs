@@ -1,7 +1,7 @@
 use super::*;
 
 fn from_positions(positions: &[u32]) -> SliceStarts {
-    let mut starts = SliceStarts::with_capacity(positions.len());
+    let mut starts = SliceStarts::with_capacity(positions.len(), 0);
     for &p in positions {
         starts.push(p);
     }
@@ -53,4 +53,19 @@ fn test_only_bins_with_peaks_store_a_position() {
     // Then: one bit per bin, a rank per 64 bins, and 10 starts plus the end
     assert_eq!(starts.to_vec(), positions);
     assert_eq!(starts.memory_footprint_bytes(), 100 * 8 + 100 * 4 + 11 * 4);
+}
+
+#[test]
+fn test_the_number_of_bins_with_peaks_allocates_the_index_exactly() {
+    // Given: 6400 bins of which 10 have peaks, and that number
+    let positions: Vec<u32> = (0..=6400).map(|i| (i / 640) as u32).collect();
+
+    // When: the index is built with the number of positions and of bins with peaks
+    let mut starts = SliceStarts::with_capacity(positions.len(), 10);
+    for &position in &positions {
+        starts.push(position);
+    }
+
+    // Then: no array holds more than it uses
+    assert!(starts.is_allocated_exactly());
 }

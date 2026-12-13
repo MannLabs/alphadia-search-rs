@@ -34,8 +34,9 @@ impl QuadrupoleObservation {
         num_cycles: usize,
         mz_index_len: usize,
         total_peaks: usize,
+        num_occupied_bins: usize,
     ) -> Self {
-        let mut slice_starts = SliceStarts::with_capacity(mz_index_len + 1);
+        let mut slice_starts = SliceStarts::with_capacity(mz_index_len + 1, num_occupied_bins);
         slice_starts.push(0); // First slice starts at 0
 
         Self {

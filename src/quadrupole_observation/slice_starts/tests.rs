@@ -10,47 +10,28 @@ fn from_positions(positions: &[u32]) -> SliceStarts {
 
 #[test]
 fn test_get_returns_the_pushed_positions() {
-    // Given: positions with empty and non-empty bins over several words, including large jumps
-    let mut positions = vec![0u32];
-    let mut state = 12345u64;
-    for _ in 0..5000 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let step = match state >> 60 {
-            0 => 100_000,
-            1..=3 => (state >> 40) as u32 % 5,
-            _ => 0,
+    // Given: positions with empty and non-empty bins over several words, a single position, only empty bins, and
+    // empty bins before the only bin with peaks
+    let steps = [0, 0, 2, 0, 4, 1, 0];
+    let mut mixed = vec![0u32];
+    for i in 0..5000 {
+        let step = if i % 500 == 0 {
+            100_000
+        } else {
+            steps[i % steps.len()]
         };
-        positions.push(positions.last().unwrap() + step);
+        mixed.push(mixed.last().unwrap() + step);
     }
+    let cases = [mixed, vec![0], vec![7; 200], vec![0, 0, 3]];
 
-    // When: the positions are pushed
-    let starts = from_positions(&positions);
+    for positions in cases {
+        // When: the positions are pushed
+        let starts = from_positions(&positions);
 
-    // Then: each position is returned unchanged
-    assert_eq!(starts.len(), positions.len());
-    assert_eq!(starts.to_vec(), positions);
-}
-
-#[test]
-fn test_get_handles_no_positions_after_the_first_and_all_empty_bins() {
-    // Given: one position, 200 equal positions, and empty bins before the only bin with peaks
-    let single = [0];
-    let all_empty = [7; 200];
-    let empty_then_peaks = [0, 0, 3];
-
-    // When: the positions are pushed
-    let starts = [
-        from_positions(&single),
-        from_positions(&all_empty),
-        from_positions(&empty_then_peaks),
-    ];
-
-    // Then: each position is returned unchanged
-    assert_eq!(starts[0].to_vec(), single.to_vec());
-    assert_eq!(starts[1].to_vec(), all_empty.to_vec());
-    assert_eq!(starts[2].to_vec(), empty_then_peaks.to_vec());
+        // Then: each position is returned unchanged
+        assert_eq!(starts.len(), positions.len());
+        assert_eq!(starts.to_vec(), positions);
+    }
 }
 
 #[test]

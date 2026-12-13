@@ -63,7 +63,7 @@ fn test_peak_data_building() {
     obs.finalize_slice();
 
     // Verify slice_starts structure
-    assert_eq!(obs.slice_starts, vec![0, 3, 7]);
+    assert_eq!(obs.slice_starts.to_vec(), vec![0, 3, 7]);
 
     // Verify data integrity
     assert_eq!(obs.cycle_indices, vec![0, 1, 4, 2, 3, 5, 7]);

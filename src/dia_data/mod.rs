@@ -462,7 +462,7 @@ fn observation(
         }
         observation.finalize_slice();
     }
-    // only the bins with peaks store a start position, and their number is not known in advance
+    // the number of bins with peaks is only known now
     observation.slice_starts.shrink_to_fit();
     observation
 }

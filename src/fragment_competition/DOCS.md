@@ -43,6 +43,7 @@ These arrays give one value per candidate. They all have the length `n_candidate
 | `rt_observed` | f32 | observed retention time in seconds |
 | `frag_start_idx` | i64 | first ion of this candidate in `fragment_mz` |
 | `frag_stop_idx` | i64 | last ion of this candidate in `fragment_mz`, exclusive |
+| `tie_group` | i64 | optional. Candidates with the same value are never a near tie (step 4) |
 
 Two more inputs are common to all candidates:
 
@@ -97,6 +98,13 @@ mass_tol_ppm = 15
 The windows are independent, so this module processes them in parallel. Inside one window,
 the comparisons are sequential, because of the order rule above.
 
+**4. Remove the winner of a near tie.** This step is off by default (`tie_ratio = 1`). With a
+`tie_ratio` above 1, a winner whose `proba` is less than `tie_ratio` times the `proba` of a
+candidate it invalidates is removed as well, after it has invalidated all its competitors.
+The scores cannot decide such a conflict, so neither identification is trustworthy. Two
+candidates with the same `tie_group` (the caller gives the peptide sequence) are never a near
+tie: whichever wins, the sequence is the same.
+
 # Contract
 
 - `precursor_idx` breaks a `proba` tie. The input values therefore give the result, and the
@@ -106,6 +114,8 @@ the comparisons are sequential, because of the order rule above.
 - The retention time tolerance and the ppm tolerance are exclusive (`<`). The threshold for
   shared ions is inclusive (`>= 3`).
 - Window limits are half-open, `[lower, upper)`.
+- The near-tie limit is exclusive: a winner that is exactly `tie_ratio` times better than a
+  candidate it invalidates stays. A `tie_ratio` of NaN is an error.
 - If no window contains a precursor m/z, the precursor competes only with the other
   candidates outside all windows. This occurs only if the m/z is outside the acquisition
   range.

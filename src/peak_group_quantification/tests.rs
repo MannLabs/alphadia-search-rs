@@ -197,12 +197,12 @@ mod isotope_windows {
     use crate::isotope::{isotope_eligible_fragments, MONOISOTOPIC, MPLUS1};
     use crate::peak_group_quantification::algorithm::quantify_precursor;
     use crate::peak_group_quantification::isotope_windows::quantify;
-    use crate::peak_group_scoring::observation::PeakGroupObservation;
+    use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
     use crate::peak_group_scoring::tests::feature_sets::{
         dia_data_with_isotopes, library, APEX_CYCLE, FRAGMENTS,
     };
+    use crate::peak_group_scoring::{FeatureSet, ScoringParameters};
     use crate::precursor::Precursor;
-    use crate::traits::MobilityFilter;
 
     const NUM_CYCLES: usize = 20;
     /// Fragment signal in the scans of the second window, relative to the first
@@ -334,42 +334,44 @@ mod isotope_windows {
 
     #[test]
     fn test_scoring_xics_over_both_windows_reuse_the_own_window_and_equal_a_full_extraction() {
-        // Given: the two-window run, in which the own window holds the M0 and M+1 rows of the fragments
+        // Given: the two-window run, in which the own window holds the M0 and M+1 rows of the fragments, and the
+        // context of the precursor over both windows
         let run = two_window_run();
         let (precursor, eligible) = precursor();
         let windows = IsolationWindows::new(&run).unwrap();
-        let isolation = windows
-            .isolate(precursor.mz, precursor.charge, &Transmission::BOX)
-            .unwrap();
+        let mut params = ScoringParameters::new();
+        params.mass_tolerance = 7.0;
+        params.feature_set = FeatureSet::Calibration;
+        let context = PrecursorContext::new(
+            &run,
+            precursor,
+            Some(eligible.clone()),
+            &params,
+            Some(&windows),
+        );
         let candidate = apex();
 
         // When: the scoring observation combines the windows, which reads the own window once for both the
         // isotope features and the matched filter
-        let (observation, _) = PeakGroupObservation::extract(
-            &run,
-            &precursor,
-            &candidate,
-            7.0,
-            MobilityFilter::Any,
-            Some(&eligible),
-            candidate.cycle_start,
-            candidate.cycle_stop,
-            None,
-            Some(&isolation),
-        );
+        let mut observation = PeakGroupObservation::default();
+        observation.observe(&run, &context, &candidate, &params, None);
 
         // Then: its fragment XICs are the matched filter over all rows extracted from the raw data
-        let rows = isolation.signal_rows(&precursor, &eligible, MPLUS1);
+        let precursor = &context.precursor;
+        let isolation = windows
+            .isolate(precursor.mz, precursor.charge, &Transmission::default())
+            .unwrap();
+        let rows = isolation.signal_rows(precursor, &eligible, MPLUS1);
         let (xic, _) = isolation.extract(
             &run,
-            &precursor,
+            precursor,
             &rows,
             candidate.cycle_start,
             candidate.cycle_stop,
             7.0,
         );
         let (_, expected, _) = matched_filter(&rows, &xic, None, |row| row.fragment, true);
-        assert!(observation.dense_xic.sum() > 0.0);
-        assert_eq!(observation.dense_xic, expected);
+        assert!(observation.xic().sum() > 0.0);
+        assert_eq!(observation.xic(), expected);
     }
 }

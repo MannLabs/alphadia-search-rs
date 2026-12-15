@@ -53,11 +53,6 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
         self.cycle_stop_idx - self.cycle_start_idx
     }
 
-    /// The quadrupole observations that the XICs come from, each with its scan filter.
-    pub fn observations(&self) -> &[(usize, ScanFilterOf<T>)] {
-        &self.observations
-    }
-
     /// The quadrupole observations that the XICs come from.
     pub fn into_obs_indices(self) -> Vec<usize> {
         self.observations

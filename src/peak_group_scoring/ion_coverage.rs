@@ -15,7 +15,7 @@ use crate::constants::FragmentType;
 use crate::peak_group_scoring::cross_candidate::CrossCandidateInput;
 use crate::peak_group_scoring::feature_block::feature_block;
 use crate::peak_group_scoring::features::CandidateFeature;
-use crate::peak_group_scoring::utils::{shares, COELUTION_MIN_CORRELATION};
+use crate::peak_group_scoring::utils::{shares, FragmentValues, COELUTION_MIN_CORRELATION};
 
 /// Fragments with at most this ion number are short ions
 pub const SHORT_ION_MAX_NUMBER: u8 = 3;
@@ -142,14 +142,60 @@ fn ion_class(
     (base * n_rank_groups + intensity_rank / INTENSITY_RANK_GROUP) as u16
 }
 
+/// What the ion-coverage block reads of the library intensities of a precursor's scored fragments. It is the same
+/// for all candidates of the precursor.
+pub struct IonCoverageLibrary {
+    /// each fragment's share of the library intensity
+    library_share: FragmentValues<f64>,
+    /// the fragments by descending library intensity (ties in their scored order), each with its ion class
+    intensity_ranked: FragmentValues<(usize, u16)>,
+}
+
+impl IonCoverageLibrary {
+    /// The slices hold one value per scored fragment of one precursor, so they have the same length: library
+    /// intensity, ion type, ion number and fragment charge. `top_k_fragments` is the maximum number of scored
+    /// fragments per candidate, at least the length of the slices.
+    pub fn new(
+        library_intensities: &[f32],
+        fragment_types: &[u8],
+        fragment_numbers: &[u8],
+        fragment_charges: &[u8],
+        top_k_fragments: usize,
+    ) -> Self {
+        let n = library_intensities.len();
+        let library: FragmentValues<f64> = library_intensities.iter().map(|&x| x as f64).collect();
+        let mut by_intensity: FragmentValues<usize> = (0..n).collect();
+        by_intensity.sort_by(|&a, &b| library[b].total_cmp(&library[a]));
+        let n_rank_groups = top_k_fragments.div_ceil(INTENSITY_RANK_GROUP).max(1);
+        let intensity_ranked = by_intensity
+            .into_iter()
+            .enumerate()
+            .map(|(intensity_rank, i)| {
+                let class = ion_class(
+                    fragment_types[i],
+                    fragment_numbers[i],
+                    fragment_charges[i],
+                    intensity_rank,
+                    n_rank_groups,
+                );
+                (i, class)
+            })
+            .collect();
+        Self {
+            library_share: shares(&library),
+            intensity_ranked,
+        }
+    }
+}
+
 /// The ion-coverage features of one candidate and the evidence of its fragments for the noise model.
 ///
-/// The slices hold one value per scored fragment: library intensity, observed intensity (summed over the
-/// candidate's cycles), correlation with the candidate's median profile, ion type, ion number and fragment charge.
-/// `naa` is the peptide length. `top_k_fragments` is the maximum number of scored fragments per candidate, at least
-/// the length of the slices.
+/// `library` is the `IonCoverageLibrary` of the candidate's precursor. The slices hold one value per scored
+/// fragment: library intensity, observed intensity (summed over the candidate's cycles), correlation with the
+/// candidate's median profile, ion type, ion number and fragment charge. `naa` is the peptide length.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_ion_coverage_features(
+    library: &IonCoverageLibrary,
     library_intensities: &[f32],
     observation_intensities: &[f32],
     correlations: &[f32],
@@ -157,22 +203,19 @@ pub fn calculate_ion_coverage_features(
     fragment_numbers: &[u8],
     fragment_charges: &[u8],
     naa: u8,
-    top_k_fragments: usize,
-) -> (IonCoverageFeatures, Vec<IonEvidence>) {
+) -> (IonCoverageFeatures, FragmentValues<IonEvidence>) {
     let n = library_intensities.len();
     if n == 0
+        || library.library_share.len() != n
         || observation_intensities.len() != n
         || correlations.len() != n
         || fragment_types.len() != n
         || fragment_numbers.len() != n
         || fragment_charges.len() != n
     {
-        return (IonCoverageFeatures::default(), Vec::new());
+        return (IonCoverageFeatures::default(), FragmentValues::new());
     }
-    let coeluting: Vec<bool> = correlations
-        .iter()
-        .map(|&c| c > COELUTION_MIN_CORRELATION)
-        .collect();
+    let is_coeluting = |i: usize| correlations[i] > COELUTION_MIN_CORRELATION;
     let mut features = IonCoverageFeatures::default();
 
     let mut position_sum = 0.0f32;
@@ -185,7 +228,7 @@ pub fn calculate_ion_coverage_features(
         if matches!(length, IonLength::Short) {
             short_intensity += observation_intensities[i];
         }
-        if !coeluting[i] {
+        if !is_coeluting(i) {
             continue;
         }
         if naa > 0 {
@@ -215,46 +258,39 @@ pub fn calculate_ion_coverage_features(
 
     let library_total: f32 = library_intensities.iter().sum();
     let library_coeluting: f32 = (0..n)
-        .filter(|&i| coeluting[i])
+        .filter(|&i| is_coeluting(i))
         .map(|i| library_intensities[i])
         .sum();
     if library_total > 0.0 {
         features.lib_share_over_50 = library_coeluting / library_total;
     }
 
-    let library: Vec<f64> = library_intensities.iter().map(|&x| x as f64).collect();
-    let observed: Vec<f64> = observation_intensities.iter().map(|&x| x as f64).collect();
-    let correlation: Vec<f64> = correlations.iter().map(|&x| x as f64).collect();
-    let library_share = shares(&library);
-    let observed_share = shares(&observed);
+    let observed_total: f64 = observation_intensities.iter().map(|&x| x as f64).sum();
+    let observed_share = |i: usize| match observed_total > 0.0 {
+        true => observation_intensities[i] as f64 / observed_total,
+        false => 0.0,
+    };
     features.xic_libweighted = (0..n)
-        .map(|i| library_share[i] * correlation[i])
+        .map(|i| library.library_share[i] * correlations[i] as f64)
         .sum::<f64>() as f32;
     features.xic_obsweighted = (0..n)
-        .map(|i| observed_share[i] * correlation[i])
+        .map(|i| observed_share(i) * correlations[i] as f64)
         .sum::<f64>() as f32;
 
-    // library intensity ranks: fragments by descending library intensity, ties in their scored order
-    let mut by_intensity: Vec<usize> = (0..n).collect();
-    by_intensity.sort_by(|&a, &b| library[b].total_cmp(&library[a]));
-    let n_rank_groups = top_k_fragments.div_ceil(INTENSITY_RANK_GROUP).max(1);
-    let mut evidence: Vec<IonEvidence> = Vec::with_capacity(n);
-    for (intensity_rank, &i) in by_intensity.iter().enumerate() {
-        let hit = observed[i] > 0.0;
-        evidence.push(IonEvidence {
-            class: ion_class(
-                fragment_types[i],
-                fragment_numbers[i],
-                fragment_charges[i],
-                intensity_rank,
-                n_rank_groups,
-            ),
-            bin: correlation_bin(correlation[i]),
-            hit,
-            positive: hit && correlation[i] > 0.0,
-            library_share: library_share[i] as f32,
-        });
-    }
+    let evidence = library
+        .intensity_ranked
+        .iter()
+        .map(|&(i, class)| {
+            let hit = observation_intensities[i] > 0.0;
+            IonEvidence {
+                class,
+                bin: correlation_bin(correlations[i] as f64),
+                hit,
+                positive: hit && correlations[i] > 0.0,
+                library_share: library.library_share[i] as f32,
+            }
+        })
+        .collect();
     (features, evidence)
 }
 

@@ -1212,18 +1212,38 @@ impl SpecLibFlat {
 
     /// The MS1 isotopes of precursor `index` of this view. None if the library has no isotope abundances or the
     /// precursor no charge.
+    #[cfg(test)]
     fn isotopes_at(&self, index: usize) -> Option<PrecursorIsotopes> {
+        let mut isotopes = None;
+        self.fill_isotopes_at(index, &mut isotopes);
+        isotopes
+    }
+
+    /// Sets `isotopes` to the MS1 isotopes of precursor `index`, as `isotopes_at` returns them, and keeps the memory
+    /// of its abundances.
+    fn fill_isotopes_at(&self, index: usize, isotopes: &mut Option<PrecursorIsotopes>) {
         let data = &self.data;
         let row = self.rows[index] as usize;
         let charge = data.precursor_charge[row];
         if data.num_isotopes == 0 || charge == 0 {
-            return None;
+            *isotopes = None;
+            return;
         }
         let start = row * data.num_isotopes;
-        Some(PrecursorIsotopes {
-            charge,
-            abundance: data.precursor_isotope_intensity[start..start + data.num_isotopes].to_vec(),
-        })
+        let abundance = &data.precursor_isotope_intensity[start..start + data.num_isotopes];
+        match isotopes {
+            Some(isotopes) => {
+                isotopes.charge = charge;
+                isotopes.abundance.clear();
+                isotopes.abundance.extend_from_slice(abundance);
+            }
+            None => {
+                *isotopes = Some(PrecursorIsotopes {
+                    charge,
+                    abundance: abundance.to_vec(),
+                })
+            }
+        }
     }
 
     /// Position in this view of the precursor `precursor_idx`, or None if it is not in this view.
@@ -1360,7 +1380,25 @@ impl SpecLibFlat {
         precursor
             .fragment_isotope
             .resize(selected.len(), MONOISOTOPIC);
-        precursor.isotopes = self.isotopes_at(index);
+        self.fill_isotopes_at(index, &mut precursor.isotopes);
+    }
+
+    /// Sets `precursor` to the precursor `precursor_idx` as `fill_precursor_filtered` does. Returns false and leaves
+    /// `precursor` as it is if the precursor is not in this view.
+    pub fn fill_precursor_by_idx_filtered(
+        &self,
+        precursor_idx: usize,
+        short_ions: ShortIons,
+        top_k_fragments: usize,
+        precursor: &mut Precursor,
+    ) -> bool {
+        match self.position_of(precursor_idx) {
+            Some(index) => {
+                self.fill_precursor_filtered(index, short_ions, top_k_fragments, precursor);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The precursor with `precursor_idx` and the fragments that `selected_fragments` chooses.

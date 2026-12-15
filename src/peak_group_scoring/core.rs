@@ -6,15 +6,14 @@ use numpy::ndarray::Array1;
 use crate::candidate::Candidate;
 use crate::constants::FragmentType;
 use crate::peak_group_scoring::feature_block::feature_block;
-use crate::peak_group_scoring::observation::PeakGroupObservation;
+use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
 use crate::peak_group_scoring::utils::{
     calculate_hyperscore, calculate_hyperscore_inverse_mass_error, calculate_longest_ion_series,
     intensity_ion_series,
 };
-use crate::precursor::Precursor;
+use crate::traits::DIADataTrait;
 use crate::utils::{
-    calculate_fragment_mz_and_errors, calculate_median, calculate_std,
-    calculate_weighted_mean_absolute_error, count_values_above, create_ranked_mask,
+    calculate_median, calculate_std, calculate_weighted_mean_absolute_error, count_values_above,
 };
 
 /// Added to the b and y series intensities before the log10, so that a series without signal stays finite
@@ -51,15 +50,16 @@ feature_block! {
     }
 }
 
-/// The core features of one candidate. `rt` holds the retention time of every cycle. `fwhm_rt` is the FWHM of its
-/// median profile (`calculate_fwhm_rt`), which the MS1 block reads too.
-pub fn calculate_core_features(
+/// The core features of one candidate of the precursor of `context`. `rt` holds the retention time of every cycle.
+/// `fwhm_rt` is the FWHM of its median profile (`calculate_fwhm_rt`), which the MS1 block reads too.
+pub fn calculate_core_features<T: DIADataTrait>(
     observation: &PeakGroupObservation,
-    precursor: &Precursor,
+    context: &PrecursorContext<T>,
     candidate: &Candidate,
     rt: &Array1<f32>,
     fwhm_rt: f32,
 ) -> CoreFeatures {
+    let precursor = &context.precursor;
     let correlations = &observation.correlations;
     let observation_intensities = observation.observation_intensities.as_slice();
     let matched_mask = &observation.matched_mask;
@@ -71,9 +71,8 @@ pub fn calculate_core_features(
         0.0
     };
 
-    let rank_mask_0_5 = create_ranked_mask(library_intensities, 0, 6);
-    let count_over = |threshold: f32, mask: Option<&Vec<bool>>| {
-        count_values_above(correlations, threshold, mask.map(|m| m.as_slice())) as f32
+    let count_over = |threshold: f32, mask: Option<&[bool]>| {
+        count_values_above(correlations, threshold, mask) as f32
     };
 
     let (longest_b_series, longest_y_series) = calculate_longest_ion_series(
@@ -82,12 +81,7 @@ pub fn calculate_core_features(
         matched_mask,
     );
 
-    let (fragment_mz_observed, fragment_mass_errors) = calculate_fragment_mz_and_errors(
-        &observation.dense_mz,
-        observation.monoisotopic_xic(),
-        &precursor.fragment_mz,
-    );
-    let has_mass_error: Vec<bool> = fragment_mz_observed.iter().map(|&mz| mz > 0.0).collect();
+    let fragment_mass_errors = &observation.mass_errors;
 
     let rt_observed = rt[candidate.cycle_center];
 
@@ -107,7 +101,7 @@ pub fn calculate_core_features(
         median_correlation: calculate_median(correlations),
         correlation_std: calculate_std(correlations),
         num_over_80: count_over(0.80, None),
-        num_over_0_rank_0_5: count_over(0.0, Some(&rank_mask_0_5)),
+        num_over_0_rank_0_5: count_over(0.0, Some(&context.is_top_library_fragment)),
         hyperscore_intensity_observation: calculate_hyperscore(
             &precursor.fragment_type,
             observation_intensities,
@@ -121,8 +115,8 @@ pub fn calculate_core_features(
         hyperscore_inverse_mass_error: calculate_hyperscore_inverse_mass_error(
             &precursor.fragment_type,
             observation_intensities,
-            &has_mass_error,
-            &fragment_mass_errors,
+            &observation.has_mass_error,
+            fragment_mass_errors,
         ),
         rt_observed,
         delta_rt: rt_observed - precursor.rt,
@@ -130,7 +124,7 @@ pub fn calculate_core_features(
         longest_y_series: longest_y_series as f32,
         naa: precursor.naa as f32,
         weighted_mass_error: calculate_weighted_mean_absolute_error(
-            &fragment_mass_errors,
+            fragment_mass_errors,
             library_intensities,
         ),
         log10_b_ion_intensity: log10_ion_intensity(FragmentType::B),

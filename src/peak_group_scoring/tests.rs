@@ -1504,7 +1504,7 @@ fn test_cycle_intensity_sums_adds_all_slices_per_cycle() {
     use crate::quadrupole_observation::QuadrupoleObservation;
 
     let mut quadrupole_observation =
-        QuadrupoleObservation::new_with_capacity([100.0, 150.0], 3, 2, 4);
+        QuadrupoleObservation::new_with_capacity([100.0, 150.0], 3, 2, 4, 0);
     quadrupole_observation.add_peak_data(0, 1.0);
     quadrupole_observation.add_peak_data(2, 2.0);
     quadrupole_observation.finalize_slice();

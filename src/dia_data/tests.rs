@@ -373,3 +373,23 @@ fn test_select_observations_ignores_the_mobility_filter_without_a_mobility_dimen
         assert_eq!(dia_data.select_observations(mz, narrow), expected);
     }
 }
+
+#[test]
+fn test_observation_allocates_the_slice_index_exactly() {
+    // Given: peaks in three bins, two of them in one bin, sorted by bin
+    let mz_index = MZIndex::global();
+    let bins = [510.0, 520.0, 530.0].map(|mz| mz_index.find_closest_index(mz));
+    let peaks = [
+        (bins[0], 0, 1.0),
+        (bins[0], 1, 2.0),
+        (bins[1], 0, 3.0),
+        (bins[2], 2, 4.0),
+    ];
+
+    // When: the observation is built
+    let observation = observation([500.0, 550.0], 3, &peaks);
+
+    // Then: the index is allocated for exactly the three bins with peaks
+    assert!(observation.slice_starts.is_allocated_exactly());
+    assert_eq!(observation.get_slice_data(bins[0]).0, &[0, 1]);
+}

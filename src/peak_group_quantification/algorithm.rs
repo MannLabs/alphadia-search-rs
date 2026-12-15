@@ -25,9 +25,7 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     candidates: &CandidateCollection,
 ) -> SpecLibFlatQuantified {
     let start_time = Instant::now();
-    let isolation_windows = params
-        .isolation_windows
-        .then(|| IsolationWindows::new(dia_data));
+    let isolation_windows = IsolationWindows::if_enabled(params.isolation_windows, dia_data);
 
     let quantified_precursors: Vec<PrecursorQuantified> = candidates
         .par_iter()
@@ -103,6 +101,7 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
     let dense_xic_mz_obs = DenseXICMZObservation::new(
         dia_data,
         precursor.mz,
+        precursor.mobility_filter(params.mobility_tolerance),
         cycle_start,
         cycle_stop,
         params.tolerance_ppm,

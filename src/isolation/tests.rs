@@ -1,17 +1,21 @@
 use super::*;
+use crate::dia_data::DIAData;
 use crate::isotope::MPLUS1;
 use numpy::ndarray::array;
 
-const OBSERVATIONS: [usize; 4] = [0, 1, 2, 3];
+const OBSERVATIONS: [(usize, ()); 4] = [(0, ()), (1, ()), (2, ()), (3, ())];
 
-fn isolated(windows: &[[bool; N_PRECURSOR_ISOTOPES]], mass: f32) -> IsolatedPrecursor<'static> {
+fn isolated(
+    windows: &[[bool; N_PRECURSOR_ISOTOPES]],
+    mass: f32,
+) -> IsolatedPrecursor<'static, DIAData> {
     IsolatedPrecursor {
         mass,
         windows: windows
             .iter()
             .enumerate()
             .map(|(index, &isolates)| IsolatedWindow {
-                obs_indices: &OBSERVATIONS[index..=index],
+                observations: &OBSERVATIONS[index..=index],
                 transmission: isolates.map(|i| if i { 1.0 } else { 0.0 }),
             })
             .collect(),

@@ -24,7 +24,7 @@ use crate::constants::{AVERAGINE_MPLUS1_RATIO_PER_DA, ISOTOPE_SPACING, PROTON_MA
 use crate::dense_xic_observation::XicExtractor;
 use crate::isotope::{isotope_mz, IsotopeOffset, MONOISOTOPIC, MPLUS1};
 use crate::precursor::Precursor;
-use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
+use crate::traits::{DIADataTrait, QuadrupoleObservationTrait, SelectedObservation};
 
 /// Precursor isotope peaks in the model: M0 to M+4. The peaks above M+4 hold less than 2 % of a 3 kDa peptide.
 pub const N_PRECURSOR_ISOTOPES: usize = 5;
@@ -107,22 +107,41 @@ fn edge(inside: f64, sigma: f64, closed: bool) -> f64 {
     }
 }
 
+/// The nominal limits of one isolation window and the observations of the window.
+type WindowObservations<T> = ([f32; 2], Vec<SelectedObservation<T>>);
+
 /// The isolation windows of a run: the distinct nominal limits of its quadrupole observations, sorted by the lower
-/// limit, with the observations of each.
-pub struct IsolationWindows {
-    windows: Vec<([f32; 2], Vec<usize>)>,
+/// limit, with the observations of each and their scan filters.
+pub struct IsolationWindows<T: DIADataTrait> {
+    windows: Vec<WindowObservations<T>>,
     /// largest width of a window, to find the windows near an m/z
     max_width: f32,
 }
 
-impl IsolationWindows {
-    pub fn new<T: DIADataTrait>(dia_data: &T) -> Self {
-        let mut windows: Vec<([f32; 2], Vec<usize>)> = Vec::new();
+impl<T: DIADataTrait> IsolationWindows<T> {
+    /// The isolation windows of the run if `enabled`. A run whose observations have no single isolation window
+    /// gets None with a warning, so that it is scored and quantified in the own window only, with its scan filters.
+    pub fn if_enabled(enabled: bool, dia_data: &T) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        let windows = Self::new(dia_data);
+        if windows.is_none() {
+            eprintln!(
+                "Warning: isolation_windows is not used: the scans of an observation have different isolation windows"
+            );
+        }
+        windows
+    }
+
+    /// None if an observation has no single isolation window (see `QuadrupoleObservationTrait::isolation_window`).
+    pub fn new(dia_data: &T) -> Option<Self> {
+        let mut windows: Vec<WindowObservations<T>> = Vec::new();
         for (index, obs) in dia_data.quadrupole_observations().iter().enumerate() {
-            let limits = obs.isolation_window();
+            let (limits, scan_filter) = obs.isolation_window()?;
             match windows.iter_mut().find(|(l, _)| *l == limits) {
-                Some((_, obs_indices)) => obs_indices.push(index),
-                None => windows.push((limits, vec![index])),
+                Some((_, observations)) => observations.push((index, scan_filter)),
+                None => windows.push((limits, vec![(index, scan_filter)])),
             }
         }
         windows.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.0[1].total_cmp(&b.0[1])));
@@ -130,7 +149,7 @@ impl IsolationWindows {
             .iter()
             .map(|(l, _)| l[1] - l[0])
             .fold(0.0f32, f32::max);
-        Self { windows, max_width }
+        Some(Self { windows, max_width })
     }
 
     /// The isolation of a precursor. None if no window holds the precursor m/z or the charge is unknown (0).
@@ -139,7 +158,7 @@ impl IsolationWindows {
         precursor_mz: f32,
         charge: u8,
         transmission: &Transmission,
-    ) -> Option<IsolatedPrecursor<'_>> {
+    ) -> Option<IsolatedPrecursor<'_, T>> {
         if charge == 0 {
             return None;
         }
@@ -155,7 +174,7 @@ impl IsolationWindows {
 
         let mut own = None;
         let mut windows = Vec::new();
-        for (limits, obs_indices) in &self.windows[begin..end] {
+        for (limits, observations) in &self.windows[begin..end] {
             let (lower, upper) = (limits[0] as f64, limits[1] as f64);
             if upper < first {
                 continue;
@@ -171,7 +190,7 @@ impl IsolationWindows {
                 own = Some(windows.len());
             }
             windows.push(IsolatedWindow {
-                obs_indices,
+                observations,
                 transmission: transmitted,
             });
         }
@@ -184,9 +203,9 @@ impl IsolationWindows {
 }
 
 /// One isolation window that transmits a part of a precursor.
-pub struct IsolatedWindow<'a> {
-    /// the quadrupole observations of the window
-    pub obs_indices: &'a [usize],
+pub struct IsolatedWindow<'a, T: DIADataTrait> {
+    /// the quadrupole observations of the window, each with its scan filter
+    pub observations: &'a [SelectedObservation<T>],
     /// transmission of each precursor isotope peak, 0 to 1
     pub transmission: [f64; N_PRECURSOR_ISOTOPES],
 }
@@ -218,13 +237,13 @@ type SplitPattern = ([f64; N_PRECURSOR_ISOTOPES], [f64; N_PRECURSOR_ISOTOPES]);
 
 /// The isolation of one precursor (see `IsolationWindows::isolate`): the windows that transmit at least one of its
 /// isotope peaks. The window whose nominal limits hold the monoisotopic m/z is first (`OWN_WINDOW`).
-pub struct IsolatedPrecursor<'a> {
+pub struct IsolatedPrecursor<'a, T: DIADataTrait> {
     /// neutral monoisotopic mass
     mass: f32,
-    pub windows: Vec<IsolatedWindow<'a>>,
+    pub windows: Vec<IsolatedWindow<'a, T>>,
 }
 
-impl IsolatedPrecursor<'_> {
+impl<T: DIADataTrait> IsolatedPrecursor<'_, T> {
     /// Expected signal of the isotope peak `isotope` of a fragment in the scans of `window`, relative to the
     /// monoisotopic signal of the fragment of the fully transmitted precursor.
     pub fn expected(
@@ -306,7 +325,7 @@ impl IsolatedPrecursor<'_> {
     }
 
     /// The XIC and the observed m/z of each row: rows x cycles.
-    pub fn extract<T: DIADataTrait>(
+    pub fn extract(
         &self,
         dia_data: &T,
         precursor: &Precursor,
@@ -334,7 +353,7 @@ impl IsolatedPrecursor<'_> {
     /// Adds the XIC of each row in the windows that `extract_window` selects to that row of `xic` (rows x cycles),
     /// and fills its observed m/z into `mz`.
     #[allow(clippy::too_many_arguments)]
-    pub fn fill_xics<T: DIADataTrait>(
+    pub fn fill_xics(
         &self,
         dia_data: &T,
         precursor: &Precursor,
@@ -356,7 +375,7 @@ impl IsolatedPrecursor<'_> {
                 .map(|(index, row)| (index, row.mz(precursor)));
             let extractor = XicExtractor::for_observations(
                 dia_data,
-                window.obs_indices,
+                window.observations,
                 cycle_start,
                 cycle_stop,
                 mass_tolerance,
@@ -387,7 +406,10 @@ impl IsolatedPrecursor<'_> {
             .zip(window_weight)
             .flat_map(|(window, weight)| {
                 let weight = (weight / n_fragments.max(1) as f64) as f32;
-                window.obs_indices.iter().map(move |&idx| (idx, weight))
+                window
+                    .observations
+                    .iter()
+                    .map(move |&(idx, _)| (idx, weight))
             })
             .collect()
     }

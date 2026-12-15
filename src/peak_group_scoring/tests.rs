@@ -2603,7 +2603,10 @@ pub(crate) mod feature_sets {
                 &precursor,
                 candidate,
                 &calibration_params,
-                dia_data.ms1.as_ref(),
+                dia_data
+                    .ms1
+                    .as_ref()
+                    .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
                 None,
                 None,
             );
@@ -2612,7 +2615,10 @@ pub(crate) mod feature_sets {
                 &precursor,
                 candidate,
                 &params,
-                dia_data.ms1.as_ref(),
+                dia_data
+                    .ms1
+                    .as_ref()
+                    .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
                 None,
                 None,
             );
@@ -2659,7 +2665,10 @@ pub(crate) mod feature_sets {
             &precursor,
             candidates.iter().next().unwrap(),
             &params,
-            dia_data.ms1.as_ref(),
+            dia_data
+                .ms1
+                .as_ref()
+                .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
             None,
             None,
         );

@@ -3,6 +3,7 @@
 //! the blocks read the observation only.
 
 use numpy::ndarray::{s, Array1, Array2, Axis};
+use std::ops::Range;
 
 use crate::candidate::Candidate;
 use crate::dense_xic_observation::{DenseXICObservation, XicExtractor};
@@ -22,8 +23,11 @@ use crate::peak_group_scoring::utils::{
 };
 use crate::peak_group_scoring::ScoringParameters;
 use crate::precursor::{Precursor, PrecursorIsotopes};
-use crate::quadrupole_observation::add_peak_with_mz;
-use crate::traits::{DIADataTrait, MobilityFilter, SelectedObservation};
+use crate::quadrupole_observation::{add_peak_with_mz, QuadrupoleObservation};
+use crate::tims_dia_data::{TimsDIAData, TimsQuadrupoleObservation};
+use crate::traits::{
+    DIADataTrait, MobilityFilter, QuadrupoleObservationTrait, SelectedObservation,
+};
 
 /// The isotope XICs of a candidate's fragments: fragments x cycles each.
 pub struct IsotopeXics {
@@ -112,7 +116,7 @@ impl PeakGroupObservation {
         precursor: &Precursor,
         candidate: &Candidate,
         params: &ScoringParameters,
-        ms1: Option<&Ms1Data>,
+        ms1: Option<Ms1Source>,
         isotope_eligible: Option<&[bool]>,
         isolation: Option<&IsolatedPrecursor<T>>,
     ) -> Self {
@@ -181,6 +185,7 @@ impl PeakGroupObservation {
                     candidate,
                     &dia_data.rt_index().rt,
                     params.ms1_mass_tolerance,
+                    mobility,
                     has_ms1_block,
                     has_ms1_apex_block,
                 )
@@ -358,36 +363,88 @@ pub struct Ms1Observation {
     pub m0_closest_mz: Vec<f32>,
 }
 
+/// The MS1 scans of a run: the MS1 spectra on their own time axis, or the MS1 frames of a timsTOF run, one per
+/// cycle, of which only the scans in the precursor's mobility window count.
+#[derive(Clone, Copy)]
+pub enum Ms1Source<'a> {
+    Spectra(&'a Ms1Data),
+    Tims(&'a TimsDIAData),
+}
+
+/// The MS1 peaks of one candidate's slice.
+enum Ms1Peaks<'a> {
+    Spectra(&'a QuadrupoleObservation),
+    Tims(&'a TimsQuadrupoleObservation, Vec<bool>),
+}
+
+impl Ms1Peaks<'_> {
+    /// `QuadrupoleObservationTrait::for_each_peak` of the slice, with the scan mask on timsTOF data.
+    #[inline]
+    fn for_each_peak(
+        &self,
+        mz_indices: Range<usize>,
+        start: usize,
+        stop: usize,
+        add_peak: impl FnMut(usize, f32, usize),
+    ) {
+        match self {
+            Ms1Peaks::Spectra(obs) => QuadrupoleObservationTrait::for_each_peak(
+                *obs,
+                &(),
+                mz_indices,
+                start,
+                stop,
+                add_peak,
+            ),
+            Ms1Peaks::Tims(obs, mask) => QuadrupoleObservationTrait::for_each_peak(
+                *obs, mask, mz_indices, start, stop, add_peak,
+            ),
+        }
+    }
+}
+
 impl Ms1Observation {
     /// The isotope XICs of a precursor at `mono_mz` with `isotopes` over the MS1 scans of `candidate`'s cycles
-    /// (`cycle_rt`: the RT of every cycle of the run), at `ms1_mass_tolerance`; with `accurate`, also M0 and M+1 at
-    /// ACCURATE_PPM; with `closest`, also the m/z of the peak closest to M0 in each scan.
+    /// (`cycle_rt`: the RT of every cycle of the run), at `ms1_mass_tolerance`; on timsTOF data, only from the scans
+    /// within `mobility`. With `accurate`, also M0 and M+1 at ACCURATE_PPM; with `closest`, also the m/z of the peak
+    /// closest to M0 in each scan.
     #[allow(clippy::too_many_arguments)]
-    fn new(
-        ms1: &Ms1Data,
+    pub(crate) fn new(
+        ms1: Ms1Source,
         mono_mz: f32,
         isotopes: &PrecursorIsotopes,
         candidate: &Candidate,
         cycle_rt: &Array1<f32>,
         ms1_mass_tolerance: f32,
+        mobility: MobilityFilter,
         accurate: bool,
         closest: bool,
     ) -> Self {
-        let rt_start = cycle_rt[candidate.cycle_start];
-        let rt_stop = cycle_rt
-            .get(candidate.cycle_stop)
-            .copied()
-            .unwrap_or(f32::INFINITY);
-        let (scan_start_idx, scan_stop_idx) = ms1.scan_range(rt_start, rt_stop);
+        let (peaks, scan_start_idx, scan_stop_idx, all_scan_rt) = match ms1 {
+            Ms1Source::Spectra(ms1) => {
+                let rt_start = cycle_rt[candidate.cycle_start];
+                let rt_stop = cycle_rt
+                    .get(candidate.cycle_stop)
+                    .copied()
+                    .unwrap_or(f32::INFINITY);
+                let (start, stop) = ms1.scan_range(rt_start, rt_stop);
+                let peaks = Ms1Peaks::Spectra(&ms1.quadrupole_observation);
+                (peaks, start, stop, &ms1.rt_values)
+            }
+            Ms1Source::Tims(tims) => {
+                let peaks =
+                    Ms1Peaks::Tims(tims.ms1_observation(), tims.mobility_scan_mask(mobility));
+                (peaks, candidate.cycle_start, candidate.cycle_stop, cycle_rt)
+            }
+        };
         let n_scans = scan_stop_idx - scan_start_idx;
-        let observation = &ms1.quadrupole_observation;
         let mz_index = MZIndex::global();
 
         let traces = isotope_trace_mz(mono_mz, isotopes.charge, isotopes.abundance.len());
         let mut dense_xic = Array2::zeros((traces.len(), n_scans));
         let mut dense_mz = Array2::zeros((traces.len(), n_scans));
         for (k, &mz) in traces.iter().enumerate() {
-            observation.for_each_peak(
+            peaks.for_each_peak(
                 mz_index.tolerance_range(mz, ms1_mass_tolerance),
                 scan_start_idx,
                 scan_stop_idx,
@@ -407,7 +464,7 @@ impl Ms1Observation {
         if accurate && accurate_mz.len() == 2 {
             dense_xic_accurate = Array2::zeros((2, n_scans));
             for (k, &mz) in accurate_mz.iter().enumerate() {
-                observation.for_each_peak(
+                peaks.for_each_peak(
                     mz_index.tolerance_range(mz, ACCURATE_PPM),
                     scan_start_idx,
                     scan_stop_idx,
@@ -418,21 +475,29 @@ impl Ms1Observation {
 
         let mut m0_closest_mz = Vec::new();
         if closest {
-            let mut closest_mz = Array1::zeros(n_scans);
-            observation.fill_closest_mz_slice(
-                mz_index,
-                &mut closest_mz.view_mut(),
+            let m0_mz = traces[ISOTOPES_BELOW];
+            let mut closest_mz = vec![0.0f32; n_scans];
+            // Unlike the intensity-weighted m/z of `add_peak_with_mz`, another peak in the tolerance must not shift
+            // the closest m/z.
+            peaks.for_each_peak(
+                mz_index.tolerance_range(m0_mz, ms1_mass_tolerance),
                 scan_start_idx,
                 scan_stop_idx,
-                ms1_mass_tolerance,
-                traces[ISOTOPES_BELOW],
+                |scan, intensity, mz_idx| {
+                    let actual_mz = mz_index.mz[mz_idx];
+                    let current = &mut closest_mz[scan];
+                    if intensity > 0.0
+                        && (*current == 0.0 || (actual_mz - m0_mz).abs() < (*current - m0_mz).abs())
+                    {
+                        *current = actual_mz;
+                    }
+                },
             );
-            m0_closest_mz = closest_mz.to_vec();
+            m0_closest_mz = closest_mz;
         }
 
         Self {
-            scan_rt: ms1
-                .rt_values
+            scan_rt: all_scan_rt
                 .as_slice()
                 .expect("an owned Array1 is contiguous")[scan_start_idx..scan_stop_idx]
                 .to_vec(),

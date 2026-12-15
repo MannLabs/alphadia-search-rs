@@ -993,9 +993,43 @@ fn test_calculate_fwhm_rt_no_crossing_clamps_to_window() {
     assert!((fwhm - 2.0).abs() < 1e-6);
 }
 
+/// The ion-coverage features of a candidate of a precursor with these fragments, with the `IonCoverageLibrary` of
+/// the precursor built from the same fragments.
+#[allow(clippy::too_many_arguments)]
+fn ion_coverage_features_of_fragments(
+    library_intensities: &[f32],
+    observation_intensities: &[f32],
+    correlations: &[f32],
+    fragment_types: &[u8],
+    fragment_numbers: &[u8],
+    fragment_charges: &[u8],
+    naa: u8,
+    top_k_fragments: usize,
+) -> (
+    super::ion_coverage::IonCoverageFeatures,
+    super::utils::FragmentValues<super::ion_coverage::IonEvidence>,
+) {
+    let library = super::ion_coverage::IonCoverageLibrary::new(
+        library_intensities,
+        fragment_types,
+        fragment_numbers,
+        fragment_charges,
+        top_k_fragments,
+    );
+    super::ion_coverage::calculate_ion_coverage_features(
+        &library,
+        library_intensities,
+        observation_intensities,
+        correlations,
+        fragment_types,
+        fragment_numbers,
+        fragment_charges,
+        naa,
+    )
+}
+
 #[test]
 fn test_calculate_ion_coverage_features_ion_lengths() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     let fragment_numbers = [2u8, 3, 6, 8];
     let correlations = [0.9f32, 0.2, 0.8, 0.6];
     let intensities = [10.0f32, 10.0, 30.0, 50.0];
@@ -1006,7 +1040,7 @@ fn test_calculate_ion_coverage_features_ion_lengths() {
         FragmentType::Y,
     ];
 
-    let (features, _) = calculate_ion_coverage_features(
+    let (features, _) = ion_coverage_features_of_fragments(
         &[1.0f32; 4],
         &intensities,
         &correlations,
@@ -1029,8 +1063,8 @@ fn test_calculate_ion_coverage_features_ion_lengths() {
 
 #[test]
 fn test_calculate_ion_coverage_features_without_signal() {
-    use super::ion_coverage::{calculate_ion_coverage_features, IonCoverageFeatures};
-    let (features, _) = calculate_ion_coverage_features(
+    use super::ion_coverage::IonCoverageFeatures;
+    let (features, _) = ion_coverage_features_of_fragments(
         &[1.0f32, 1.0],
         &[0.0f32, 0.0],
         &[0.0f32, 0.0],
@@ -1046,7 +1080,6 @@ fn test_calculate_ion_coverage_features_without_signal() {
 
 #[test]
 fn test_calculate_ion_coverage_features() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     let library = [4.0f32, 2.0, 1.0, 1.0];
     let observed = [8.0f32, 4.0, 0.0, 2.0];
     let correlations = [0.75f32, 0.625, 0.0, 0.25];
@@ -1059,7 +1092,7 @@ fn test_calculate_ion_coverage_features() {
     let numbers = [9u8, 2, 5, 3];
     let charges = [1u8, 1, 2, 2];
 
-    let (features, _) = calculate_ion_coverage_features(
+    let (features, _) = ion_coverage_features_of_fragments(
         &library,
         &observed,
         &correlations,
@@ -1086,13 +1119,12 @@ fn test_calculate_ion_coverage_features() {
 
 #[test]
 fn test_calculate_ion_coverage_features_ion_evidence_in_intensity_rank_order() {
-    use super::ion_coverage::calculate_ion_coverage_features;
     // scored in m/z order; the library intensity ranks order them by intensity
     let library = [1.0f32, 4.0, 2.0, 1.0];
     let observed = [0.0f32, 8.0, 4.0, 2.0];
     let correlations = [0.0f32, 0.75, 0.625, -0.25];
 
-    let (_, evidence) = calculate_ion_coverage_features(
+    let (_, evidence) = ion_coverage_features_of_fragments(
         &library,
         &observed,
         &correlations,
@@ -1294,7 +1326,7 @@ fn test_fit_to_profile_without_profile_is_zero() {
     use super::library_agreement::fit_to_profile;
     let xic = arr2(&[[1.0, 3.0]]);
 
-    assert_eq!(fit_to_profile(&xic, &[0.0, 0.0]), vec![0.0]);
+    assert_eq!(fit_to_profile(&xic, &[0.0, 0.0]).as_slice(), [0.0]);
 }
 
 #[test]
@@ -1829,7 +1861,7 @@ pub(crate) mod feature_sets {
     use crate::peak_group_scoring::detection::window;
     use crate::peak_group_scoring::features::CandidateFeatureCollection;
     use crate::peak_group_scoring::ms1::Ms1Features;
-    use crate::peak_group_scoring::observation::PeakGroupObservation;
+    use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
     use crate::peak_group_scoring::{FeatureSet, PeakGroupScoring, ScoringParameters};
     use crate::speclib_flat::{LibraryColumns, SpecLibFlat};
     use numpy::ndarray::{Array1, Array4};
@@ -2225,13 +2257,14 @@ pub(crate) mod feature_sets {
     #[test]
     fn test_the_context_cycles_leave_the_xics_of_the_candidate_unchanged() {
         use crate::isotope::isotope_eligible_fragments;
-        use crate::peak_group_scoring::apex_coincidence::FLANK_MIN_DISTANCE;
-        use crate::peak_group_scoring::observation::PeakGroupObservation;
 
-        // Given: a candidate in a run with isotope peaks, and a context range wider than the candidate on both sides
+        // Given: a candidate in a run with isotope peaks, and the full set, whose detection and apex-coincidence
+        // blocks extract over cycles on both sides of the candidate
         let run = dia_data_with_isotopes();
         let lib = library();
         let params = ScoringParameters::new();
+        let mut calibration_params = ScoringParameters::new();
+        calibration_params.feature_set = FeatureSet::Calibration;
         let precursor = lib
             .get_precursor_by_idx_filtered(0, true, true, false, params.top_k_fragments)
             .unwrap();
@@ -2241,53 +2274,63 @@ pub(crate) mod feature_sets {
             params.mass_tolerance,
         );
         let candidate = Candidate::new(0, 0, 1.0, APEX_CYCLE - 3, APEX_CYCLE, APEX_CYCLE + 3);
-        let observe = |context_cycles: Option<(usize, usize)>| {
-            let (start, stop) = context_cycles.map_or(
-                (candidate.cycle_start, candidate.cycle_stop),
-                |(start, stop)| {
-                    (
-                        start.min(candidate.cycle_start),
-                        stop.max(candidate.cycle_stop),
-                    )
-                },
-            );
-            PeakGroupObservation::extract(
-                &run,
-                &precursor,
-                &candidate,
-                params.mass_tolerance,
-                crate::traits::MobilityFilter::Any,
-                Some(&eligible),
-                start,
-                stop,
-                context_cycles,
-            )
-            .0
-        };
 
         // When: the candidate is observed with and without the context range
-        let without_context = observe(None);
-        let (context_start, context_stop) = (candidate.cycle_start - 5, candidate.cycle_stop + 5);
-        let with_context = observe(Some((context_start, context_stop)));
+        let without_context = observe(
+            &run,
+            &lib,
+            &candidate,
+            &calibration_params,
+            Some(eligible.clone()),
+        );
+        let with_context = observe(&run, &lib, &candidate, &params, Some(eligible.clone()));
 
         // Then: the candidate's XICs are the same, and the context XICs hold them at the candidate's cycles
-        assert_eq!(with_context.dense_xic, without_context.dense_xic);
-        assert_eq!(with_context.dense_mz, without_context.dense_mz);
+        assert_eq!(with_context.xic(), without_context.xic());
+        assert_eq!(with_context.mass_errors, without_context.mass_errors);
         assert_eq!(with_context.correlations, without_context.correlations);
         let (with_isotopes, without_isotopes) = (
-            with_context.isotope_xics.unwrap(),
-            without_context.isotope_xics.unwrap(),
+            with_context.isotope_xics(&eligible).unwrap(),
+            without_context.isotope_xics(&eligible).unwrap(),
         );
         assert_eq!(with_isotopes.mplus1, without_isotopes.mplus1);
         assert_eq!(with_isotopes.mminus1, without_isotopes.mminus1);
-        let context = with_context.context_xic.unwrap();
-        assert_eq!(context.dense_xic.ncols(), context_stop - context_start);
-        let first = candidate.cycle_start - context_start;
-        let last = candidate.cycle_stop - context_start;
+        assert!(without_context.context_xic.is_none());
+        let context = with_context.context_xic.as_ref().unwrap();
+        let first = candidate.cycle_start - context.cycle_start;
+        assert!(first > 0);
+        assert!(context.cycle_start + context.dense_xic.ncols() > candidate.cycle_stop);
         assert_eq!(
-            context.dense_xic.slice(numpy::ndarray::s![.., first..last]),
-            without_context.dense_xic
+            context.dense_xic.slice(numpy::ndarray::s![
+                ..,
+                first..first + candidate.cycle_stop - candidate.cycle_start
+            ]),
+            without_context.xic()
         );
+    }
+
+    /// The observation of `candidate` of `lib` in `dia_data` for the blocks of `params.feature_set`, with the isotope
+    /// XICs of the fragments that `isotope_eligible` marks.
+    fn observe(
+        dia_data: &DIAData,
+        lib: &SpecLibFlat,
+        candidate: &Candidate,
+        params: &ScoringParameters,
+        isotope_eligible: Option<Vec<bool>>,
+    ) -> PeakGroupObservation {
+        let precursor = lib
+            .get_precursor_by_idx_filtered(
+                candidate.precursor_idx,
+                true,
+                true,
+                false,
+                params.top_k_fragments,
+            )
+            .unwrap();
+        let context = PrecursorContext::new(dia_data, precursor, isotope_eligible, params);
+        let mut observation = PeakGroupObservation::default();
+        observation.observe(dia_data, &context, candidate, params, dia_data.ms1.as_ref());
+        observation
     }
 
     #[test]
@@ -2584,36 +2627,14 @@ pub(crate) mod feature_sets {
         calibration_params.feature_set = FeatureSet::Calibration;
 
         for candidate in candidates().iter() {
-            let precursor = lib
-                .get_precursor_by_idx_filtered(candidate.precursor_idx, true, true, false, 100)
-                .unwrap();
-
             // when: the candidate's cycles only, and the full set
-            let plain = PeakGroupObservation::for_feature_set(
-                &dia_data,
-                &precursor,
-                candidate,
-                &calibration_params,
-                dia_data.ms1.as_ref(),
-                None,
-            );
-            let full = PeakGroupObservation::for_feature_set(
-                &dia_data,
-                &precursor,
-                candidate,
-                &params,
-                dia_data.ms1.as_ref(),
-                None,
-            );
+            let plain = observe(&dia_data, &lib, candidate, &calibration_params, None);
+            let full = observe(&dia_data, &lib, candidate, &params, None);
 
             // then: the blocks see the same XICs over the candidate's cycles as without it
-            assert_eq!(full.dense_xic, plain.dense_xic);
-            assert_eq!(full.dense_mz, plain.dense_mz);
+            assert_eq!(full.xic(), plain.xic());
+            assert_eq!(full.mass_errors, plain.mass_errors);
             assert_eq!(full.correlations, plain.correlations);
-            assert_eq!(
-                full.quadrupole_observation_indices,
-                plain.quadrupole_observation_indices
-            );
             let detection = full.detection.unwrap();
             let (start, stop) = window(candidate.cycle_center, NUM_CYCLES);
             assert_eq!(detection.dense_xic.ncols(), stop - start);
@@ -2624,7 +2645,7 @@ pub(crate) mod feature_sets {
                 detection
                     .dense_xic
                     .slice(numpy::ndarray::s![.., offset..offset + n]),
-                plain.dense_xic
+                plain.xic()
             );
             assert_eq!(full.ms1.unwrap().dense_xic_accurate.nrows(), 2);
         }
@@ -2637,24 +2658,58 @@ pub(crate) mod feature_sets {
         let lib = library_with_isotopes();
         let mut params = ScoringParameters::new();
         params.feature_set = FeatureSet::Calibration;
-        let precursor = lib
-            .get_precursor_by_idx_filtered(0, true, true, false, 100)
-            .unwrap();
         let candidates = candidates();
 
         // when
-        let observation = PeakGroupObservation::for_feature_set(
+        let observation = observe(
             &dia_data,
-            &precursor,
+            &lib,
             candidates.iter().next().unwrap(),
             &params,
-            dia_data.ms1.as_ref(),
             None,
         );
 
         // then
         assert!(observation.ms1.is_none());
         assert!(observation.detection.is_none());
+        assert!(observation.context_xic.is_none());
+    }
+
+    #[test]
+    fn test_an_observation_reused_for_another_candidate_is_that_candidates_observation() {
+        // given: an observation of the full set that held another candidate of the precursor before
+        let dia_data = dia_data_with_ms1();
+        let lib = library_with_isotopes();
+        let params = ScoringParameters::new();
+        let candidates = candidates();
+        let (first, second) = (
+            candidates.iter().next().unwrap(),
+            candidates.iter().nth(1).unwrap(),
+        );
+        let precursor = lib
+            .get_precursor_by_idx_filtered(0, true, true, false, params.top_k_fragments)
+            .unwrap();
+        let context = PrecursorContext::new(&dia_data, precursor, None, &params);
+        let mut reused = PeakGroupObservation::default();
+        reused.observe(&dia_data, &context, first, &params, dia_data.ms1.as_ref());
+
+        // when
+        reused.observe(&dia_data, &context, second, &params, dia_data.ms1.as_ref());
+
+        // then
+        let fresh = observe(&dia_data, &lib, second, &params, None);
+        assert_eq!(reused.xic(), fresh.xic());
+        assert_eq!(reused.mass_errors, fresh.mass_errors);
+        assert_eq!(reused.median_profile, fresh.median_profile);
+        assert_eq!(reused.correlations, fresh.correlations);
+        assert_eq!(
+            reused.detection.unwrap().dense_xic,
+            fresh.detection.unwrap().dense_xic
+        );
+        assert_eq!(
+            reused.context_xic.unwrap().dense_xic,
+            fresh.context_xic.unwrap().dense_xic
+        );
     }
 
     #[test]
@@ -2729,7 +2784,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
     let inputs = evidence
         .iter()
         .map(|ion_evidence| CrossCandidateInput {
-            ion_evidence: ion_evidence.clone(),
+            ion_evidence: ion_evidence.clone().into(),
             window_share: window_share_entry(1, 0, 0.0),
             detection: detection_evidence(0.0),
             ..Default::default()
@@ -2748,6 +2803,112 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         assert_eq!(ion_fisher_lib, model.fisher(ion_evidence));
     }
     assert!(features[0].ion_coverage.unwrap().ion_fisher_lib > 0.0);
+}
+
+mod observation_tests {
+    use crate::candidate::Candidate;
+    use crate::dense_xic_observation::DenseXICMZObservation;
+    use crate::dia_data::DIAData;
+    use crate::isotope::MONOISOTOPIC;
+    use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
+    use crate::peak_group_scoring::{FeatureSet, ScoringParameters};
+    use crate::precursor::Precursor;
+    use crate::traits::MobilityFilter;
+    use crate::utils::calculate_fragment_mz_and_errors;
+    use numpy::ndarray::{Array1, Array4};
+
+    const NUM_CYCLES: usize = 8;
+    const PEAKS_PER_CYCLE: usize = 40;
+    const FRAGMENT_MZ: [f32; 3] = [400.0, 400.02, 650.0];
+
+    fn precursor() -> Precursor {
+        let n = FRAGMENT_MZ.len();
+        Precursor {
+            precursor_idx: 0,
+            mz: 500.0,
+            mz_library: 500.0,
+            rt: 10.0,
+            rt_library: 10.0,
+            mobility: f32::NAN,
+            naa: 20,
+            fragment_mz: FRAGMENT_MZ.to_vec(),
+            fragment_mz_library: FRAGMENT_MZ.to_vec(),
+            fragment_intensity: vec![1.0; n],
+            fragment_cardinality: vec![1; n],
+            fragment_charge: vec![1; n],
+            fragment_loss_type: vec![0; n],
+            fragment_number: (2..2 + n as u8).collect(),
+            fragment_position: (2..2 + n as u8).collect(),
+            fragment_type: vec![crate::constants::FragmentType::Y; n],
+            fragment_isotope: vec![MONOISOTOPIC; n],
+            isotopes: None,
+        }
+    }
+
+    #[test]
+    fn test_mass_errors_are_the_intensity_weighted_mean_of_the_peaks() {
+        // Given: one isolation window with many peaks around two close fragments in every cycle
+        let mut state = 7u32;
+        let mut random = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut peak_mz = Vec::new();
+        let mut peak_intensity = Vec::new();
+        let mut peak_start = Vec::new();
+        let mut peak_stop = Vec::new();
+        for _ in 0..NUM_CYCLES {
+            let mut mz: Vec<f32> = (0..PEAKS_PER_CYCLE)
+                .map(|_| 399.98 + 0.06 * random())
+                .collect();
+            mz.sort_by(f32::total_cmp);
+            peak_start.push(peak_mz.len() as i64);
+            peak_intensity.extend(mz.iter().map(|_| 1.0 + 1e6 * random() * random()));
+            peak_mz.extend(mz);
+            peak_stop.push(peak_mz.len() as i64);
+        }
+        let mut cycle = Array4::<f32>::zeros((1, 1, 1, 2));
+        cycle[[0, 0, 0, 0]] = 499.0;
+        cycle[[0, 0, 0, 1]] = 501.0;
+        let rt: Vec<f32> = (0..NUM_CYCLES).map(|c| c as f32).collect();
+        let dia_data = DIAData::build(
+            cycle,
+            Array1::from(rt),
+            &peak_start,
+            &peak_stop,
+            &peak_mz,
+            &peak_intensity,
+        )
+        .unwrap();
+        let mut params = ScoringParameters::new();
+        params.mass_tolerance = 30.0;
+        params.feature_set = FeatureSet::Calibration;
+        let candidate = Candidate::new(0, 0, 1.0, 1, 4, 7);
+
+        // When: the candidate is observed
+        let context = PrecursorContext::new(&dia_data, precursor(), None, &params);
+        let mut observation = PeakGroupObservation::default();
+        observation.observe(&dia_data, &context, &candidate, &params, None);
+
+        // Then: the XICs and the mass errors are those of the dense XIC and m/z matrices
+        let dense = DenseXICMZObservation::new(
+            &dia_data,
+            500.0,
+            MobilityFilter::Any,
+            1,
+            7,
+            params.mass_tolerance,
+            &FRAGMENT_MZ,
+        );
+        let (_, expected_errors) =
+            calculate_fragment_mz_and_errors(&dense.dense_mz, &dense.dense_xic, &FRAGMENT_MZ);
+        assert_eq!(observation.xic(), dense.dense_xic);
+        assert!(observation.monoisotopic_intensities[0] > 0.0);
+        assert_eq!(observation.mass_errors[2], 0.0);
+        for (error, expected) in observation.mass_errors.iter().zip(&expected_errors) {
+            assert!((error - expected).abs() < 0.2, "{error} != {expected}");
+        }
+    }
 }
 
 #[test]

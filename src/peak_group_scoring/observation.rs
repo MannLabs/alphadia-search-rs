@@ -1,57 +1,206 @@
 //! What the feature blocks read of one candidate: its fragment XICs and their agreement with the median profile,
-//! and the MS1 and detection slices of the blocks that need them. Everything is extracted here, once per candidate;
-//! the blocks read the observation only.
+//! and the MS1, detection and context slices of the blocks that need them. Everything is extracted here, once per
+//! candidate; the blocks read the observation only.
+//!
+//! The candidates of one precursor share a `PrecursorContext`. One `PeakGroupObservation` holds the buffers for one
+//! candidate after the other, so that the fragment XICs of a scored candidate need no new memory.
 
-use numpy::ndarray::{s, Array1, Array2, Axis};
+use std::ops::Range;
+
+use numpy::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::candidate::Candidate;
-use crate::dense_xic_observation::{DenseXICObservation, XicExtractor};
 use crate::dia_data::Ms1Data;
-use crate::isotope::{isotope_mz, IsotopeOffset, MMINUS1, MPLUS1};
+use crate::isotope::{isotope_mz, MMINUS1, MPLUS1};
 use crate::mz_index::MZIndex;
 use crate::peak_group_scoring::apex_coincidence::{cycle_range, fwhm_cycles, half_width};
 use crate::peak_group_scoring::detection::shadow::shadow_mz;
 use crate::peak_group_scoring::detection::window;
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
 use crate::peak_group_scoring::fragment_isotope::counts_for_isotope_features;
+use crate::peak_group_scoring::ion_coverage::IonCoverageLibrary;
 use crate::peak_group_scoring::ms1::accuracy::ACCURATE_PPM;
 use crate::peak_group_scoring::ms1::{isotope_trace_mz, ISOTOPES_BELOW};
-use crate::peak_group_scoring::utils::{
-    correlation_axis_0, filter_non_zero, median_axis_0, normalize_profiles,
-};
+use crate::peak_group_scoring::utils::calculate_correlation_safe;
 use crate::peak_group_scoring::ScoringParameters;
 use crate::precursor::{Precursor, PrecursorIsotopes};
-use crate::traits::{DIADataTrait, MobilityFilter, QuadrupoleObservationTrait};
+use crate::traits::{DIADataTrait, QuadrupoleObservationTrait, ScanFilterOf};
+use crate::utils::create_ranked_mask;
+
+/// Number of fragments of highest library intensity that `num_over_0_rank_0_5` counts
+const NUM_TOP_LIBRARY_FRAGMENTS: usize = 6;
+/// Cycles on each side of the center cycle whose mean intensity normalizes an XIC
+const CENTER_DILATIONS: usize = 1;
+
+/// What the candidates of one precursor share: the scored fragments and where their peaks are in the raw data.
+pub struct PrecursorContext<T: DIADataTrait> {
+    pub precursor: Precursor,
+    /// isotope eligibility of each fragment (see `isotope_eligible_fragments`), None without isotope XICs
+    pub isotope_eligible: Option<Vec<bool>>,
+    /// the quadrupole observations the XICs are extracted from: all whose isolation window contains the precursor
+    /// m/z, so more than one where isolation windows overlap
+    pub quadrupole_observation_indices: Vec<usize>,
+    /// what the ion-coverage block reads of the library intensities
+    pub ion_coverage_library: IonCoverageLibrary,
+    /// the 6 fragments of highest library intensity
+    pub is_top_library_fragment: Vec<bool>,
+    /// the scan restriction of each of `quadrupole_observation_indices` for the precursor's mobility
+    scan_filters: Vec<ScanFilterOf<T>>,
+    /// m/z indices of the monoisotopic peak of each fragment
+    monoisotopic_mz_indices: Vec<Range<usize>>,
+    /// m/z indices of the M+1 peak of each isotope-eligible fragment, empty for the other fragments
+    mplus1_mz_indices: Vec<Range<usize>>,
+    /// tolerance of the XICs in ppm
+    mass_tolerance: f32,
+}
+
+impl<T: DIADataTrait> PrecursorContext<T> {
+    /// The context of `precursor`, with the mass tolerance, mobility tolerance and number of scored fragments of
+    /// `params`.
+    ///
+    /// With `isotope_eligible` (one value per fragment), the observations also hold the M+1 and M-1 XICs of the
+    /// fragments, and the M+1 XIC of each eligible fragment adds to its fragment XIC. The M+1 peak carries a large
+    /// part of a fragment's signal, so weak fragments give more signal.
+    pub fn new(
+        dia_data: &T,
+        precursor: Precursor,
+        isotope_eligible: Option<Vec<bool>>,
+        params: &ScoringParameters,
+    ) -> Self {
+        let mass_tolerance = params.mass_tolerance;
+        let mz_index = dia_data.mz_index();
+        let monoisotopic_mz_indices = precursor
+            .fragment_mz
+            .iter()
+            .map(|&mz| mz_index.tolerance_range(mz, mass_tolerance))
+            .collect();
+        let mplus1_mz_indices = (0..precursor.fragment_mz.len())
+            .map(|i| {
+                match isotope_eligible
+                    .as_ref()
+                    .is_some_and(|eligible| eligible[i])
+                {
+                    true => mz_index.tolerance_range(
+                        isotope_mz(
+                            precursor.fragment_mz[i],
+                            precursor.fragment_charge[i],
+                            MPLUS1,
+                        ),
+                        mass_tolerance,
+                    ),
+                    false => 0..0,
+                }
+            })
+            .collect();
+        let (quadrupole_observation_indices, scan_filters) = dia_data
+            .select_observations(
+                precursor.mz,
+                precursor.mobility_filter(params.mobility_tolerance),
+            )
+            .into_iter()
+            .unzip();
+        Self {
+            ion_coverage_library: IonCoverageLibrary::new(
+                &precursor.fragment_intensity,
+                &precursor.fragment_type,
+                &precursor.fragment_number,
+                &precursor.fragment_charge,
+                params.top_k_fragments,
+            ),
+            is_top_library_fragment: create_ranked_mask(
+                &precursor.fragment_intensity,
+                0,
+                NUM_TOP_LIBRARY_FRAGMENTS,
+            ),
+            quadrupole_observation_indices,
+            scan_filters,
+            monoisotopic_mz_indices,
+            mplus1_mz_indices,
+            mass_tolerance,
+            isotope_eligible,
+            precursor,
+        }
+    }
+
+    /// The quadrupole observations of the precursor, each with its scan restriction.
+    pub fn observations(&self) -> impl Iterator<Item = (usize, &ScanFilterOf<T>)> {
+        self.quadrupole_observation_indices
+            .iter()
+            .copied()
+            .zip(&self.scan_filters)
+    }
+
+    /// Calls `add_peak(cycle - cycle_start, intensity, mz_idx)` for every peak of the m/z indices `mz_indices` in the
+    /// cycles `cycle_start..cycle_stop`, in all quadrupole observations of the precursor.
+    fn for_each_peak(
+        &self,
+        dia_data: &T,
+        cycle_start: usize,
+        cycle_stop: usize,
+        mz_indices: &Range<usize>,
+        mut add_peak: impl FnMut(usize, f32, usize),
+    ) {
+        for (obs_idx, scan_filter) in self.observations() {
+            dia_data.quadrupole_observations()[obs_idx].for_each_peak(
+                mz_indices.clone(),
+                scan_filter,
+                cycle_start,
+                cycle_stop,
+                &mut add_peak,
+            );
+        }
+    }
+}
 
 /// The isotope XICs of a candidate's fragments: fragments x cycles each.
-pub struct IsotopeXics {
+pub struct IsotopeXics<'a> {
     /// isotope eligibility of each fragment (see `isotope_eligible_fragments`)
-    pub eligible: Vec<bool>,
+    pub eligible: &'a [bool],
     /// M+1 XICs of the isotope-eligible fragments, zero in the other rows
-    pub mplus1: Array2<f32>,
+    pub mplus1: ArrayView2<'a, f32>,
     /// M-1 XICs of the isotope-eligible fragments that co-elute and have a monoisotopic signal, zero in the other
     /// rows. Only the M-1 XICs of these fragments count in the isotope features.
-    pub mminus1: Array2<f32>,
+    pub mminus1: ArrayView2<'a, f32>,
     /// monoisotopic fragment XICs
-    pub monoisotopic: Array2<f32>,
+    pub monoisotopic: ArrayView2<'a, f32>,
     /// monoisotopic intensity per fragment, summed over the candidate's cycles
-    pub monoisotopic_intensities: Vec<f32>,
+    pub monoisotopic_intensities: &'a [f32],
 }
 
 /// The fragment XICs of a candidate over a cycle range around it.
 pub struct ContextXic {
-    /// fragment XICs: fragments x cycles, summed like `PeakGroupObservation::dense_xic`
+    /// fragment XICs: fragments x cycles, summed like `PeakGroupObservation::xic`
     pub dense_xic: Array2<f32>,
     /// the cycle of the first column
     pub cycle_start: usize,
 }
 
+/// The observation of one candidate. `observe` replaces it with the observation of the next candidate.
+#[derive(Default)]
 pub struct PeakGroupObservation {
-    /// fragment XICs: fragments x cycles. With isotope XICs, the M+1 XIC of each isotope-eligible fragment is added
-    /// to its monoisotopic XIC.
-    pub dense_xic: Array2<f32>,
-    /// observed m/z of the monoisotopic fragment XICs: fragments x cycles
-    pub dense_mz: Array2<f32>,
+    num_fragments: usize,
+    num_cycles: usize,
+    has_isotope_xics: bool,
+    /// the cycles the XICs are extracted over: the candidate's cycles and the cycles of the detection and context
+    /// slices
+    window_start: usize,
+    window_cycles: usize,
+    /// monoisotopic fragment XICs over the window, row by row
+    window_xic: Vec<f32>,
+    /// M+1 XICs of the isotope-eligible fragments over the window, row by row. An observation without isotope XICs
+    /// does not set them.
+    window_mplus1_xic: Vec<f32>,
+    /// fragment XICs, row by row. With isotope XICs, the M+1 XIC of each isotope-eligible fragment is added to its
+    /// monoisotopic XIC.
+    xic: Vec<f32>,
+    /// the XICs of the isotope peaks, row by row. An observation without isotope XICs does not set them.
+    monoisotopic_xic: Vec<f32>,
+    mplus1_xic: Vec<f32>,
+    mminus1_xic: Vec<f32>,
+    /// each XIC divided by its mean intensity around the center cycle, row by row
+    normalized_xic: Vec<f32>,
+    /// the values of one cycle of `normalized_xic`, in ascending order
+    sorted_cycle: Vec<f32>,
     /// median of the normalized XICs
     pub median_profile: Vec<f32>,
     /// median of the normalized XICs with signal
@@ -64,45 +213,42 @@ pub struct PeakGroupObservation {
     pub observation_intensities: Vec<f32>,
     /// observed intensity > 0 per fragment
     pub matched_mask: Vec<bool>,
-    /// None if the observation has no isotope XICs
-    pub isotope_xics: Option<IsotopeXics>,
-    /// the quadrupole observations the XICs were extracted from: all whose isolation window contains the precursor
-    /// m/z, so more than one where isolation windows overlap
-    pub quadrupole_observation_indices: Vec<usize>,
+    /// monoisotopic intensity per fragment, summed over the candidate's cycles
+    pub monoisotopic_intensities: Vec<f32>,
+    /// monoisotopic intensity > 0 per fragment
+    pub has_mass_error: Vec<bool>,
+    /// intensity-weighted mean mass error of the monoisotopic peaks of each fragment in ppm, 0 without signal
+    pub mass_errors: Vec<f32>,
     /// MS1 slice: only with the MS1 or the MS1 apex block in the feature set, and only with MS1 scans and library
     /// isotopes
     pub ms1: Option<Ms1Observation>,
     /// detection slice: only with the detection block in the feature set
     pub detection: Option<DetectionObservation>,
-    /// fragment XICs over the cycles of the apex-coincidence block (`apex_coincidence::cycle_range`): only with that block in
-    /// the feature set
+    /// fragment XICs over the cycles of the apex-coincidence block (`apex_coincidence::cycle_range`): only with that
+    /// block in the feature set
     pub context_xic: Option<ContextXic>,
 }
 
 impl PeakGroupObservation {
-    /// What the blocks of `params.feature_set` read of the candidate.
+    /// Observes `candidate`, a candidate of the precursor of `context`, for the blocks of `params.feature_set`.
     ///
-    /// With `isotope_eligible` (one value per fragment), the observation also holds the M+1 and M-1 XICs of the
-    /// fragments, and the M+1 XIC of each eligible fragment adds to its fragment XIC. The M+1 peak carries a large
-    /// part of a fragment's signal, so weak fragments give more signal.
-    ///
-    /// With the detection block, the fragment XICs are extracted once over the detection window (`detection::window`,
-    /// which holds the candidate's cycles), and the candidate's cycles are copied out of it, so the other blocks see
-    /// the same XICs as without it; the detection block reads the monoisotopic XICs of the window. With the MS1 or
-    /// the MS1 apex block, the MS1 slice is extracted from the MS1 scans `ms1` (None: the run has none, or the
+    /// With the detection block, the fragment XICs are extracted over the detection window (`detection::window`,
+    /// which holds the candidate's cycles) too, and the candidate's cycles are copied out of it, so the other blocks
+    /// see the same XICs as without it; the detection block reads the monoisotopic XICs of the window. With the MS1
+    /// or the MS1 apex block, the MS1 slice is extracted from the MS1 scans `ms1` (None: the run has none, or the
     /// library no isotopes) if the precursor has isotopes; the accurate-mass traces only with the MS1 block. With the
-    /// apex-coincidence block, the extraction also covers `apex_coincidence::cycle_range` for `params.fwhm_rt`, and the
-    /// observation holds the summed fragment XICs over it.
-    pub fn for_feature_set<T: DIADataTrait>(
+    /// apex-coincidence block, the extraction also covers `apex_coincidence::cycle_range` for `params.fwhm_rt`, and
+    /// the observation holds the summed fragment XICs over it.
+    pub fn observe<T: DIADataTrait>(
+        &mut self,
         dia_data: &T,
-        precursor: &Precursor,
+        context: &PrecursorContext<T>,
         candidate: &Candidate,
         params: &ScoringParameters,
         ms1: Option<&Ms1Data>,
-        isotope_eligible: Option<&[bool]>,
-    ) -> Self {
+    ) {
         let feature_set = params.feature_set;
-        let num_cycles = dia_data.rt_index().rt.len();
+        let run_cycles = dia_data.rt_index().rt.len();
         let with_candidate = |(start, stop): (usize, usize)| {
             (
                 start.min(candidate.cycle_start),
@@ -111,12 +257,12 @@ impl PeakGroupObservation {
         };
         let detection_cycles = feature_set
             .has_block(FeatureBlockId::Detection)
-            .then(|| with_candidate(window(candidate.cycle_center, num_cycles)));
+            .then(|| with_candidate(window(candidate.cycle_center, run_cycles)));
         let context_cycles = feature_set
             .has_block(FeatureBlockId::ApexCoincidence)
             .then(|| {
                 let fwhm_cycles = fwhm_cycles(params.fwhm_rt, dia_data.rt_index().delta_t());
-                cycle_range(candidate.cycle_center, half_width(fwhm_cycles), num_cycles)
+                cycle_range(candidate.cycle_center, half_width(fwhm_cycles), run_cycles)
             });
         let (start, stop) = [detection_cycles, context_cycles]
             .into_iter()
@@ -125,39 +271,108 @@ impl PeakGroupObservation {
                 (candidate.cycle_start, candidate.cycle_stop),
                 |range, other| (range.0.min(other.0), range.1.max(other.1)),
             );
-        let mobility = precursor.mobility_filter(params.mobility_tolerance);
-        let (mut observation, window_xic) = Self::extract(
-            dia_data,
-            precursor,
-            candidate,
-            params.mass_tolerance,
-            mobility,
-            isotope_eligible,
-            start,
-            stop,
-            context_cycles,
+
+        let precursor = &context.precursor;
+        self.num_fragments = precursor.fragment_mz.len();
+        self.num_cycles = candidate.cycle_stop - candidate.cycle_start;
+        self.window_start = start;
+        self.window_cycles = stop - start;
+        self.has_isotope_xics = context.isotope_eligible.is_some();
+        let size = self.num_fragments * self.num_cycles;
+        let candidate_offset = candidate.cycle_start - start;
+
+        self.extract_monoisotopic(dia_data, context, candidate_offset);
+        copy_columns(
+            &self.window_xic,
+            self.window_cycles,
+            candidate_offset..candidate_offset + self.num_cycles,
+            &mut self.xic,
         );
-        if let Some((detection_start, detection_stop)) = detection_cycles {
+        if self.has_isotope_xics {
+            reset(
+                &mut self.window_mplus1_xic,
+                self.num_fragments * self.window_cycles,
+            );
+            for (i, mz_indices) in context.mplus1_mz_indices.iter().enumerate() {
+                let row = row_mut(&mut self.window_mplus1_xic, i, self.window_cycles);
+                context.for_each_peak(dia_data, start, stop, mz_indices, |cycle, intensity, _| {
+                    row[cycle] += intensity
+                });
+            }
+            copy_columns(
+                &self.window_mplus1_xic,
+                self.window_cycles,
+                candidate_offset..candidate_offset + self.num_cycles,
+                &mut self.mplus1_xic,
+            );
+            self.monoisotopic_xic.clear();
+            self.monoisotopic_xic.extend_from_slice(&self.xic);
+            for (summed, &mplus1) in self.xic.iter_mut().zip(&self.mplus1_xic) {
+                *summed += mplus1;
+            }
+        }
+
+        self.set_profiles();
+
+        if let Some(eligible) = &context.isotope_eligible {
+            reset(&mut self.mminus1_xic, size);
+            // Few fragments of a candidate get an M-1 XIC, so their m/z indices are not held in the context.
+            for i in 0..self.num_fragments {
+                if !counts_for_isotope_features(
+                    eligible[i],
+                    self.correlations[i],
+                    self.monoisotopic_intensities[i],
+                ) {
+                    continue;
+                }
+                let mz_indices = dia_data.mz_index().tolerance_range(
+                    isotope_mz(
+                        precursor.fragment_mz[i],
+                        precursor.fragment_charge[i],
+                        MMINUS1,
+                    ),
+                    context.mass_tolerance,
+                );
+                let row = row_mut(&mut self.mminus1_xic, i, self.num_cycles);
+                context.for_each_peak(
+                    dia_data,
+                    candidate.cycle_start,
+                    candidate.cycle_stop,
+                    &mz_indices,
+                    |cycle, intensity, _| row[cycle] += intensity,
+                );
+            }
+        }
+
+        self.context_xic = context_cycles.map(|(context_start, context_stop)| {
+            let columns = s![.., context_start - start..context_stop - start];
+            let monoisotopic = self.window_view(&self.window_xic).slice_move(columns);
+            ContextXic {
+                dense_xic: if self.has_isotope_xics {
+                    &monoisotopic + &self.window_view(&self.window_mplus1_xic).slice(columns)
+                } else {
+                    monoisotopic.to_owned()
+                },
+                cycle_start: context_start,
+            }
+        });
+
+        self.detection = detection_cycles.map(|(detection_start, detection_stop)| {
             // the extraction can be wider for the other blocks; the detection block reads its own window only
-            observation.detection = Some(DetectionObservation {
-                dense_xic: window_xic
+            DetectionObservation {
+                dense_xic: self
+                    .window_view(&self.window_xic)
                     .slice(s![.., detection_start - start..detection_stop - start])
                     .to_owned(),
                 apex_col: candidate.cycle_center - detection_start,
-                shadow_xic: shadow_xic(
-                    dia_data,
-                    precursor,
-                    candidate,
-                    params.mass_tolerance,
-                    mobility,
-                ),
-            });
-        }
+                shadow_xic: shadow_xic(dia_data, context, candidate),
+            }
+        });
 
         let has_ms1_block = feature_set.has_block(FeatureBlockId::Ms1);
         let has_ms1_apex_block = feature_set.has_block(FeatureBlockId::Ms1Apex);
-        if has_ms1_block || has_ms1_apex_block {
-            observation.ms1 = ms1.zip(precursor.isotopes.as_ref()).map(|(ms1, isotopes)| {
+        self.ms1 = if has_ms1_block || has_ms1_apex_block {
+            ms1.zip(precursor.isotopes.as_ref()).map(|(ms1, isotopes)| {
                 Ms1Observation::new(
                     ms1,
                     precursor.mz,
@@ -168,134 +383,175 @@ impl PeakGroupObservation {
                     has_ms1_block,
                     has_ms1_apex_block,
                 )
+            })
+        } else {
+            None
+        };
+    }
+
+    /// The fragment XICs: fragments x cycles. With isotope XICs, the M+1 XIC of each isotope-eligible fragment is
+    /// added to its monoisotopic XIC.
+    pub fn xic(&self) -> ArrayView2<'_, f32> {
+        self.view(&self.xic)
+    }
+
+    /// The isotope XICs of the candidate that `isotope_eligible` marks, None if the observation has no isotope XICs.
+    pub fn isotope_xics<'a>(&'a self, isotope_eligible: &'a [bool]) -> Option<IsotopeXics<'a>> {
+        self.has_isotope_xics.then(|| IsotopeXics {
+            eligible: isotope_eligible,
+            mplus1: self.view(&self.mplus1_xic),
+            mminus1: self.view(&self.mminus1_xic),
+            monoisotopic: self.view(&self.monoisotopic_xic),
+            monoisotopic_intensities: &self.monoisotopic_intensities,
+        })
+    }
+
+    fn view<'a>(&self, xic: &'a [f32]) -> ArrayView2<'a, f32> {
+        ArrayView2::from_shape((self.num_fragments, self.num_cycles), xic)
+            .expect("an XIC has one value per fragment and cycle")
+    }
+
+    fn window_view<'a>(&self, xic: &'a [f32]) -> ArrayView2<'a, f32> {
+        ArrayView2::from_shape((self.num_fragments, self.window_cycles), xic)
+            .expect("a window XIC has one value per fragment and window cycle")
+    }
+
+    /// Extracts the monoisotopic XICs over the window into `window_xic` and sets the monoisotopic intensities and the
+    /// mass errors of the candidate's cycles, which start at the window column `candidate_offset`.
+    fn extract_monoisotopic<T: DIADataTrait>(
+        &mut self,
+        dia_data: &T,
+        context: &PrecursorContext<T>,
+        candidate_offset: usize,
+    ) {
+        let window_cycles = self.window_cycles;
+        let candidate_columns = candidate_offset..candidate_offset + self.num_cycles;
+        let mz_values = dia_data.mz_index().mz.as_slice().expect("contiguous m/z");
+        reset(&mut self.window_xic, self.num_fragments * window_cycles);
+        self.monoisotopic_intensities.clear();
+        self.has_mass_error.clear();
+        self.mass_errors.clear();
+
+        for (i, mz_indices) in context.monoisotopic_mz_indices.iter().enumerate() {
+            let fragment_mz = context.precursor.fragment_mz[i];
+            let row = row_mut(&mut self.window_xic, i, window_cycles);
+            // The offset from the fragment m/z is exact in f32, the m/z itself is not.
+            let mut weighted_offset = 0.0f32;
+            context.for_each_peak(
+                dia_data,
+                self.window_start,
+                self.window_start + window_cycles,
+                mz_indices,
+                |cycle, intensity, mz_idx| {
+                    row[cycle] += intensity;
+                    if candidate_columns.contains(&cycle) {
+                        weighted_offset += intensity * (mz_values[mz_idx] - fragment_mz);
+                    }
+                },
+            );
+            let intensity = ArrayView1::from(&row[candidate_columns.clone()]).sum();
+            self.monoisotopic_intensities.push(intensity);
+            self.has_mass_error.push(intensity > 0.0);
+            self.mass_errors.push(if intensity > 0.0 {
+                weighted_offset / intensity / fragment_mz * 1e6
+            } else {
+                0.0
             });
         }
-        observation
     }
 
-    /// The observation of the candidate's cycles, with the XICs extracted over the cycles `start..stop`, which hold
-    /// them and the context cycles of `context` (cycle range, flank distance), and the monoisotopic fragment XICs over
-    /// `start..stop`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn extract<T: DIADataTrait>(
-        dia_data: &T,
-        precursor: &Precursor,
-        candidate: &Candidate,
-        mass_tolerance: f32,
-        mobility: MobilityFilter,
-        isotope_eligible: Option<&[bool]>,
-        start: usize,
-        stop: usize,
-        context_cycles: Option<(usize, usize)>,
-    ) -> (Self, Array2<f32>) {
-        let extractor = XicExtractor::new(
-            dia_data,
-            precursor.mz,
-            mobility,
-            start,
-            stop,
-            mass_tolerance,
-        );
-        let window_shape = (precursor.fragment_mz.len(), extractor.num_cycles());
-        let mut window_xic = Array2::zeros(window_shape);
-        let mut window_mz = Array2::zeros(window_shape);
-        extractor.fill_rows_with_mz(
-            &mut window_xic,
-            &mut window_mz,
-            precursor.fragment_mz.iter().copied().enumerate(),
-        );
-        let cycles = s![
-            ..,
-            candidate.cycle_start - start..candidate.cycle_stop - start
-        ];
-        let candidate_cycles = |xic: &Array2<f32>| xic.slice(cycles).to_owned();
-        let monoisotopic = candidate_cycles(&window_xic);
-        let dense_mz = candidate_cycles(&window_mz);
+    /// Sets the median profiles, the correlations and the observed intensities from `xic`.
+    fn set_profiles(&mut self) {
+        let (num_fragments, num_cycles) = (self.num_fragments, self.num_cycles);
+        let center = num_cycles / 2;
+        let center_cycles = center.saturating_sub(CENTER_DILATIONS)
+            ..(center + CENTER_DILATIONS + 1).min(num_cycles);
 
-        let window_mplus1 = isotope_eligible.map(|eligible| {
-            let mut mplus1 = Array2::zeros(window_shape);
-            extractor.fill_rows(&mut mplus1, isotope_rows(precursor, eligible, MPLUS1));
-            mplus1
-        });
-        let context_xic = context_cycles.map(|(context_start, context_stop)| {
-            let context = s![.., context_start - start..context_stop - start];
-            let monoisotopic = window_xic.slice(context);
-            ContextXic {
-                dense_xic: match &window_mplus1 {
-                    None => monoisotopic.to_owned(),
-                    Some(mplus1) => &monoisotopic + &mplus1.slice(context),
-                },
-                cycle_start: context_start,
+        reset(&mut self.normalized_xic, num_fragments * num_cycles);
+        self.observation_intensities.clear();
+        self.matched_mask.clear();
+        self.num_profiles_filtered = 0;
+        for i in 0..num_fragments {
+            let row = &self.xic[i * num_cycles..(i + 1) * num_cycles];
+            let intensity = ArrayView1::from(row).sum();
+            self.observation_intensities.push(intensity);
+            self.matched_mask.push(intensity > 0.0);
+
+            let center_intensity = if center_cycles.is_empty() {
+                0.0
+            } else {
+                row[center_cycles.clone()].iter().sum::<f32>() / center_cycles.len() as f32
+            };
+            if center_intensity > 0.0 {
+                self.num_profiles_filtered += 1;
+                for (normalized, &value) in self.normalized_xic
+                    [i * num_cycles..(i + 1) * num_cycles]
+                    .iter_mut()
+                    .zip(row)
+                {
+                    *normalized = value / center_intensity;
+                }
             }
-        });
-        let (dense_xic, isotopes) = match (isotope_eligible, window_mplus1) {
-            (Some(eligible), Some(mplus1)) => {
-                let mplus1 = candidate_cycles(&mplus1);
-                (
-                    &monoisotopic + &mplus1,
-                    Some((monoisotopic, mplus1, eligible.to_vec())),
-                )
-            }
-            _ => (monoisotopic, None),
-        };
+        }
 
-        let normalized_xic = normalize_profiles(&dense_xic, 1);
-        let filtered_xic = filter_non_zero(&normalized_xic);
+        // A normalized XIC without signal is 0 in every cycle and no value is below 0. Thus the sorted values of a
+        // cycle start with the values of the XICs without signal, and the rest are the values of the XICs with signal.
+        let num_without_signal = num_fragments - self.num_profiles_filtered;
+        self.median_profile.clear();
+        self.median_profile_filtered.clear();
+        for cycle in 0..num_cycles {
+            self.sorted_cycle.clear();
+            self.sorted_cycle
+                .extend((0..num_fragments).map(|i| self.normalized_xic[i * num_cycles + cycle]));
+            self.sorted_cycle.sort_unstable_by(f32::total_cmp);
+            self.median_profile
+                .push(median_of_sorted(&self.sorted_cycle));
+            self.median_profile_filtered
+                .push(median_of_sorted(&self.sorted_cycle[num_without_signal..]));
+        }
 
-        let median_profile = median_axis_0(&normalized_xic);
-        let median_profile_filtered = median_axis_0(&filtered_xic);
-        let correlations = correlation_axis_0(&median_profile_filtered, &normalized_xic);
-
-        let observation_intensities = dense_xic.sum_axis(Axis(1)).to_vec();
-        let matched_mask = observation_intensities.iter().map(|&x| x > 0.0).collect();
-
-        let isotope_xics = isotopes.map(|(monoisotopic, mplus1, eligible)| {
-            let monoisotopic_intensities = monoisotopic.sum_axis(Axis(1)).to_vec();
-            let counting: Vec<bool> = (0..eligible.len())
-                .map(|i| {
-                    counts_for_isotope_features(
-                        eligible[i],
-                        correlations[i],
-                        monoisotopic_intensities[i],
-                    )
-                })
-                .collect();
-            let mut mminus1 = Array2::zeros(window_shape);
-            extractor.fill_rows(&mut mminus1, isotope_rows(precursor, &counting, MMINUS1));
-            let mminus1 = candidate_cycles(&mminus1);
-            IsotopeXics {
-                eligible,
-                mplus1,
-                mminus1,
-                monoisotopic,
-                monoisotopic_intensities,
-            }
-        });
-
-        let observation = Self {
-            dense_xic,
-            dense_mz,
-            median_profile,
-            median_profile_filtered,
-            num_profiles_filtered: filtered_xic.shape()[0],
-            correlations,
-            observation_intensities,
-            matched_mask,
-            isotope_xics,
-            quadrupole_observation_indices: extractor.into_obs_indices(),
-            ms1: None,
-            detection: None,
-            context_xic,
-        };
-        (observation, window_xic)
+        self.correlations.clear();
+        for i in 0..num_fragments {
+            self.correlations.push(calculate_correlation_safe(
+                &self.median_profile_filtered,
+                &self.normalized_xic[i * num_cycles..(i + 1) * num_cycles],
+            ));
+        }
     }
+}
 
-    /// The monoisotopic fragment XICs, which `dense_mz` belongs to.
-    pub fn monoisotopic_xic(&self) -> &Array2<f32> {
-        self.isotope_xics
-            .as_ref()
-            .map_or(&self.dense_xic, |isotopes| &isotopes.monoisotopic)
+/// Sets `values` to `len` zeros.
+fn reset(values: &mut Vec<f32>, len: usize) {
+    values.clear();
+    values.resize(len, 0.0);
+}
+
+/// Sets `columns_of` to the `columns` of every row of `xic`, an XIC with `num_columns` columns stored row by row.
+fn copy_columns(xic: &[f32], num_columns: usize, columns: Range<usize>, columns_of: &mut Vec<f32>) {
+    columns_of.clear();
+    if num_columns == 0 {
+        return;
     }
+    for row in xic.chunks_exact(num_columns) {
+        columns_of.extend_from_slice(&row[columns.clone()]);
+    }
+}
+
+/// Median of ascending `values`, 0 without values.
+fn median_of_sorted(values: &[f32]) -> f32 {
+    let mid = values.len() / 2;
+    if values.is_empty() {
+        0.0
+    } else if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
+/// The row `i` of an XIC with `num_cycles` cycles, stored row by row.
+fn row_mut(xic: &mut [f32], i: usize, num_cycles: usize) -> &mut [f32] {
+    &mut xic[i * num_cycles..(i + 1) * num_cycles]
 }
 
 /// The MS1 slice of one candidate: its isotope XICs over the MS1 scans within the candidate's RT range, from the
@@ -348,7 +604,6 @@ impl Ms1Observation {
         for (k, &mz) in traces.iter().enumerate() {
             observation.fill_xic_and_mz_slice(
                 mz_index,
-                &(),
                 &mut dense_xic.row_mut(k),
                 &mut dense_mz.row_mut(k),
                 scan_start_idx,
@@ -405,8 +660,8 @@ impl Ms1Observation {
 /// The detection slice of one candidate, extracted with its fragment XICs when the feature set has the detection
 /// block.
 pub struct DetectionObservation {
-    /// fragment XICs over `FLANK_MAX` cycles on both sides of the selection apex (`detection::window`), at least over
-    /// the candidate's cycles: fragments x cycles. `PeakGroupObservation::dense_xic` is a copy of its candidate cycles.
+    /// monoisotopic fragment XICs over `FLANK_MAX` cycles on both sides of the selection apex (`detection::window`),
+    /// at least over the candidate's cycles: fragments x cycles
     pub dense_xic: Array2<f32>,
     /// column of the selection apex in `dense_xic`
     pub apex_col: usize,
@@ -417,37 +672,22 @@ pub struct DetectionObservation {
 /// The shadow XICs of `DetectionObservation`.
 fn shadow_xic<T: DIADataTrait>(
     dia_data: &T,
-    precursor: &Precursor,
+    context: &PrecursorContext<T>,
     candidate: &Candidate,
-    mass_tolerance: f32,
-    mobility: MobilityFilter,
 ) -> Array2<f32> {
-    DenseXICObservation::new(
-        dia_data,
-        precursor.mz,
-        mobility,
-        candidate.cycle_start,
-        candidate.cycle_stop,
-        mass_tolerance,
-        &shadow_mz(&precursor.fragment_mz),
-    )
-    .dense_xic
-}
-
-/// The (row, m/z) pairs of the isotope peak `offset` of the fragments that `rows` marks.
-fn isotope_rows<'a>(
-    precursor: &'a Precursor,
-    rows: &'a [bool],
-    offset: IsotopeOffset,
-) -> impl Iterator<Item = (usize, f32)> + Clone + 'a {
-    (0..rows.len()).filter(move |&i| rows[i]).map(move |i| {
-        (
-            i,
-            isotope_mz(
-                precursor.fragment_mz[i],
-                precursor.fragment_charge[i],
-                offset,
-            ),
-        )
-    })
+    let traces = shadow_mz(&context.precursor.fragment_mz);
+    let mut xic = Array2::zeros((traces.len(), candidate.cycle_stop - candidate.cycle_start));
+    for (trace, &mz) in traces.iter().enumerate() {
+        let mut row = xic.row_mut(trace);
+        context.for_each_peak(
+            dia_data,
+            candidate.cycle_start,
+            candidate.cycle_stop,
+            &dia_data
+                .mz_index()
+                .tolerance_range(mz, context.mass_tolerance),
+            |cycle, intensity, _| row[cycle] += intensity,
+        );
+    }
+    xic
 }

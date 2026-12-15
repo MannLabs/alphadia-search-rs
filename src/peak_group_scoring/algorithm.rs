@@ -22,11 +22,10 @@ use crate::peak_group_scoring::ms1::{
     calculate_ms1_apex_features, calculate_ms1_features, fragment_position, Ms1ApexFeatures,
     Ms1Features,
 };
-use crate::peak_group_scoring::observation::PeakGroupObservation;
+use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
 use crate::peak_group_scoring::scan_context::{distinct_peaks, Peak};
 use crate::peak_group_scoring::utils::calculate_fwhm_rt;
 use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
-use crate::precursor::Precursor;
 use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 use crate::SpecLibFlat;
 
@@ -105,66 +104,32 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     let start_time = Instant::now();
     let num_candidates = candidates.len();
 
-    let sums_isotopes = params.feature_set.sums_fragment_isotopes();
-
-    // Parallel iteration over candidates to score each one
-    // each candidate's feature, with the cross-candidate fields at 0, and the input to fill them
-    let feature_input_pairs =
-        candidates
-            .par_iter()
-            .enumerate()
-            .filter_map(|(position, candidate)| {
-                // Find precursor by idx (not array position)
-                match lib.get_precursor_by_idx_filtered(
-                    candidate.precursor_idx,
-                    true,  // Always filter non-zero intensities for scoring
-                    true,  // Filter Y1 ions by default
-                    false, // Scoring uses the short ions
-                    params.top_k_fragments,
-                ) {
-                    Some(precursor) => {
-                        let isotope_eligible = sums_isotopes.then(|| {
-                            isotope_eligible_fragments(
-                                &precursor,
-                                lib.elution_group_members(precursor.precursor_idx),
-                                params.mass_tolerance,
-                            )
-                        });
-                        score_candidate_generic(
-                            params,
-                            dia_data,
-                            &precursor,
-                            candidate,
-                            isotope_eligible.as_deref(),
-                            run,
-                            is_background_sample(position, num_candidates),
-                        )
-                    }
-                    None => {
-                        eprintln!(
-                            "Warning: Candidate precursor_idx {} not found in library. Skipping.",
-                            candidate.precursor_idx
-                        );
-                        None
-                    }
-                }
-            });
-
-    let scored_candidates: Vec<CandidateFeature> = if has_cross_candidate_blocks(params.feature_set)
-    {
+    // Each rayon job scores a contiguous run of candidates with one scorer, so that consecutive candidates of one
+    // precursor share the precursor's context. Every candidate has one result, so the results are written in place.
+    // Each candidate's feature has the cross-candidate fields at 0, and the input holds what fills them.
+    let scored = candidates.par_iter().enumerate().map_init(
+        || CandidateScorer::new(params, dia_data, lib, run),
+        |scorer, (position, candidate)| {
+            scorer.score(candidate, is_background_sample(position, num_candidates))
+        },
+    );
+    let mut scored_candidates: Vec<CandidateFeature> = Vec::new();
+    if has_cross_candidate_blocks(params.feature_set) {
         // peak memory: one CrossCandidateInput per candidate
-        let (mut features, inputs): (Vec<_>, Vec<_>) = feature_input_pairs.unzip();
+        let mut cross_candidate_inputs = Vec::new();
+        scored.unzip_into_vecs(&mut scored_candidates, &mut cross_candidate_inputs);
         set_cross_candidate_features(
             params.feature_set,
             params.top_k_fragments,
-            &mut features,
-            inputs,
+            &mut scored_candidates,
+            cross_candidate_inputs,
         );
-        features
     } else {
         // no block reads the inputs (calibration rounds), so they are not held for all candidates
-        feature_input_pairs.map(|(feature, _)| feature).collect()
-    };
+        scored
+            .map(|(feature, _)| feature)
+            .collect_into_vec(&mut scored_candidates);
+    }
 
     let feature_collection =
         CandidateFeatureCollection::from_vec(params.feature_set, scored_candidates);
@@ -183,35 +148,126 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     feature_collection
 }
 
+/// Scores the candidates of one thread. It holds the observation buffers and the context of the last precursor, which
+/// the next candidate uses if it is of the same precursor.
+struct CandidateScorer<'a, T: DIADataTrait> {
+    params: &'a ScoringParameters,
+    dia_data: &'a T,
+    lib: &'a SpecLibFlat,
+    run: &'a RunInputs<'a>,
+    context: Option<PrecursorContext<T>>,
+    observation: PeakGroupObservation,
+}
+
+impl<'a, T: DIADataTrait> CandidateScorer<'a, T> {
+    fn new(
+        params: &'a ScoringParameters,
+        dia_data: &'a T,
+        lib: &'a SpecLibFlat,
+        run: &'a RunInputs<'a>,
+    ) -> Self {
+        Self {
+            params,
+            dia_data,
+            lib,
+            run,
+            context: None,
+            observation: PeakGroupObservation::default(),
+        }
+    }
+
+    /// Sets the context to the precursor `precursor_idx` unless it already holds it. Every candidate comes from the
+    /// selection on this library, so its precursor is in the library.
+    fn load_context(&mut self, precursor_idx: usize) {
+        let params = self.params;
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|context| context.precursor.precursor_idx == precursor_idx)
+        {
+            return;
+        }
+        // The precursor of the last context gives its memory to the next precursor.
+        let mut precursor = self
+            .context
+            .take()
+            .map(|context| context.precursor)
+            .unwrap_or_default();
+        let is_in_library = self.lib.fill_precursor_by_idx_filtered(
+            precursor_idx,
+            true,  // Always filter non-zero intensities for scoring
+            true,  // Filter Y1 ions by default
+            false, // Scoring uses the short ions
+            params.top_k_fragments,
+            &mut precursor,
+        );
+        assert!(
+            is_in_library,
+            "the precursor of every candidate is in the library"
+        );
+        let isotope_eligible = params.feature_set.sums_fragment_isotopes().then(|| {
+            isotope_eligible_fragments(
+                &precursor,
+                self.lib.elution_group_members(precursor.precursor_idx),
+                params.mass_tolerance,
+            )
+        });
+        self.context = Some(PrecursorContext::new(
+            self.dia_data,
+            precursor,
+            isotope_eligible,
+            params,
+        ));
+    }
+
+    /// Scores one candidate with the blocks of the feature set. The cross-candidate fields stay 0. The returned
+    /// input holds what `set_cross_candidate_features` needs to fill them. `background_sample` marks the candidates
+    /// whose detection evidence keeps the flank hit intensities for the run-wide background.
+    fn score(
+        &mut self,
+        candidate: &Candidate,
+        background_sample: bool,
+    ) -> (CandidateFeature, CrossCandidateInput) {
+        self.load_context(candidate.precursor_idx);
+        let context = self
+            .context
+            .as_ref()
+            .expect("load_context sets the context");
+        score_candidate_generic(
+            self.params,
+            self.dia_data,
+            context,
+            candidate,
+            &mut self.observation,
+            self.run,
+            background_sample,
+        )
+    }
+}
+
 /// The values of an owned 1-dimensional array as a slice.
 fn rt_slice(rt: &numpy::ndarray::Array1<f32>) -> &[f32] {
     rt.as_slice().expect("an owned Array1 is contiguous")
 }
 
-/// Scores one candidate with the blocks of the feature set, all from one `PeakGroupObservation`. The cross-candidate
-/// fields stay 0; the returned input holds what `set_cross_candidate_features` needs to fill them. `isotope_eligible`
-/// holds one value per fragment (see `isotope_eligible_fragments`) if the feature set sums fragment isotopes. `run`
-/// holds the whole-run inputs (`run.window_share` also with the scan-context block alone); `background_sample` marks the candidates whose detection evidence keeps the flank hit
-/// intensities for the run-wide background.
-fn score_candidate_generic<T: DIADataTrait + Sync>(
+/// Scores one candidate of the precursor of `context` with the blocks of the feature set, all from one
+/// `PeakGroupObservation`. `observation` holds the observation of the candidate afterwards. The cross-candidate fields
+/// stay 0; the returned input holds what `set_cross_candidate_features` needs to fill them. `run` holds the whole-run
+/// inputs (`run.window_share` also with the scan-context block alone); `background_sample` marks the candidates whose
+/// detection evidence keeps the flank hit intensities for the run-wide background.
+fn score_candidate_generic<T: DIADataTrait>(
     params: &ScoringParameters,
     dia_data: &T,
-    precursor: &Precursor,
+    context: &PrecursorContext<T>,
     candidate: &Candidate,
-    isotope_eligible: Option<&[bool]>,
+    observation: &mut PeakGroupObservation,
     run: &RunInputs,
     background_sample: bool,
-) -> Option<(CandidateFeature, CrossCandidateInput)> {
+) -> (CandidateFeature, CrossCandidateInput) {
     let feature_set = params.feature_set;
-
-    let observation = PeakGroupObservation::for_feature_set(
-        dia_data,
-        precursor,
-        candidate,
-        params,
-        run.ms1,
-        isotope_eligible,
-    );
+    let precursor = &context.precursor;
+    observation.observe(dia_data, context, candidate, params, run.ms1);
+    let observation = &*observation;
 
     // read by the core and the MS1 block, so computed once before the blocks
     let fwhm_rt = calculate_fwhm_rt(
@@ -220,8 +276,8 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         &dia_data.rt_index().rt,
     );
     let core = calculate_core_features(
-        &observation,
-        precursor,
+        observation,
+        context,
         candidate,
         &dia_data.rt_index().rt,
         fwhm_rt,
@@ -231,6 +287,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
 
     let ion_coverage = if feature_set.has_block(FeatureBlockId::IonCoverage) {
         let (ion_coverage, ion_evidence) = calculate_ion_coverage_features(
+            &context.ion_coverage_library,
             &precursor.fragment_intensity,
             &observation.observation_intensities,
             &observation.correlations,
@@ -238,7 +295,6 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             &precursor.fragment_number,
             &precursor.fragment_charge,
             precursor.naa,
-            params.top_k_fragments,
         );
         cross_candidate_input.ion_evidence = ion_evidence;
         Some(ion_coverage)
@@ -250,7 +306,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         .has_block(FeatureBlockId::LibraryAgreement)
         .then(|| {
             calculate_library_agreement_features(
-                &observation.dense_xic,
+                &observation.xic(),
                 &observation.median_profile_filtered,
                 &precursor.fragment_intensity,
                 &observation.observation_intensities,
@@ -259,17 +315,21 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             )
         });
 
-    let fragment_isotope = observation.isotope_xics.as_ref().map(|isotopes| {
-        calculate_fragment_isotope_features(isotopes, precursor, &observation.correlations)
-    });
+    let fragment_isotope = context
+        .isotope_eligible
+        .as_deref()
+        .and_then(|eligible| observation.isotope_xics(eligible))
+        .map(|isotopes| {
+            calculate_fragment_isotope_features(&isotopes, precursor, &observation.correlations)
+        });
 
     if let Some(window_share_run) = &run.window_share {
         cross_candidate_input.window_share = window_share_entry(
-            &observation.dense_xic,
+            &observation.xic(),
             &observation.median_profile_filtered,
             candidate.cycle_start,
             candidate.cycle_center,
-            &observation.quadrupole_observation_indices,
+            &context.quadrupole_observation_indices,
             &window_share_run.cycle_intensities,
             window_share_run.window_groups.group_of(precursor.mz),
         );
@@ -278,7 +338,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         cross_candidate_input.matched_peaks = matched_peaks(
             params,
             dia_data,
-            precursor,
+            context,
             cross_candidate_input.window_share.apex_cycle as usize,
         );
     }
@@ -308,7 +368,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
                 &observation.median_profile_filtered,
                 candidate.cycle_center.saturating_sub(candidate.cycle_start),
                 fragment_position(
-                    &observation.quadrupole_observation_indices,
+                    &context.quadrupole_observation_indices,
                     &run.observation_positions,
                 ),
                 fwhm_rt,
@@ -335,7 +395,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             &detection.dense_xic,
             detection.apex_col,
             &detection.shadow_xic,
-            &observation.dense_xic,
+            &observation.xic().to_owned(),
             &observation.median_profile_filtered,
             &observation.correlations,
             &precursor.fragment_intensity,
@@ -364,36 +424,35 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         // set with the whole block by set_cross_candidate_features
         scan_context: None,
     };
-    Some((feature, cross_candidate_input))
+    (feature, cross_candidate_input)
 }
 
 /// The distinct peaks that the fragments match in the cycle `apex_cycle` of the quadrupole observations that
-/// isolated the precursor. A fragment matches its closest peak in the first observation that has one.
+/// isolated the precursor of `context`. A fragment matches its closest peak in the first observation that has one.
 fn matched_peaks<T: DIADataTrait>(
     params: &ScoringParameters,
     dia_data: &T,
-    precursor: &Precursor,
+    context: &PrecursorContext<T>,
     apex_cycle: usize,
 ) -> Vec<Peak> {
-    let observations = dia_data.select_observations(
-        precursor.mz,
-        precursor.mobility_filter(params.mobility_tolerance),
-    );
     let matched_peak = |mz: f32| {
-        observations.iter().find_map(|(observation, scan_filter)| {
-            dia_data.quadrupole_observations()[*observation]
-                .closest_peak_in_cycle(
-                    dia_data.mz_index(),
-                    scan_filter,
-                    apex_cycle,
-                    params.mass_tolerance,
-                    mz,
-                )
-                .map(|mz_idx| Peak::new(*observation, apex_cycle, mz_idx))
-        })
+        context
+            .observations()
+            .find_map(|(observation, scan_filter)| {
+                dia_data.quadrupole_observations()[observation]
+                    .closest_peak_in_cycle(
+                        dia_data.mz_index(),
+                        scan_filter,
+                        apex_cycle,
+                        params.mass_tolerance,
+                        mz,
+                    )
+                    .map(|mz_idx| Peak::new(observation, apex_cycle, mz_idx))
+            })
     };
     distinct_peaks(
-        precursor
+        context
+            .precursor
             .fragment_mz
             .iter()
             .filter_map(|&mz| matched_peak(mz)),

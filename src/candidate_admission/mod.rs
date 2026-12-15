@@ -42,7 +42,7 @@ pub const NUM_REPRESENTATIVE_PRECURSORS: usize = 1_000_000;
 /// Candidates are admitted down to the evidence weight at which the q-value of the precursors reaches this value.
 /// Scoring identifies precursors far below those that the evidence weight identifies by itself: in searches that
 /// wrote out every candidate, nearly all of them were within this q-value, and a lower one lost them.
-const MAX_EVIDENCE_Q_VALUE: f64 = 0.95;
+const MAX_EVIDENCE_Q_VALUE: f64 = 0.975;
 
 /// The rule holds only if it admits at least this share of the identified precursors. It is not asked to admit
 /// all of them: about 1 % of the identified precursors are false, and those are anywhere in the ranking.

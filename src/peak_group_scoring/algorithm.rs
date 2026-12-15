@@ -3,22 +3,83 @@ use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::dia_data::DIAData;
+use crate::dia_data::Ms1Data;
 use crate::isotope::isotope_eligible_fragments;
+use crate::peak_group_scoring::apex_coincidence::{
+    calculate_apex_coincidence_features, flank_min_distance, fwhm_cycles,
+};
 use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::cross_candidate::{
     has_cross_candidate_blocks, set_cross_candidate_features, CrossCandidateInput,
 };
+use crate::peak_group_scoring::detection::{calculate_detection_features, is_background_sample};
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
 use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureCollection};
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
+use crate::peak_group_scoring::ms1::{
+    calculate_ms1_apex_features, calculate_ms1_features, fragment_position, Ms1ApexFeatures,
+    Ms1Features,
+};
 use crate::peak_group_scoring::observation::{PeakGroupObservation, PrecursorContext};
+use crate::peak_group_scoring::scan_context::{distinct_peaks, Peak};
+use crate::peak_group_scoring::utils::calculate_fwhm_rt;
 use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
-use crate::traits::DIADataTrait;
+use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 use crate::SpecLibFlat;
 
 use super::ScoringParameters;
+
+/// Whole-run inputs of the blocks, computed once before the candidates are scored; empty for the blocks that the
+/// feature set does not have.
+#[derive(Default)]
+pub struct RunInputs<'a> {
+    /// window-share block: None without the block
+    pub window_share: Option<WindowShareRunInputs>,
+    /// MS1 and MS1 apex block: the MS1 scans; None without these blocks, without MS1 scans or if the library has no
+    /// isotopes, so that the blocks cost nothing then and every candidate gets 0
+    pub ms1: Option<&'a Ms1Data>,
+    /// MS1 block: position of each quadrupole observation within the DIA cycle (fraction of the cycle), where the
+    /// fine features place the fragment profile; empty without the block
+    pub observation_positions: Vec<f32>,
+}
+
+impl<'a> RunInputs<'a> {
+    pub fn new(dia_data: &'a DIAData, lib: &SpecLibFlat, params: &ScoringParameters) -> Self {
+        let feature_set = params.feature_set;
+        // the scan-context block reads the window-share entry of each candidate too
+        let window_share = (feature_set.has_block(FeatureBlockId::WindowShare)
+            || feature_set.has_block(FeatureBlockId::ScanContext))
+        .then(|| WindowShareRunInputs::new(dia_data.quadrupole_observations()));
+        let has_ms1_block = feature_set.has_block(FeatureBlockId::Ms1);
+        let reads_ms1 = has_ms1_block || feature_set.has_block(FeatureBlockId::Ms1Apex);
+        let ms1 = dia_data
+            .ms1
+            .as_ref()
+            .filter(|_| reads_ms1 && lib.has_isotopes());
+        let observation_positions = if has_ms1_block {
+            observation_positions(dia_data)
+        } else {
+            Vec::new()
+        };
+        Self {
+            window_share,
+            ms1,
+            observation_positions,
+        }
+    }
+}
+
+/// Position of each quadrupole observation within the DIA cycle: its slot over the number of slots.
+fn observation_positions(dia_data: &DIAData) -> Vec<f32> {
+    let num_slots = dia_data.cycle.shape()[1].max(1) as f32;
+    dia_data
+        .observation_slots
+        .iter()
+        .map(|&slot| slot as f32 / num_slots)
+        .collect()
+}
 
 /// Scores the candidates of `dia_data` with the blocks of `params.feature_set`, after computing the whole-run inputs
 /// of the blocks that need them.
@@ -28,18 +89,8 @@ pub(super) fn score(
     lib: &SpecLibFlat,
     candidates: &CandidateCollection,
 ) -> CandidateFeatureCollection {
-    // whole-run inputs of the window-share block, only if the feature set has it
-    let window_share_run_inputs = params
-        .feature_set
-        .has_block(FeatureBlockId::WindowShare)
-        .then(|| WindowShareRunInputs::new(dia_data.quadrupole_observations()));
-    score_generic(
-        params,
-        dia_data,
-        lib,
-        candidates,
-        window_share_run_inputs.as_ref(),
-    )
+    let run = RunInputs::new(dia_data, lib, params);
+    score_generic(params, dia_data, lib, candidates, &run)
 }
 
 /// Generic scoring function that works with any type implementing DIADataTrait
@@ -48,20 +99,22 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     dia_data: &T,
     lib: &SpecLibFlat,
     candidates: &CandidateCollection,
-    window_share_run_inputs: Option<&WindowShareRunInputs>,
+    run: &RunInputs,
 ) -> CandidateFeatureCollection {
     let start_time = Instant::now();
-
-    let has_cross_candidate_blocks = has_cross_candidate_blocks(params.feature_set);
+    let num_candidates = candidates.len();
 
     // Each rayon job scores a contiguous run of candidates with one scorer, so that consecutive candidates of one
     // precursor share the precursor's context. Every candidate has one result, so the results are written in place.
-    let scored = candidates.par_iter().map_init(
-        || CandidateScorer::new(params, dia_data, lib, window_share_run_inputs),
-        |scorer, candidate| scorer.score(candidate),
+    // Each candidate's feature has the cross-candidate fields at 0, and the input holds what fills them.
+    let scored = candidates.par_iter().enumerate().map_init(
+        || CandidateScorer::new(params, dia_data, lib, run),
+        |scorer, (position, candidate)| {
+            scorer.score(candidate, is_background_sample(position, num_candidates))
+        },
     );
     let mut scored_candidates: Vec<CandidateFeature> = Vec::new();
-    if has_cross_candidate_blocks {
+    if has_cross_candidate_blocks(params.feature_set) {
         // peak memory: one CrossCandidateInput per candidate
         let mut cross_candidate_inputs = Vec::new();
         scored.unzip_into_vecs(&mut scored_candidates, &mut cross_candidate_inputs);
@@ -101,8 +154,8 @@ struct CandidateScorer<'a, T: DIADataTrait> {
     params: &'a ScoringParameters,
     dia_data: &'a T,
     lib: &'a SpecLibFlat,
-    window_share_run_inputs: Option<&'a WindowShareRunInputs>,
-    context: Option<PrecursorContext>,
+    run: &'a RunInputs<'a>,
+    context: Option<PrecursorContext<T>>,
     observation: PeakGroupObservation,
 }
 
@@ -111,13 +164,13 @@ impl<'a, T: DIADataTrait> CandidateScorer<'a, T> {
         params: &'a ScoringParameters,
         dia_data: &'a T,
         lib: &'a SpecLibFlat,
-        window_share_run_inputs: Option<&'a WindowShareRunInputs>,
+        run: &'a RunInputs<'a>,
     ) -> Self {
         Self {
             params,
             dia_data,
             lib,
-            window_share_run_inputs,
+            run,
             context: None,
             observation: PeakGroupObservation::default(),
         }
@@ -163,14 +216,18 @@ impl<'a, T: DIADataTrait> CandidateScorer<'a, T> {
             self.dia_data,
             precursor,
             isotope_eligible,
-            params.mass_tolerance,
-            params.top_k_fragments,
+            params,
         ));
     }
 
     /// Scores one candidate with the blocks of the feature set. The cross-candidate fields stay 0. The returned
-    /// input holds what `set_cross_candidate_features` needs to fill them.
-    fn score(&mut self, candidate: &Candidate) -> (CandidateFeature, CrossCandidateInput) {
+    /// input holds what `set_cross_candidate_features` needs to fill them. `background_sample` marks the candidates
+    /// whose detection evidence keeps the flank hit intensities for the run-wide background.
+    fn score(
+        &mut self,
+        candidate: &Candidate,
+        background_sample: bool,
+    ) -> (CandidateFeature, CrossCandidateInput) {
         self.load_context(candidate.precursor_idx);
         let context = self
             .context
@@ -182,30 +239,49 @@ impl<'a, T: DIADataTrait> CandidateScorer<'a, T> {
             context,
             candidate,
             &mut self.observation,
-            self.window_share_run_inputs,
+            self.run,
+            background_sample,
         )
     }
 }
 
-/// Scores one candidate of the precursor of `context` with the blocks of the feature set. `observation` holds the
-/// observation of the candidate afterwards. The cross-candidate fields stay 0. The returned input holds what
-/// `set_cross_candidate_features` needs to fill them. `window_share_run_inputs` is None without the window-share
-/// block.
+/// The values of an owned 1-dimensional array as a slice.
+fn rt_slice(rt: &numpy::ndarray::Array1<f32>) -> &[f32] {
+    rt.as_slice().expect("an owned Array1 is contiguous")
+}
+
+/// Scores one candidate of the precursor of `context` with the blocks of the feature set, all from one
+/// `PeakGroupObservation`. `observation` holds the observation of the candidate afterwards. The cross-candidate fields
+/// stay 0; the returned input holds what `set_cross_candidate_features` needs to fill them. `run` holds the whole-run
+/// inputs (`run.window_share` also with the scan-context block alone); `background_sample` marks the candidates whose
+/// detection evidence keeps the flank hit intensities for the run-wide background.
 fn score_candidate_generic<T: DIADataTrait>(
     params: &ScoringParameters,
     dia_data: &T,
-    context: &PrecursorContext,
+    context: &PrecursorContext<T>,
     candidate: &Candidate,
     observation: &mut PeakGroupObservation,
-    window_share_run_inputs: Option<&WindowShareRunInputs>,
+    run: &RunInputs,
+    background_sample: bool,
 ) -> (CandidateFeature, CrossCandidateInput) {
+    let feature_set = params.feature_set;
     let precursor = &context.precursor;
-    observation.observe(dia_data, context, candidate);
+    observation.observe(dia_data, context, candidate, params, run.ms1);
     let observation = &*observation;
 
-    let core = calculate_core_features(observation, context, candidate, &dia_data.rt_index().rt);
-
-    let feature_set = params.feature_set;
+    // read by the core and the MS1 block, so computed once before the blocks
+    let fwhm_rt = calculate_fwhm_rt(
+        &observation.median_profile_filtered,
+        candidate.cycle_start,
+        &dia_data.rt_index().rt,
+    );
+    let core = calculate_core_features(
+        observation,
+        context,
+        candidate,
+        &dia_data.rt_index().rt,
+        fwhm_rt,
+    );
 
     let mut cross_candidate_input = CrossCandidateInput::default();
 
@@ -247,17 +323,89 @@ fn score_candidate_generic<T: DIADataTrait>(
             calculate_fragment_isotope_features(&isotopes, precursor, &observation.correlations)
         });
 
-    if let Some(run_inputs) = window_share_run_inputs {
+    if let Some(window_share_run) = &run.window_share {
         cross_candidate_input.window_share = window_share_entry(
             &observation.xic(),
             &observation.median_profile_filtered,
             candidate.cycle_start,
             candidate.cycle_center,
             &context.quadrupole_observation_indices,
-            &run_inputs.cycle_intensities,
-            run_inputs.window_groups.group_of(precursor.mz),
+            &window_share_run.cycle_intensities,
+            window_share_run.window_groups.group_of(precursor.mz),
         );
     }
+    if feature_set.has_block(FeatureBlockId::ScanContext) {
+        cross_candidate_input.matched_peaks = matched_peaks(
+            params,
+            dia_data,
+            context,
+            cross_candidate_input.window_share.apex_cycle as usize,
+        );
+    }
+
+    let apex_coincidence = observation.context_xic.as_ref().map(|context| {
+        calculate_apex_coincidence_features(
+            &context.dense_xic,
+            candidate.cycle_center - context.cycle_start,
+            &precursor.fragment_intensity,
+            flank_min_distance(fwhm_cycles(params.fwhm_rt, dia_data.rt_index().delta_t())),
+        )
+    });
+
+    // the MS1 slice with the precursor's isotopes, read by the MS1 and the MS1 apex block; None without MS1 data
+    let ms1_slice = observation.ms1.as_ref().zip(precursor.isotopes.as_ref());
+    let cycle_rt =
+        || &rt_slice(&dia_data.rt_index().rt)[candidate.cycle_start..candidate.cycle_stop];
+    let ms1 = feature_set.has_block(FeatureBlockId::Ms1).then(|| {
+        ms1_slice.map_or_else(Ms1Features::default, |(slice, isotopes)| {
+            calculate_ms1_features(
+                &slice.dense_xic,
+                &slice.dense_mz,
+                &slice.dense_xic_accurate,
+                &slice.scan_rt,
+                cycle_rt(),
+                &isotopes.abundance,
+                &observation.median_profile_filtered,
+                candidate.cycle_center.saturating_sub(candidate.cycle_start),
+                fragment_position(
+                    &context.quadrupole_observation_indices,
+                    &run.observation_positions,
+                ),
+                fwhm_rt,
+            )
+        })
+    });
+    let ms1_apex = feature_set.has_block(FeatureBlockId::Ms1Apex).then(|| {
+        ms1_slice.map_or_else(Ms1ApexFeatures::default, |(slice, isotopes)| {
+            calculate_ms1_apex_features(
+                &slice.dense_xic,
+                &slice.dense_mz,
+                &slice.m0_closest_mz,
+                &slice.scan_rt,
+                cycle_rt(),
+                precursor.mz,
+                &isotopes.abundance,
+                &observation.median_profile_filtered,
+            )
+        })
+    });
+
+    let detection = observation.detection.as_ref().map(|detection| {
+        let (features, evidence) = calculate_detection_features(
+            &detection.dense_xic,
+            detection.apex_col,
+            &detection.shadow_xic,
+            &observation.xic().to_owned(),
+            &observation.median_profile_filtered,
+            &observation.correlations,
+            &precursor.fragment_intensity,
+            &precursor.fragment_mz,
+            candidate.score,
+            background_sample,
+        );
+        cross_candidate_input.detection = evidence;
+        features
+    });
 
     let feature = CandidateFeature {
         precursor_idx: candidate.precursor_idx,
@@ -268,6 +416,45 @@ fn score_candidate_generic<T: DIADataTrait>(
         // set with the whole block by set_cross_candidate_features
         window_share: None,
         fragment_isotope,
+        ms1,
+        // faint terms set by set_cross_candidate_features
+        detection,
+        ms1_apex,
+        apex_coincidence,
+        // set with the whole block by set_cross_candidate_features
+        scan_context: None,
     };
     (feature, cross_candidate_input)
+}
+
+/// The distinct peaks that the fragments match in the cycle `apex_cycle` of the quadrupole observations that
+/// isolated the precursor of `context`. A fragment matches its closest peak in the first observation that has one.
+fn matched_peaks<T: DIADataTrait>(
+    params: &ScoringParameters,
+    dia_data: &T,
+    context: &PrecursorContext<T>,
+    apex_cycle: usize,
+) -> Vec<Peak> {
+    let matched_peak = |mz: f32| {
+        context
+            .observations()
+            .find_map(|(observation, scan_filter)| {
+                dia_data.quadrupole_observations()[observation]
+                    .closest_peak_in_cycle(
+                        dia_data.mz_index(),
+                        scan_filter,
+                        apex_cycle,
+                        params.mass_tolerance,
+                        mz,
+                    )
+                    .map(|mz_idx| Peak::new(observation, apex_cycle, mz_idx))
+            })
+    };
+    distinct_peaks(
+        context
+            .precursor
+            .fragment_mz
+            .iter()
+            .filter_map(|&mz| matched_peak(mz)),
+    )
 }

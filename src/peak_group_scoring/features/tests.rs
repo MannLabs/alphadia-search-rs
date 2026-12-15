@@ -166,6 +166,28 @@ fn test_calibration_feature_names_are_the_core_block() {
 }
 
 #[test]
+fn test_calibration_fragment_isotope_feature_names_are_the_core_and_the_fragment_isotope_block() {
+    // given / when
+    let names = FeatureSet::CalibrationFragmentIsotope.feature_names();
+
+    // then
+    assert_eq!(
+        names,
+        [CoreFeatures::NAMES, FragmentIsotopeFeatures::NAMES].concat()
+    );
+    assert_unique_without_candidate_keys(&names);
+}
+
+#[test]
+fn test_feature_sets_keep_their_integer_values() {
+    // given / when / then: Python compares and hashes the feature sets by these values, so a new set comes last
+    assert_eq!(FeatureSet::Full as u8, 0);
+    assert_eq!(FeatureSet::Calibration as u8, 1);
+    assert_eq!(FeatureSet::Ms1Calibration as u8, 2);
+    assert_eq!(FeatureSet::CalibrationFragmentIsotope as u8, 3);
+}
+
+#[test]
 fn test_full_feature_names_are_the_names_of_its_blocks_in_order() {
     // given / when
     let names = FeatureSet::Full.feature_names();

@@ -47,11 +47,14 @@ pub fn set_num_threads(num_threads: Option<usize>) -> Result<(), String> {
         builder = builder.num_threads(n);
     }
 
-    builder
-        .build_global()
-        .map_err(|e| format!("Failed to configure thread pool: {e}"))?;
-
+    let built = builder.build_global();
     let actual_threads = rayon::current_num_threads();
+    // A parallel operation before the first call starts the global pool with one thread per CPU.
+    if let Err(e) = built {
+        if actual_threads != requested_threads {
+            return Err(format!("Failed to configure thread pool: {e}"));
+        }
+    }
     *initialized = Some(actual_threads);
     Ok(())
 }
@@ -66,12 +69,4 @@ pub fn get_num_threads() -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_get_num_threads() {
-        let num_threads = get_num_threads();
-        assert!(num_threads > 0, "Should have at least one thread");
-    }
-}
+mod tests;

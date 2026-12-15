@@ -43,6 +43,9 @@ pub struct OptimizationContext {
     /// None before the calibration has fitted the prior.
     #[pyo3(get)]
     pub rt_prior: Option<(f64, f64)>,
+    /// Student-t prior on the deviation of a peak from the predicted ion mobility, as `rt_prior`, with `scale` in 1/K0.
+    #[pyo3(get)]
+    pub mobility_prior: Option<(f64, f64)>,
 }
 
 impl OptimizationContext {
@@ -57,6 +60,7 @@ impl OptimizationContext {
         num_candidates: usize,
         score_cutoff: f64,
         rt_prior: Option<(f64, f64)>,
+        mobility_prior: Option<(f64, f64)>,
     ) -> Result<Self, String> {
         for (name, value) in [
             ("rt_error", rt_error),
@@ -81,10 +85,14 @@ impl OptimizationContext {
         if num_candidates == 0 {
             return Err("num_candidates must be at least 1".to_string());
         }
-        if let Some((scale, df)) = rt_prior {
-            for (name, value) in [("rt_prior scale", scale), ("rt_prior df", df)] {
-                if !(value.is_finite() && value > 0.0) {
-                    return Err(format!("{name} must be a positive number, got {value}"));
+        for (prior, prior_name) in [(rt_prior, "rt_prior"), (mobility_prior, "mobility_prior")] {
+            if let Some((scale, df)) = prior {
+                for (name, value) in [("scale", scale), ("df", df)] {
+                    if !(value.is_finite() && value > 0.0) {
+                        return Err(format!(
+                            "{prior_name} {name} must be a positive number, got {value}"
+                        ));
+                    }
                 }
             }
         }
@@ -99,6 +107,7 @@ impl OptimizationContext {
             num_candidates,
             score_cutoff,
             rt_prior,
+            mobility_prior,
         })
     }
 }
@@ -117,6 +126,7 @@ impl OptimizationContext {
         num_candidates,
         score_cutoff,
         rt_prior = None,
+        mobility_prior = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -129,6 +139,7 @@ impl OptimizationContext {
         num_candidates: usize,
         score_cutoff: f64,
         rt_prior: Option<(f64, f64)>,
+        mobility_prior: Option<(f64, f64)>,
     ) -> PyResult<Self> {
         Self::try_new(
             rt_error,
@@ -140,6 +151,7 @@ impl OptimizationContext {
             num_candidates,
             score_cutoff,
             rt_prior,
+            mobility_prior,
         )
         .map_err(PyValueError::new_err)
     }
@@ -147,7 +159,7 @@ impl OptimizationContext {
     fn __repr__(&self) -> String {
         format!(
             "OptimizationContext(rt_error={}, ms1_error={}, ms2_error={}, mobility_error={}, fwhm_rt={}, \
-             fwhm_mobility={}, num_candidates={}, score_cutoff={}, rt_prior={:?})",
+             fwhm_mobility={}, num_candidates={}, score_cutoff={}, rt_prior={:?}, mobility_prior={:?})",
             self.rt_error,
             self.ms1_error,
             self.ms2_error,
@@ -157,6 +169,7 @@ impl OptimizationContext {
             self.num_candidates,
             self.score_cutoff,
             self.rt_prior,
+            self.mobility_prior,
         )
     }
 }
@@ -166,7 +179,7 @@ mod tests {
     use super::*;
 
     fn valid() -> OptimizationContext {
-        OptimizationContext::try_new(120.0, 30.0, 15.0, 0.1, 5.0, 0.01, 3, 0.0, None).unwrap()
+        OptimizationContext::try_new(120.0, 30.0, 15.0, 0.1, 5.0, 0.01, 3, 0.0, None, None).unwrap()
     }
 
     fn with(modify: impl FnOnce(&mut OptimizationContext)) -> Result<OptimizationContext, String> {
@@ -182,6 +195,7 @@ mod tests {
             t.num_candidates,
             t.score_cutoff,
             t.rt_prior,
+            t.mobility_prior,
         )
     }
 

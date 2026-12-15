@@ -1504,7 +1504,7 @@ fn test_cycle_intensity_sums_adds_all_slices_per_cycle() {
     use crate::quadrupole_observation::QuadrupoleObservation;
 
     let mut quadrupole_observation =
-        QuadrupoleObservation::new_with_capacity([100.0, 150.0], 3, 2, 4);
+        QuadrupoleObservation::new_with_capacity([100.0, 150.0], 3, 2, 4, 0);
     quadrupole_observation.add_peak_data(0, 1.0);
     quadrupole_observation.add_peak_data(2, 2.0);
     quadrupole_observation.finalize_slice();
@@ -1655,6 +1655,8 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
     let candidate = || CandidateFeature {
         precursor_idx: 0,
         rank: 0,
+        mobility_observed: None,
+        mobility_fwhm_observed: None,
         core: Default::default(),
         ion_coverage: Some(IonCoverageFeatures::default()),
         library_agreement: None,
@@ -1665,6 +1667,7 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
         detection: Some(Default::default()),
         apex_coincidence: None,
         scan_context: None,
+        mobility: None,
     };
     let mut features = vec![candidate(), candidate()];
     let inputs = vec![
@@ -1699,6 +1702,8 @@ fn test_set_cross_candidate_features_sets_the_whole_scan_context_block() {
     let candidate = || CandidateFeature {
         precursor_idx: 0,
         rank: 0,
+        mobility_observed: None,
+        mobility_fwhm_observed: None,
         core: Default::default(),
         ion_coverage: Some(IonCoverageFeatures::default()),
         library_agreement: None,
@@ -1709,6 +1714,7 @@ fn test_set_cross_candidate_features_sets_the_whole_scan_context_block() {
         ms1_apex: None,
         apex_coincidence: None,
         scan_context: None,
+        mobility: None,
     };
     let mut features = vec![candidate(), candidate(), candidate()];
     let inputs = [(1, 5), (1, 5), (2, 5)]
@@ -1762,6 +1768,8 @@ fn test_set_cross_candidate_features_fills_the_faint_terms_from_the_evidence() {
     let candidate = || CandidateFeature {
         precursor_idx: 0,
         rank: 0,
+        mobility_observed: None,
+        mobility_fwhm_observed: None,
         core: Default::default(),
         ion_coverage: Some(Default::default()),
         library_agreement: None,
@@ -1775,6 +1783,7 @@ fn test_set_cross_candidate_features_fills_the_faint_terms_from_the_evidence() {
             ..Default::default()
         }),
         scan_context: None,
+        mobility: None,
     };
     let evidence = [detection_evidence(1000.0), detection_evidence(0.0)];
     let mut features = vec![candidate(), candidate()];
@@ -2594,7 +2603,10 @@ pub(crate) mod feature_sets {
                 &precursor,
                 candidate,
                 &calibration_params,
-                dia_data.ms1.as_ref(),
+                dia_data
+                    .ms1
+                    .as_ref()
+                    .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
                 None,
             );
             let full = PeakGroupObservation::for_feature_set(
@@ -2602,7 +2614,10 @@ pub(crate) mod feature_sets {
                 &precursor,
                 candidate,
                 &params,
-                dia_data.ms1.as_ref(),
+                dia_data
+                    .ms1
+                    .as_ref()
+                    .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
                 None,
             );
 
@@ -2648,7 +2663,10 @@ pub(crate) mod feature_sets {
             &precursor,
             candidates.iter().next().unwrap(),
             &params,
-            dia_data.ms1.as_ref(),
+            dia_data
+                .ms1
+                .as_ref()
+                .map(crate::peak_group_scoring::observation::Ms1Source::Spectra),
             None,
         );
 
@@ -2709,6 +2727,8 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
     let candidate = |rank: usize| CandidateFeature {
         precursor_idx: 0,
         rank,
+        mobility_observed: None,
+        mobility_fwhm_observed: None,
         core: Default::default(),
         ion_coverage: Some(IonCoverageFeatures::default()),
         library_agreement: None,
@@ -2719,6 +2739,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         detection: Some(Default::default()),
         apex_coincidence: None,
         scan_context: None,
+        mobility: None,
     };
     let evidence = vec![
         vec![fragment(90, true, true), fragment(0, false, false)],

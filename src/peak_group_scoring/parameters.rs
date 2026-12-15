@@ -20,6 +20,8 @@ pub struct ScoringParameters {
     pub ms1_mass_tolerance: f32,
     #[pyo3(get)]
     pub fwhm_rt: Option<f32>,
+    #[pyo3(get)]
+    pub mobility_refine_tolerance: f32,
 }
 
 #[pymethods]
@@ -38,12 +40,19 @@ impl ScoringParameters {
             ms1_mass_tolerance: 10.0,
             // calibrated peak width in seconds for the apex-coincidence block; None: fixed widths
             fwhm_rt: None,
+            // mobility window around the observed mobility of a candidate, see `mobility_refinement`; infinite: the
+            // search window around the library mobility
+            mobility_refine_tolerance: f32::INFINITY,
         }
     }
 
     pub fn update(&mut self, config: &Bound<'_, PyDict>) -> PyResult<()> {
         if let Some(value) = config.get_item("mass_tolerance")? {
             self.mass_tolerance = value.extract::<f32>()?;
+        }
+        if let Some(value) = config.get_item("mobility_refine_tolerance")? {
+            self.mobility_refine_tolerance =
+                check_mobility_tolerance(value.extract::<f32>()?).map_err(PyValueError::new_err)?;
         }
         if let Some(value) = config.get_item("mobility_tolerance")? {
             self.mobility_tolerance =

@@ -17,7 +17,9 @@ use pyo3::types::PyDict;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod compact;
 mod hdf;
+use compact::{gather_rows, LibraryData};
 pub use hdf::read_flat_hdf;
 
 /// The columns of a flat spectral library, with the library values.
@@ -66,7 +68,7 @@ pub struct LibraryColumns {
 /// The values of precursor `i` of the view are `values[offsets[i]..offsets[i + 1]]`.
 #[derive(Clone, Debug)]
 struct FragmentMz {
-    offsets: Vec<usize>,
+    offsets: Vec<u32>,
     values: Vec<f32>,
 }
 
@@ -77,11 +79,11 @@ struct FragmentMz {
 #[derive(Clone, Debug)]
 pub struct SpecLibFlat {
     /// The library columns, sorted by `precursor_idx`. The fragment columns keep their order.
-    data: Arc<LibraryColumns>,
+    data: Arc<LibraryData>,
 
     /// Positions in `data` of the precursors of this view, ascending.
     /// Because `data` is sorted by `precursor_idx`, the precursors of the view are also sorted.
-    rows: Vec<usize>,
+    rows: Vec<u32>,
 
     /// Library RT of the precursors in `rows`. For a view made by `for_run`, the RT is scaled to the run.
     /// A calibration model learns `rt_observed` as a function of this value.
@@ -96,11 +98,18 @@ pub struct SpecLibFlat {
     /// Search m/z of the fragments of the precursors in `rows`. None if they are the library m/z.
     fragment_mz: Option<FragmentMz>,
 
+    /// Search ion mobility of the precursors in `rows`: the calibrated mobility, NaN for a precursor without
+    /// library mobility. None if the search values are the library values.
+    precursor_mobility: Option<Vec<f32>>,
+
     /// Whether `precursor_rt` is the calibrated RT, see `calibrated`.
     rt_calibrated: bool,
 
     /// Whether `precursor_mz` is the calibrated m/z, see `calibrated`.
     precursor_mz_calibrated: bool,
+
+    /// Whether `precursor_mobility` is the calibrated mobility, see `calibrated`.
+    mobility_calibrated: bool,
 
     /// The precursors of each elution group, as positions in `data`. All views of a library share it.
     elution_groups: Arc<ElutionGroupIndex>,
@@ -118,7 +127,7 @@ struct ElutionGroupIndex {
 }
 
 impl ElutionGroupIndex {
-    fn new(elution_group: &[usize]) -> Self {
+    fn new(elution_group: &[u32]) -> Self {
         let mut order: Vec<u32> = (0..elution_group.len() as u32).collect();
         order.sort_unstable_by_key(|&i| (elution_group[i as usize], i));
         let mut group_start = Vec::new();
@@ -146,12 +155,14 @@ impl ElutionGroupIndex {
 }
 
 /// Names of the columns that `precursor_table` can return.
-const PRECURSOR_TABLE_COLUMNS: [&str; 12] = [
+const PRECURSOR_TABLE_COLUMNS: [&str; 14] = [
     "precursor_idx",
     "mz_library",
     "mz",
     "rt_library",
     "rt",
+    "mobility_library",
+    "mobility",
     "nAA",
     "charge",
     "decoy",
@@ -176,10 +187,39 @@ pub struct PrecursorView<'a> {
     pub precursor_idx: usize,
     pub fragment_mz_library: &'a [f32],
     pub fragment_intensity: &'a [f32],
-    pub fragment_charge: &'a [u8],
-    pub fragment_loss_type: &'a [u8],
-    pub fragment_number: &'a [u8],
-    pub fragment_type: &'a [u8],
+    data: &'a LibraryData,
+    fragment_start: usize,
+}
+
+impl PrecursorView<'_> {
+    #[inline]
+    fn annotation(&self, j: usize) -> &compact::FragmentAnnotation {
+        self.data.fragment_annotations.get(self.fragment_start + j)
+    }
+
+    /// Charge of fragment `j`.
+    #[inline]
+    pub fn fragment_charge(&self, j: usize) -> u8 {
+        self.annotation(j).charge
+    }
+
+    /// Loss type of fragment `j`.
+    #[inline]
+    pub fn fragment_loss_type(&self, j: usize) -> u8 {
+        self.annotation(j).loss_type
+    }
+
+    /// Ion number of fragment `j`.
+    #[inline]
+    pub fn fragment_number(&self, j: usize) -> u8 {
+        self.annotation(j).number
+    }
+
+    /// Ion type of fragment `j`.
+    #[inline]
+    pub fn fragment_type(&self, j: usize) -> u8 {
+        self.annotation(j).fragment_type
+    }
 }
 
 #[pymethods]
@@ -261,11 +301,12 @@ impl SpecLibFlat {
     ) -> Self {
         let data = &self.data;
         // The limits of `mz_range` are included. Without `channels`, the view keeps all channels.
-        let rows: Vec<usize> = self
+        let rows: Vec<u32> = self
             .rows
             .iter()
             .copied()
             .filter(|&r| {
+                let r = r as usize;
                 let mz = data.precursor_mz_library[r];
                 mz >= mz_range.0
                     && mz <= mz_range.1
@@ -289,7 +330,7 @@ impl SpecLibFlat {
             .iter()
             .map(|&r| {
                 let rt_norm = interp(
-                    data.precursor_rt_library[r] as f64,
+                    data.precursor_rt_library[r as usize] as f64,
                     rt_min,
                     rt_max,
                     0.0,
@@ -303,10 +344,12 @@ impl SpecLibFlat {
             data: Arc::clone(data),
             precursor_rt: precursor_rt_library.clone(),
             precursor_rt_library,
-            precursor_mz: gather(&rows, &data.precursor_mz_library),
+            precursor_mz: gather_rows(&rows, &data.precursor_mz_library),
             fragment_mz: None,
+            precursor_mobility: None,
             rt_calibrated: false,
             precursor_mz_calibrated: false,
+            mobility_calibrated: false,
             elution_groups: Arc::clone(&self.elution_groups),
             rows,
         }
@@ -323,23 +366,28 @@ impl SpecLibFlat {
 
     /// Returns a view with the search values of a calibration.
     ///
-    /// A calibration sets all search values, so each estimator must be given, also as `None`.
+    /// A calibration sets all search values, so each estimator must be given, also as `None`. Only
+    /// `mobility` has the default `None`, for libraries and runs without ion mobility.
     /// For each estimator, the search value is the prediction of the estimator for the library
     /// value. For each estimator that is `None`, the search value is the library value. The input of
     /// the RT estimator is the library RT of this view. Thus this view must come from `for_run`.
+    /// A precursor without library mobility has no search mobility.
     ///
-    /// Raises `ValueError` if an estimator is not fitted.
-    #[pyo3(signature = (rt, precursor_mz, fragment_mz))]
+    /// Raises `ValueError` if an estimator is not fitted, or if a calibrated mobility is not finite and
+    /// positive.
+    #[pyo3(signature = (rt, precursor_mz, fragment_mz, mobility = None))]
     fn calibrated(
         &self,
         rt: Option<PyRef<'_, CalibrationEstimator>>,
         precursor_mz: Option<PyRef<'_, CalibrationEstimator>>,
         fragment_mz: Option<PyRef<'_, CalibrationEstimator>>,
+        mobility: Option<PyRef<'_, CalibrationEstimator>>,
     ) -> PyResult<Self> {
         self.with_calibration(
             rt.as_deref(),
             precursor_mz.as_deref(),
             fragment_mz.as_deref(),
+            mobility.as_deref(),
         )
         .map_err(PyValueError::new_err)
     }
@@ -347,7 +395,8 @@ impl SpecLibFlat {
     /// Returns precursor columns of this view as a dict of numpy arrays, in the order of `precursor_idx`.
     ///
     /// The dict has `precursor_idx` and the `columns`. If `columns` is None, the dict has all columns of
-    /// `PRECURSOR_TABLE_COLUMNS`. `mz` and `rt` are the search values.
+    /// `PRECURSOR_TABLE_COLUMNS`. `mz`, `rt` and `mobility` are the search values. The mobility is NaN for a
+    /// precursor without library mobility.
     /// `flat_frag_start_idx` and `flat_frag_stop_idx` are the fragment positions in the library.
     ///
     /// Raises `ValueError` for an unknown column.
@@ -380,12 +429,12 @@ impl SpecLibFlat {
         let table = PyDict::new(py);
         table.set_item(
             "precursor_idx",
-            gather(rows, &data.precursor_idx).into_pyarray(py),
+            LibraryData::gather_usize(rows, &data.precursor_idx).into_pyarray(py),
         )?;
         for column in &columns {
             let array = match column.as_str() {
                 "precursor_idx" => continue,
-                "mz_library" => gather(rows, &data.precursor_mz_library)
+                "mz_library" => gather_rows(rows, &data.precursor_mz_library)
                     .into_pyarray(py)
                     .into_any(),
                 "mz" => self.precursor_mz.clone().into_pyarray(py).into_any(),
@@ -395,25 +444,38 @@ impl SpecLibFlat {
                     .into_pyarray(py)
                     .into_any(),
                 "rt" => self.precursor_rt.clone().into_pyarray(py).into_any(),
-                "nAA" => gather(rows, &data.precursor_naa)
+                "mobility_library" => rows
+                    .iter()
+                    .map(|&row| self.mobility_at(row as usize))
+                    .collect::<Vec<f32>>()
                     .into_pyarray(py)
                     .into_any(),
-                "charge" => gather(rows, &data.precursor_charge)
+                "mobility" => (0..rows.len())
+                    .map(|index| self.search_mobility(index))
+                    .collect::<Vec<f32>>()
                     .into_pyarray(py)
                     .into_any(),
-                "decoy" => gather(rows, &data.precursor_decoy)
+                "nAA" => gather_rows(rows, &data.precursor_naa)
                     .into_pyarray(py)
                     .into_any(),
-                "elution_group_idx" => gather(rows, &data.precursor_elution_group_idx)
+                "charge" => gather_rows(rows, &data.precursor_charge)
                     .into_pyarray(py)
                     .into_any(),
-                "channel" => gather(rows, &data.precursor_channel)
+                "decoy" => gather_rows(rows, &data.precursor_decoy)
                     .into_pyarray(py)
                     .into_any(),
-                "flat_frag_start_idx" => gather(rows, &data.flat_frag_start_idx)
+                "elution_group_idx" => {
+                    LibraryData::gather_usize(rows, &data.precursor_elution_group_idx)
+                        .into_pyarray(py)
+                        .into_any()
+                }
+                "channel" => gather_rows(rows, &data.precursor_channel)
                     .into_pyarray(py)
                     .into_any(),
-                "flat_frag_stop_idx" => gather(rows, &data.flat_frag_stop_idx)
+                "flat_frag_start_idx" => LibraryData::gather_usize(rows, &data.flat_frag_start_idx)
+                    .into_pyarray(py)
+                    .into_any(),
+                "flat_frag_stop_idx" => LibraryData::gather_usize(rows, &data.flat_frag_stop_idx)
                     .into_pyarray(py)
                     .into_any(),
                 _ => unreachable!("the column names are checked above"),
@@ -441,6 +503,12 @@ impl SpecLibFlat {
         self.precursor_mz_calibrated
     }
 
+    /// Whether the search ion mobility of this view is the calibrated mobility.
+    #[getter]
+    fn is_mobility_calibrated(&self) -> bool {
+        self.mobility_calibrated
+    }
+
     /// Whether the library has isotope abundances, i.e. whether the MS1 features are extracted.
     #[getter]
     pub fn has_isotopes(&self) -> bool {
@@ -452,7 +520,7 @@ impl SpecLibFlat {
     pub fn num_targets(&self) -> usize {
         self.rows
             .iter()
-            .filter(|&&r| self.data.precursor_decoy[r] == 0)
+            .filter(|&&r| self.data.precursor_decoy[r as usize] == 0)
             .count()
     }
 
@@ -634,6 +702,11 @@ pub fn filter_sort_fragments(
 /// Returns `values[i]` for each `i` in `indices`.
 fn gather<T: Copy>(indices: &[usize], values: &[T]) -> Vec<T> {
     indices.iter().map(|&i| values[i]).collect()
+}
+
+/// Returns the fragment offset `offset` as `u32`, or `Err` if it is larger than `u32::MAX`.
+fn fragment_offset(offset: usize) -> Result<u32, String> {
+    u32::try_from(offset).map_err(|_| format!("A view has more than {} fragments", u32::MAX))
 }
 
 /// Returns `Err` if a column of `group` does not have `expected` values.
@@ -818,15 +891,19 @@ impl SpecLibFlat {
     /// Returns `Err` if the columns are not valid, see `LibraryColumns`.
     pub fn new(columns: LibraryColumns) -> Result<Self, String> {
         columns.validate()?;
-        let data = columns.sorted_by_precursor_idx()?;
+        let data = LibraryData::new(columns.sorted_by_precursor_idx()?)?;
+        let num_precursors = u32::try_from(data.precursor_idx.len())
+            .map_err(|_| format!("The library has more than {} precursors", u32::MAX))?;
         Ok(Self {
-            rows: (0..data.precursor_idx.len()).collect(),
+            rows: (0..num_precursors).collect(),
             precursor_rt_library: data.precursor_rt_library.clone(),
             precursor_rt: data.precursor_rt_library.clone(),
             precursor_mz: data.precursor_mz_library.clone(),
             fragment_mz: None,
+            precursor_mobility: None,
             rt_calibrated: false,
             precursor_mz_calibrated: false,
+            mobility_calibrated: false,
             elution_groups: Arc::new(ElutionGroupIndex::new(&data.precursor_elution_group_idx)),
             data: Arc::new(data),
         })
@@ -834,15 +911,15 @@ impl SpecLibFlat {
 
     /// Fragment positions in `data` of precursor `index` of this view.
     fn fragment_range(&self, index: usize) -> std::ops::Range<usize> {
-        let row = self.rows[index];
-        self.data.flat_frag_start_idx[row]..self.data.flat_frag_stop_idx[row]
+        self.data.fragment_range(self.rows[index] as usize)
     }
 
     /// Search fragment m/z values of precursor `index` of this view.
     fn fragment_mz_of(&self, index: usize) -> &[f32] {
         match &self.fragment_mz {
             Some(fragment_mz) => {
-                &fragment_mz.values[fragment_mz.offsets[index]..fragment_mz.offsets[index + 1]]
+                &fragment_mz.values
+                    [fragment_mz.offsets[index] as usize..fragment_mz.offsets[index + 1] as usize]
             }
             None => &self.data.fragment_mz_library[self.fragment_range(index)],
         }
@@ -857,9 +934,12 @@ impl SpecLibFlat {
         &self,
         precursor_idx: usize,
     ) -> impl Iterator<Item = PrecursorView<'_>> {
-        let members = match self.data.precursor_idx.binary_search(&precursor_idx) {
-            Ok(row) => self.elution_groups.members(row),
-            Err(_) => &[],
+        let members = match u32::try_from(precursor_idx)
+            .ok()
+            .and_then(|idx| self.data.precursor_idx.binary_search(&idx).ok())
+        {
+            Some(row) => self.elution_groups.members(row),
+            None => &[],
         };
         members.iter().map(|&m| self.precursor_view(m as usize))
     }
@@ -867,15 +947,13 @@ impl SpecLibFlat {
     /// The library ions of the precursor at position `row` in `data`, without filters.
     fn precursor_view(&self, row: usize) -> PrecursorView<'_> {
         let data = &self.data;
-        let fragments = data.flat_frag_start_idx[row]..data.flat_frag_stop_idx[row];
+        let fragments = data.fragment_range(row);
         PrecursorView {
-            precursor_idx: data.precursor_idx[row],
+            precursor_idx: data.precursor_idx[row] as usize,
             fragment_mz_library: &data.fragment_mz_library[fragments.clone()],
             fragment_intensity: &data.fragment_intensity[fragments.clone()],
-            fragment_charge: &data.fragment_charge[fragments.clone()],
-            fragment_loss_type: &data.fragment_loss_type[fragments.clone()],
-            fragment_number: &data.fragment_number[fragments.clone()],
-            fragment_type: &data.fragment_type[fragments],
+            data,
+            fragment_start: fragments.start,
         }
     }
 
@@ -910,8 +988,12 @@ impl SpecLibFlat {
         rt: Option<&CalibrationEstimator>,
         precursor_mz: Option<&CalibrationEstimator>,
         fragment_mz: Option<&CalibrationEstimator>,
+        mobility: Option<&CalibrationEstimator>,
     ) -> Result<Self, String> {
-        let precursor_mz_library = gather(&self.rows, &self.data.precursor_mz_library);
+        let precursor_mobility = mobility
+            .map(|estimator| self.calibrated_mobility(estimator))
+            .transpose()?;
+        let precursor_mz_library = gather_rows(&self.rows, &self.data.precursor_mz_library);
         let precursor_rt = match rt {
             Some(estimator) => estimator.predict_values(&self.precursor_rt_library)?,
             None => self.precursor_rt_library.clone(),
@@ -930,7 +1012,7 @@ impl SpecLibFlat {
                     library_mz.extend_from_slice(
                         &self.data.fragment_mz_library[self.fragment_range(index)],
                     );
-                    offsets.push(library_mz.len());
+                    offsets.push(fragment_offset(library_mz.len())?);
                 }
                 Some(FragmentMz {
                     values: estimator.predict_values(&library_mz)?,
@@ -943,8 +1025,10 @@ impl SpecLibFlat {
             precursor_rt,
             precursor_mz,
             fragment_mz,
+            precursor_mobility,
             rt_calibrated: rt.is_some(),
             precursor_mz_calibrated: precursor_mz_estimator_given,
+            mobility_calibrated: mobility.is_some(),
             data: Arc::clone(&self.data),
             rows: self.rows.clone(),
             precursor_rt_library: self.precursor_rt_library.clone(),
@@ -960,11 +1044,41 @@ impl SpecLibFlat {
         }
     }
 
+    /// The search ion mobility of precursor `index` of this view, NaN if it has none.
+    fn search_mobility(&self, index: usize) -> f32 {
+        match &self.precursor_mobility {
+            Some(mobility) => mobility[index],
+            None => self.mobility_at(self.rows[index] as usize),
+        }
+    }
+
+    /// The prediction of `estimator` for the library mobility of each precursor of this view, NaN for a
+    /// precursor without library mobility.
+    ///
+    /// Returns `Err` if the estimator is not fitted, or if a prediction is not finite and positive.
+    fn calibrated_mobility(&self, estimator: &CalibrationEstimator) -> Result<Vec<f32>, String> {
+        let library: Vec<f32> = self.rows.iter().map(|&row| self.mobility_at(row as usize)).collect();
+        let with_mobility: Vec<usize> = (0..library.len())
+            .filter(|&index| !library[index].is_nan())
+            .collect();
+        let predicted = estimator.predict_values(&gather(&with_mobility, &library))?;
+        let mut calibrated = vec![f32::NAN; library.len()];
+        for (&index, &mobility) in with_mobility.iter().zip(&predicted) {
+            if !(mobility.is_finite() && mobility > 0.0) {
+                return Err(format!(
+                    "The calibrated mobility must be finite and positive, got {mobility}"
+                ));
+            }
+            calibrated[index] = mobility;
+        }
+        Ok(calibrated)
+    }
+
     /// The MS1 isotopes of precursor `index` of this view. None if the library has no isotope abundances or the
     /// precursor no charge.
     fn isotopes_at(&self, index: usize) -> Option<PrecursorIsotopes> {
         let data = &self.data;
-        let row = self.rows[index];
+        let row = self.rows[index] as usize;
         let charge = data.precursor_charge[row];
         if data.num_isotopes == 0 || charge == 0 {
             return None;
@@ -977,9 +1091,11 @@ impl SpecLibFlat {
     }
 
     /// Position in this view of the precursor `precursor_idx`, or None if it is not in this view.
-    fn position_of(&self, precursor_idx: usize) -> Option<usize> {
+    pub fn position_of(&self, precursor_idx: usize) -> Option<usize> {
         self.rows
-            .binary_search_by_key(&precursor_idx, |&row| self.data.precursor_idx[row])
+            .binary_search_by_key(&precursor_idx, |&row| {
+                self.data.precursor_idx[row as usize] as usize
+            })
             .ok()
     }
 
@@ -994,9 +1110,11 @@ impl SpecLibFlat {
             offsets.push(0);
             for &i in indices {
                 values.extend_from_slice(
-                    &fragment_mz.values[fragment_mz.offsets[i]..fragment_mz.offsets[i + 1]],
+                    &fragment_mz.values
+                        [fragment_mz.offsets[i] as usize..fragment_mz.offsets[i + 1] as usize],
                 );
-                offsets.push(values.len());
+                // no more values than in `fragment_mz`, whose offsets are u32
+                offsets.push(values.len() as u32);
             }
             FragmentMz { offsets, values }
         });
@@ -1007,8 +1125,13 @@ impl SpecLibFlat {
             precursor_rt: gather(indices, &self.precursor_rt),
             precursor_mz: gather(indices, &self.precursor_mz),
             fragment_mz,
+            precursor_mobility: self
+                .precursor_mobility
+                .as_ref()
+                .map(|mobility| gather(indices, mobility)),
             rt_calibrated: self.rt_calibrated,
             precursor_mz_calibrated: self.precursor_mz_calibrated,
+            mobility_calibrated: self.mobility_calibrated,
             elution_groups: Arc::clone(&self.elution_groups),
         }
     }
@@ -1017,25 +1140,25 @@ impl SpecLibFlat {
     #[cfg(test)]
     pub(crate) fn get_precursor(&self, index: usize) -> Precursor {
         let data = &self.data;
-        let row = self.rows[index];
+        let row = self.rows[index] as usize;
         let range = self.fragment_range(index);
         Precursor {
-            precursor_idx: data.precursor_idx[row],
+            precursor_idx: data.precursor_idx[row] as usize,
             mz: self.precursor_mz[index],
             mz_library: data.precursor_mz_library[row],
             rt: self.precursor_rt[index],
             rt_library: self.precursor_rt_library[index],
-            mobility: self.mobility_at(row),
+            mobility: self.search_mobility(index),
             naa: data.precursor_naa[row],
             fragment_mz: self.fragment_mz_of(index).to_vec(),
             fragment_mz_library: data.fragment_mz_library[range.clone()].to_vec(),
             fragment_intensity: data.fragment_intensity[range.clone()].to_vec(),
-            fragment_cardinality: data.fragment_cardinality[range.clone()].to_vec(),
-            fragment_charge: data.fragment_charge[range.clone()].to_vec(),
-            fragment_loss_type: data.fragment_loss_type[range.clone()].to_vec(),
-            fragment_number: data.fragment_number[range.clone()].to_vec(),
-            fragment_position: data.fragment_position[range.clone()].to_vec(),
-            fragment_type: data.fragment_type[range.clone()].to_vec(),
+            fragment_cardinality: data.annotation_column(range.clone(), |a| a.cardinality),
+            fragment_charge: data.annotation_column(range.clone(), |a| a.charge),
+            fragment_loss_type: data.annotation_column(range.clone(), |a| a.loss_type),
+            fragment_number: data.annotation_column(range.clone(), |a| a.number),
+            fragment_position: data.annotation_column(range.clone(), |a| a.position),
+            fragment_type: data.annotation_column(range.clone(), |a| a.fragment_type),
             fragment_isotope: vec![MONOISOTOPIC; range.len()],
             isotopes: self.isotopes_at(index),
         }
@@ -1050,7 +1173,7 @@ impl SpecLibFlat {
         top_k_fragments: usize,
     ) -> Precursor {
         let data = &self.data;
-        let row = self.rows[index];
+        let row = self.rows[index] as usize;
         let range = self.fragment_range(index);
 
         let (
@@ -1067,12 +1190,12 @@ impl SpecLibFlat {
             self.fragment_mz_of(index),
             &data.fragment_mz_library[range.clone()],
             &data.fragment_intensity[range.clone()],
-            &data.fragment_cardinality[range.clone()],
-            &data.fragment_charge[range.clone()],
-            &data.fragment_loss_type[range.clone()],
-            &data.fragment_number[range.clone()],
-            &data.fragment_position[range.clone()],
-            &data.fragment_type[range],
+            &data.annotation_column(range.clone(), |a| a.cardinality),
+            &data.annotation_column(range.clone(), |a| a.charge),
+            &data.annotation_column(range.clone(), |a| a.loss_type),
+            &data.annotation_column(range.clone(), |a| a.number),
+            &data.annotation_column(range.clone(), |a| a.position),
+            &data.annotation_column(range, |a| a.fragment_type),
             non_zero,
             filter_y1_ions,
             filter_short_ions,
@@ -1080,12 +1203,12 @@ impl SpecLibFlat {
         );
 
         Precursor {
-            precursor_idx: data.precursor_idx[row],
+            precursor_idx: data.precursor_idx[row] as usize,
             mz: self.precursor_mz[index],
             mz_library: data.precursor_mz_library[row],
             rt: self.precursor_rt[index],
             rt_library: self.precursor_rt_library[index],
-            mobility: self.mobility_at(row),
+            mobility: self.search_mobility(index),
             naa: data.precursor_naa[row],
             fragment_mz,
             fragment_mz_library,
@@ -1099,6 +1222,16 @@ impl SpecLibFlat {
             fragment_type,
             isotopes: self.isotopes_at(index),
         }
+    }
+
+    /// Whether precursor `index` of this view is a decoy.
+    pub fn is_decoy(&self, index: usize) -> bool {
+        self.data.precursor_decoy[self.rows[index] as usize] == 1
+    }
+
+    /// The elution group of precursor `index` of this view.
+    pub fn elution_group_idx(&self, index: usize) -> usize {
+        self.data.precursor_elution_group_idx[self.rows[index] as usize] as usize
     }
 
     pub fn get_precursor_by_idx_filtered(

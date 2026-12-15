@@ -16,6 +16,7 @@ pub mod features;
 pub mod fragment_isotope;
 pub mod ion_coverage;
 pub mod library_agreement;
+pub mod mobility;
 pub mod ms1;
 pub mod observation;
 pub mod parameters;
@@ -47,14 +48,12 @@ impl PeakGroupScoring {
     ) -> CandidateFeatureCollection {
         match dia_data {
             AnyDIAData::Dia(ref data) => algorithm::score(&self.params, data, lib, candidates),
-            // timsTOF data has none of the whole-run inputs (MS1, window share, scan context), so those blocks
-            // are scored without them.
             AnyDIAData::Tims(ref data) => algorithm::score_generic(
                 &self.params,
                 &**data,
                 lib,
                 candidates,
-                &algorithm::RunInputs::default(),
+                &algorithm::RunInputs::for_tims(data, lib, &self.params),
             ),
         }
     }

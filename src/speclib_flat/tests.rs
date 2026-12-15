@@ -766,7 +766,7 @@ fn three_precursor_library() -> SpecLibFlat {
 }
 
 fn precursor_idx(library: &SpecLibFlat) -> Vec<usize> {
-    gather(&library.rows, &library.data.precursor_idx)
+    LibraryData::gather_usize(&library.rows, &library.data.precursor_idx)
 }
 
 #[test]
@@ -986,7 +986,7 @@ fn test_with_calibration_without_estimators_gives_the_library_values() {
     };
 
     // When: the view is calibrated without estimators
-    let calibrated = view.with_calibration(None, None, None).unwrap();
+    let calibrated = view.with_calibration(None, None, None, None).unwrap();
 
     // Then: the search values are the library values
     assert_eq!(calibrated.precursor_rt, vec![0.0, 0.5, 1.0]);
@@ -1005,7 +1005,7 @@ fn test_with_calibration_applies_the_estimators_to_the_library_values() {
 
     // When: the view is calibrated with the estimator for all search values
     let calibrated = view
-        .with_calibration(Some(&estimator), Some(&estimator), Some(&estimator))
+        .with_calibration(Some(&estimator), Some(&estimator), Some(&estimator), None)
         .unwrap();
 
     // Then: each search value is the prediction for its library value
@@ -1076,7 +1076,9 @@ fn test_isotopes_are_extracted_at_the_calibrated_precursor_mz() {
     let view = three_precursor_library_with_isotopes();
 
     // When: the precursor m/z is calibrated
-    let calibrated = view.with_calibration(None, Some(&estimator), None).unwrap();
+    let calibrated = view
+        .with_calibration(None, Some(&estimator), None, None)
+        .unwrap();
 
     // Then: the precursor m/z, at which the MS1 isotopes are extracted, is the search m/z
     let ms1_mz = |library: &SpecLibFlat, index: usize| {
@@ -1223,7 +1225,7 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
     assert_eq!(library.num_precursors(), 50);
     assert_eq!(library.num_fragments(), 600);
     let data = &library.data;
-    assert_eq!(data.precursor_idx, (0..50).collect::<Vec<usize>>());
+    assert_eq!(data.precursor_idx, (0..50).collect::<Vec<u32>>());
 
     let precursor = library.get_precursor(0);
     assert_relative_eq!(precursor.mz_library, 365.870_83, epsilon = 1e-3);
@@ -1248,8 +1250,11 @@ fn test_read_flat_hdf_reads_a_library_written_by_alphabase() {
         epsilon = 1e-3
     );
     assert_eq!(data.fragment_mz_library[0], 58.028_74);
-    assert_eq!(data.fragment_charge[..2], [1, 2]);
-    assert_eq!(data.fragment_type[..3], [98, 98, 121]);
+    assert_eq!(data.annotation_column(0..2, |a| a.charge), [1, 2]);
+    assert_eq!(
+        data.annotation_column(0..3, |a| a.fragment_type),
+        [98, 98, 121]
+    );
 }
 
 #[test]
@@ -1291,9 +1296,12 @@ fn test_precursor_view_is_found_by_precursor_idx_after_sorting() {
     assert_eq!(view.precursor_idx, 20);
     assert_eq!(view.fragment_mz_library, &[350.0, 450.0]);
     assert_eq!(view.fragment_intensity, &[3.0, 4.0]);
-    assert_eq!(view.fragment_charge, &[1, 2]);
-    assert_eq!(view.fragment_number, &[4, 5]);
-    assert_eq!(view.fragment_type, &[FragmentType::Y, FragmentType::B]);
+    assert_eq!([view.fragment_charge(0), view.fragment_charge(1)], [1, 2]);
+    assert_eq!([view.fragment_number(0), view.fragment_number(1)], [4, 5]);
+    assert_eq!(
+        [view.fragment_type(0), view.fragment_type(1)],
+        [FragmentType::Y, FragmentType::B]
+    );
     assert_eq!(lib.elution_group_members(15).count(), 0);
 }
 
@@ -1417,5 +1425,72 @@ mod mobility {
         ] {
             assert!(library(mobility).is_err());
         }
+    }
+
+    /// An estimator fitted on a mobility shift of `shift` over 1/K0 0.5 to 1.5.
+    fn shift_estimator(shift: f32) -> crate::calibration::CalibrationEstimator {
+        let input: Vec<f32> = (0..200).map(|i| 0.5 + i as f32 * 0.005).collect();
+        let target: Vec<f32> = input.iter().map(|&x| x + shift).collect();
+        crate::calibration::CalibrationEstimator::fitted(2, &input, &target)
+    }
+
+    #[test]
+    fn test_calibrated_mobility_is_the_prediction_for_the_library_mobility() {
+        // Given: precursor 10 without mobility, 20 and 30 with a library mobility of 1.2 and 1.3
+        let library = library(vec![1.3, 0.0, 1.2]).unwrap();
+        let estimator = shift_estimator(0.05);
+
+        // When: the library is calibrated with the mobility estimator only
+        let calibrated = library
+            .with_calibration(None, None, None, Some(&estimator))
+            .unwrap();
+
+        // Then: the search mobility is the prediction, the precursor without mobility has none
+        let mobility = mobility_by_precursor_idx(&calibrated);
+        assert!(mobility[0].is_nan());
+        assert_eq!(
+            mobility[1..],
+            estimator.predict_values(&[1.2, 1.3]).unwrap()[..]
+        );
+        assert_relative_eq!(mobility[1], 1.25, epsilon = 0.01);
+        assert!(calibrated.is_mobility_calibrated() && !calibrated.is_rt_calibrated());
+        assert!(!library.is_mobility_calibrated());
+        assert_eq!(mobility_by_precursor_idx(&library)[1], 1.2);
+    }
+
+    #[test]
+    fn test_a_subset_keeps_the_calibrated_mobility() {
+        // Given: a library calibrated with a mobility shift of 0.05
+        let calibrated = library(vec![1.3, 1.1, 1.2])
+            .unwrap()
+            .with_calibration(None, None, None, Some(&shift_estimator(0.05)))
+            .unwrap();
+
+        // When: the view is reduced to precursor 30
+        let subset = calibrated.subset_by_idx(&[30]).unwrap();
+
+        // Then: precursor 30 keeps its calibrated mobility
+        assert_eq!(
+            subset.get_precursor(0).mobility,
+            calibrated.get_precursor(2).mobility
+        );
+        assert!(subset.is_mobility_calibrated());
+    }
+
+    #[test]
+    fn test_a_calibrated_mobility_that_is_not_positive_is_an_error() {
+        // Given: an estimator fitted on a shift that makes every mobility negative
+        let estimator = shift_estimator(-2.0);
+
+        // When: the library is calibrated with it
+        let result = library(vec![1.3, 1.1, 1.2]).unwrap().with_calibration(
+            None,
+            None,
+            None,
+            Some(&estimator),
+        );
+
+        // Then: the calibration is an error
+        assert!(result.is_err());
     }
 }

@@ -454,6 +454,7 @@ fn observation(
         num_cycles,
         num_bins,
         peaks.len(),
+        peaks.chunk_by(|a, b| a.0 == b.0).count(),
     );
     let mut peaks = peaks.iter().peekable();
     for bin in 0..num_bins {

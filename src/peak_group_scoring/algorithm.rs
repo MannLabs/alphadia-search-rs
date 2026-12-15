@@ -3,7 +3,6 @@ use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::dia_data::DIAData;
-use crate::dia_data::Ms1Data;
 use crate::isotope::isotope_eligible_fragments;
 use crate::peak_group_scoring::apex_coincidence::{
     calculate_apex_coincidence_features, flank_min_distance, fwhm_cycles,
@@ -18,15 +17,19 @@ use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureColl
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
+use crate::peak_group_scoring::mobility::{
+    apex_cycles, calculate_mobility_features, observed_fwhm, MobilityFeatures,
+};
 use crate::peak_group_scoring::ms1::{
     calculate_ms1_apex_features, calculate_ms1_features, fragment_position, Ms1ApexFeatures,
     Ms1Features,
 };
-use crate::peak_group_scoring::observation::PeakGroupObservation;
+use crate::peak_group_scoring::observation::{Ms1Source, PeakGroupObservation};
 use crate::peak_group_scoring::scan_context::{distinct_peaks, Peak};
 use crate::peak_group_scoring::utils::calculate_fwhm_rt;
 use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
 use crate::precursor::Precursor;
+use crate::tims_dia_data::TimsDIAData;
 use crate::traits::{DIADataTrait, QuadrupoleObservationTrait};
 use crate::SpecLibFlat;
 
@@ -40,7 +43,7 @@ pub struct RunInputs<'a> {
     pub window_share: Option<WindowShareRunInputs>,
     /// MS1 and MS1 apex block: the MS1 scans; None without these blocks, without MS1 scans or if the library has no
     /// isotopes, so that the blocks cost nothing then and every candidate gets 0
-    pub ms1: Option<&'a Ms1Data>,
+    pub ms1: Option<Ms1Source<'a>>,
     /// MS1 block: position of each quadrupole observation within the DIA cycle (fraction of the cycle), where the
     /// fine features place the fragment profile; empty without the block
     pub observation_positions: Vec<f32>,
@@ -58,7 +61,8 @@ impl<'a> RunInputs<'a> {
         let ms1 = dia_data
             .ms1
             .as_ref()
-            .filter(|_| reads_ms1 && lib.has_isotopes());
+            .filter(|_| reads_ms1 && lib.has_isotopes())
+            .map(Ms1Source::Spectra);
         let observation_positions = if has_ms1_block {
             observation_positions(dia_data)
         } else {
@@ -66,6 +70,35 @@ impl<'a> RunInputs<'a> {
         };
         Self {
             window_share,
+            ms1,
+            observation_positions,
+        }
+    }
+}
+
+impl<'a> RunInputs<'a> {
+    /// The whole-run inputs of timsTOF data: its MS1 frames and the position of each window group in the cycle,
+    /// after the MS1 frame. It has no window share.
+    pub fn for_tims(
+        dia_data: &'a TimsDIAData,
+        lib: &SpecLibFlat,
+        params: &ScoringParameters,
+    ) -> Self {
+        let feature_set = params.feature_set;
+        let has_ms1_block = feature_set.has_block(FeatureBlockId::Ms1);
+        let reads_ms1 = has_ms1_block || feature_set.has_block(FeatureBlockId::Ms1Apex);
+        let ms1 = (reads_ms1 && lib.has_isotopes() && dia_data.has_ms1())
+            .then_some(Ms1Source::Tims(dia_data));
+        let num_slots = dia_data.cycle_len() as f32;
+        let observation_positions = if has_ms1_block {
+            (0..dia_data.num_observations())
+                .map(|group| (group + 1) as f32 / num_slots)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            window_share: None,
             ms1,
             observation_positions,
         }
@@ -347,9 +380,41 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         features
     });
 
+    let (apex_start, apex_stop) = apex_cycles(
+        candidate.cycle_start,
+        candidate.cycle_center,
+        candidate.cycle_stop,
+    );
+    let mobilograms = dia_data.mobilograms(
+        precursor.mz,
+        precursor.mobility_filter(params.mobility_tolerance),
+        &precursor.fragment_mz,
+        apex_start,
+        apex_stop,
+        params.mass_tolerance,
+        params.ms1_mass_tolerance,
+    );
+    let mobility = feature_set.has_block(FeatureBlockId::Mobility).then(|| {
+        mobilograms
+            .as_ref()
+            .map_or_else(MobilityFeatures::default, |mobilograms| {
+                calculate_mobility_features(mobilograms, precursor.mobility)
+            })
+    });
+    let mobility_fwhm_observed = mobilograms.as_ref().and_then(observed_fwhm);
+
     let feature = CandidateFeature {
         precursor_idx: candidate.precursor_idx,
         rank: candidate.rank,
+        mobility_observed: dia_data.observed_mobility(
+            precursor.mz,
+            observation.mobility,
+            &precursor.fragment_mz,
+            candidate.cycle_start,
+            candidate.cycle_stop,
+            params.mass_tolerance,
+        ),
+        mobility_fwhm_observed,
         core,
         ion_coverage,
         library_agreement,
@@ -363,6 +428,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         apex_coincidence,
         // set with the whole block by set_cross_candidate_features
         scan_context: None,
+        mobility,
     };
     Some((feature, cross_candidate_input))
 }

@@ -138,6 +138,9 @@ populated bins above are a tiny excerpt: every entry below 1_228_745 holds `0`, 
 1_795_957 holds `5`, the final one being the end sentinel. An empty bin has
 `slice_starts[i] == slice_starts[i + 1]` and therefore yields a zero-length slice.
 
+`SliceStarts` stores this array compactly: one bit per bin marks the bins with peaks, and only those
+bins store a start. `slice_starts.get(i)` returns the same value as the array above.
+
 # MS1 survey scans
 
 The MS1 scans keep their own time axis in `DIAData::ms1` (`Ms1Data`), so they do not need to follow
@@ -162,8 +165,8 @@ To retrieve all observations of m/z 512.3 (`mz_index` 1_228_745):
 
 ```text
 let (cycles, ints) = observation.get_slice_data(1_228_745);
-// start = slice_starts[1_228_745] = 0
-// stop  = slice_starts[1_228_746] = 2
+// start = slice_starts.get(1_228_745) = 0
+// stop  = slice_starts.get(1_228_746) = 2
 
 cycles = &cycle_indices[0..2] = [40, 41]              // observed in cycles 40 and 41
 ints   = &intensities[0..2]   = [12_450.0, 18_820.0]

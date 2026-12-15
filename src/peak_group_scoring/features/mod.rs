@@ -14,6 +14,7 @@ use crate::peak_group_scoring::feature_set::{FeatureBlockId, FeatureSet};
 use crate::peak_group_scoring::fragment_isotope::FragmentIsotopeFeatures;
 use crate::peak_group_scoring::ion_coverage::IonCoverageFeatures;
 use crate::peak_group_scoring::library_agreement::LibraryAgreementFeatures;
+use crate::peak_group_scoring::mobility::MobilityFeatures;
 use crate::peak_group_scoring::ms1::{Ms1ApexFeatures, Ms1Features};
 use crate::peak_group_scoring::scan_context::ScanContextFeatures;
 use crate::peak_group_scoring::window_share::WindowShareFeatures;
@@ -26,6 +27,12 @@ mod tests;
 pub struct CandidateFeature {
     pub precursor_idx: usize,
     pub rank: usize,
+    /// The observed ion mobility (1/K0) of the candidate, see `DIADataTrait::observed_mobility`. It is not a
+    /// feature: the calibration of the mobility reads it.
+    pub mobility_observed: Option<f32>,
+    /// The observed width of the mobility peak (1/K0) of the candidate at half maximum. It is not a feature: the
+    /// mobility window of the selection reads it.
+    pub mobility_fwhm_observed: Option<f32>,
     pub core: CoreFeatures,
     pub ion_coverage: Option<IonCoverageFeatures>,
     pub library_agreement: Option<LibraryAgreementFeatures>,
@@ -36,6 +43,7 @@ pub struct CandidateFeature {
     pub ms1_apex: Option<Ms1ApexFeatures>,
     pub apex_coincidence: Option<ApexCoincidenceFeatures>,
     pub scan_context: Option<ScanContextFeatures>,
+    pub mobility: Option<MobilityFeatures>,
 }
 
 impl CandidateFeature {
@@ -67,6 +75,7 @@ impl CandidateFeature {
                 self.apex_coincidence.map(|features| features.values())
             }
             FeatureBlockId::ScanContext => self.scan_context.map(|features| features.values()),
+            FeatureBlockId::Mobility => self.mobility.map(|features| features.values()),
         }
     }
 }
@@ -98,11 +107,19 @@ impl CandidateFeatureCollection {
 
         let mut precursor_idxs = Array1::<u64>::zeros(n);
         let mut ranks = Array1::<u64>::zeros(n);
+        let mut mobility_observed = Array1::<f32>::from_elem(n, f32::NAN);
+        let mut mobility_fwhm_observed = Array1::<f32>::from_elem(n, f32::NAN);
         let mut columns: Vec<Array1<f32>> = vec![Array1::<f32>::zeros(n); names.len()];
 
         for (i, feature) in self.features.iter().enumerate() {
             precursor_idxs[i] = feature.precursor_idx as u64;
             ranks[i] = feature.rank as u64;
+            if let Some(mobility) = feature.mobility_observed {
+                mobility_observed[i] = mobility;
+            }
+            if let Some(fwhm) = feature.mobility_fwhm_observed {
+                mobility_fwhm_observed[i] = fwhm;
+            }
             let values = feature.values(self.feature_set).ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "Candidate with precursor_idx {} and rank {} misses a block of the {:?} feature set",
@@ -117,6 +134,11 @@ impl CandidateFeatureCollection {
         let dict = PyDict::new(py);
         dict.set_item("precursor_idx", precursor_idxs.into_pyarray(py))?;
         dict.set_item("rank", ranks.into_pyarray(py))?;
+        dict.set_item("mobility_observed", mobility_observed.into_pyarray(py))?;
+        dict.set_item(
+            "mobility_fwhm_observed",
+            mobility_fwhm_observed.into_pyarray(py),
+        )?;
         for (name, column) in names.iter().zip(columns) {
             dict.set_item(*name, column.into_pyarray(py))?;
         }

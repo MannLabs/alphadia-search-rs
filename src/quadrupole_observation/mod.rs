@@ -2,6 +2,9 @@ use crate::constants::PPM;
 use crate::mz_index::MZIndex;
 use numpy::ndarray::ArrayViewMut1;
 
+mod slice_starts;
+pub use slice_starts::SliceStarts;
+
 #[cfg(test)]
 mod tests;
 
@@ -14,9 +17,8 @@ pub struct QuadrupoleObservation {
     pub isolation_window: [f32; 2],
     pub num_cycles: usize,
 
-    /// Start indices for each mz_index slice. Length = mz_index.len() + 1
-    /// The stop index for slice[i] is slice_starts[i+1]
-    pub slice_starts: Vec<u32>,
+    /// Start of the peaks of each mz_index bin in `cycle_indices` and `intensities`, see `SliceStarts`
+    pub slice_starts: SliceStarts,
 
     /// All cycle indices concatenated from all slices
     pub cycle_indices: Vec<u16>,
@@ -32,8 +34,9 @@ impl QuadrupoleObservation {
         num_cycles: usize,
         mz_index_len: usize,
         total_peaks: usize,
+        num_occupied_bins: usize,
     ) -> Self {
-        let mut slice_starts = Vec::with_capacity(mz_index_len + 1);
+        let mut slice_starts = SliceStarts::with_capacity(mz_index_len + 1, num_occupied_bins);
         slice_starts.push(0); // First slice starts at 0
 
         Self {
@@ -47,13 +50,8 @@ impl QuadrupoleObservation {
 
     /// Get the cycle indices and intensities for a specific mz_index
     pub fn get_slice_data(&self, mz_idx: usize) -> (&[u16], &[f32]) {
-        let start = self.slice_starts[mz_idx] as usize;
-        let stop = self.slice_starts[mz_idx + 1] as usize;
-
-        (
-            &self.cycle_indices[start..stop],
-            &self.intensities[start..stop],
-        )
+        let peaks = self.slice_starts.range(mz_idx);
+        (&self.cycle_indices[peaks.clone()], &self.intensities[peaks])
     }
 
     /// Add peak data for a specific mz_index (used during building)
@@ -82,12 +80,7 @@ impl QuadrupoleObservation {
         let upper_mz = mz + delta_mz;
 
         for mz_idx in mz_index.mz_range_indices(lower_mz, upper_mz) {
-            // Direct slice access using optimized indexing
-            let start = self.slice_starts[mz_idx] as usize;
-            let stop = self.slice_starts[mz_idx + 1] as usize;
-
-            let cycle_indices = &self.cycle_indices[start..stop];
-            let intensities = &self.intensities[start..stop];
+            let (cycle_indices, intensities) = self.get_slice_data(mz_idx);
 
             // First peak at or after the start cycle. A cycle can repeat (several peaks of one spectrum in one m/z
             // bin), and binary_search may return any of the repeats, so take the lower bound.
@@ -123,10 +116,7 @@ impl QuadrupoleObservation {
         let delta_mz = mz * mass_tolerance * 1e-6;
         for mz_idx in mz_index.mz_range_indices(mz - delta_mz, mz + delta_mz) {
             let actual_mz = mz_index.mz[mz_idx];
-            let start = self.slice_starts[mz_idx] as usize;
-            let stop = self.slice_starts[mz_idx + 1] as usize;
-            let cycle_indices = &self.cycle_indices[start..stop];
-            let intensities = &self.intensities[start..stop];
+            let (cycle_indices, intensities) = self.get_slice_data(mz_idx);
             let start_pos =
                 cycle_indices.partition_point(|&cycle| (cycle as usize) < cycle_start_idx);
             for i in start_pos..cycle_indices.len() {
@@ -152,13 +142,12 @@ impl QuadrupoleObservation {
         total_size += std::mem::size_of::<[f32; 2]>(); // isolation_window
         total_size += std::mem::size_of::<usize>(); // num_cycles
 
-        // Vec overheads - only 3 total!
-        total_size += std::mem::size_of::<Vec<u32>>(); // slice_starts
+        total_size += std::mem::size_of::<SliceStarts>(); // slice_starts
         total_size += std::mem::size_of::<Vec<u16>>(); // cycle_indices
         total_size += std::mem::size_of::<Vec<f32>>(); // intensities
 
         // Actual data
-        total_size += self.slice_starts.len() * std::mem::size_of::<u32>();
+        total_size += self.slice_starts.memory_footprint_bytes();
         total_size += self.cycle_indices.len() * std::mem::size_of::<u16>();
         total_size += self.intensities.len() * std::mem::size_of::<f32>();
 
@@ -182,9 +171,8 @@ impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
         mz_index
             .mz_range_indices(mz - delta_mz, mz + delta_mz)
             .filter(|&mz_idx| {
-                let start = self.slice_starts[mz_idx] as usize;
-                let stop = self.slice_starts[mz_idx + 1] as usize;
-                self.cycle_indices[start..stop]
+                self.get_slice_data(mz_idx)
+                    .0
                     .binary_search(&(cycle_idx as u16))
                     .is_ok()
             })
@@ -233,12 +221,7 @@ impl crate::traits::QuadrupoleObservationTrait for QuadrupoleObservation {
         for mz_idx in mz_index.mz_range_indices(lower_mz, upper_mz) {
             let actual_mz = mz_index.mz[mz_idx];
 
-            // Direct slice access using optimized indexing
-            let start = self.slice_starts[mz_idx] as usize;
-            let stop = self.slice_starts[mz_idx + 1] as usize;
-
-            let cycle_indices = &self.cycle_indices[start..stop];
-            let intensities = &self.intensities[start..stop];
+            let (cycle_indices, intensities) = self.get_slice_data(mz_idx);
 
             // First peak at or after the start cycle. A cycle can repeat (several peaks of one spectrum in one m/z
             // bin), and binary_search may return any of the repeats, so take the lower bound.

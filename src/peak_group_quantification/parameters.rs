@@ -21,6 +21,20 @@ pub struct QuantificationParameters {
     /// Whether each isotope-eligible fragment gets one more fragment row for its M+1 peak
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
+
+    /// Mobility window around the observed mobility of a candidate, see `mobility_refinement`. Infinite: the search
+    /// window around the library mobility.
+    #[pyo3(get)]
+    pub mobility_refine_tolerance: f32,
+
+    /// Experimental: background removal of the fragment intensities. 0 none, 1 edge baseline, 2 profile fit,
+    /// 3 and 4 the whole or half fitted offset, 5 to 8 the flank level (mean or median, one or three window widths).
+    #[pyo3(get, set)]
+    pub background: u8,
+
+    /// Experimental: share of the flank background level that is removed.
+    #[pyo3(get, set)]
+    pub background_share: f32,
 }
 
 #[pymethods]
@@ -35,6 +49,9 @@ impl QuantificationParameters {
             // very large number to capture them all by default
             top_k_fragments: 10000,
             fragment_isotopes: true,
+            mobility_refine_tolerance: f32::INFINITY,
+            background: 0,
+            background_share: 1.0,
         }
     }
 
@@ -52,8 +69,18 @@ impl QuantificationParameters {
             self.mobility_tolerance =
                 check_mobility_tolerance(value.extract::<f32>()?).map_err(PyValueError::new_err)?;
         }
+        if let Some(value) = config.get_item("mobility_refine_tolerance")? {
+            self.mobility_refine_tolerance =
+                check_mobility_tolerance(value.extract::<f32>()?).map_err(PyValueError::new_err)?;
+        }
         if let Some(value) = config.get_item("top_k_fragments")? {
             self.top_k_fragments = value.extract::<usize>()?;
+        }
+        if let Some(value) = config.get_item("background")? {
+            self.background = value.extract::<u8>()?;
+        }
+        if let Some(value) = config.get_item("background_share")? {
+            self.background_share = value.extract::<f32>()?;
         }
         if let Some(value) = config.get_item("fragment_isotopes")? {
             self.fragment_isotopes = value.extract::<bool>()?;

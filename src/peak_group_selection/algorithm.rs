@@ -238,9 +238,17 @@ pub(super) fn search_with_admission_generic<T: DIADataTrait + Sync>(
         .into_par_iter()
         .filter(|&index| is_at_stride(index) || identified.contains(&index))
         .map_init(Precursor::default, |precursor, index| {
-            search_precursor(params, dia_data, &kernel, lib, index, &Admission::All, precursor)
-                .into_iter()
-                .map(move |candidate| (index, candidate))
+            search_precursor(
+                params,
+                dia_data,
+                &kernel,
+                lib,
+                index,
+                &Admission::All,
+                precursor,
+            )
+            .into_iter()
+            .map(move |candidate| (index, candidate))
         })
         .flatten_iter()
         .unzip();
@@ -310,7 +318,9 @@ fn search_all_precursors<T: DIADataTrait + Sync>(
         .map_init(Precursor::default, |precursor, index| {
             let found_before = preselected.candidates_of(index);
             if found_before.is_empty() {
-                return search_precursor(params, dia_data, &kernel, lib, index, admission, precursor);
+                return search_precursor(
+                    params, dia_data, &kernel, lib, index, admission, precursor,
+                );
             }
             let fold = fold_of(lib.elution_group_idx(index));
             found_before

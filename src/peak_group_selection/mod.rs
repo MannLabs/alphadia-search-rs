@@ -33,21 +33,21 @@ impl PeakGroupSelection {
         lib: &SpecLibFlat,
         identified_precursor_idx: Option<Vec<usize>>,
     ) -> CandidateCollection {
-        with_dia_data!(dia_data, |data| match (
-            self.params.score_cutoff,
-            identified_precursor_idx
-        ) {
-            (Some(score_cutoff), Some(identified_precursor_idx)) => {
-                algorithm::search_with_admission_generic(
-                    &self.params,
-                    data,
-                    lib,
-                    score_cutoff,
-                    &identified_precursor_idx,
-                )
+        with_dia_data!(
+            dia_data,
+            |data| match (self.params.score_cutoff, identified_precursor_idx) {
+                (Some(score_cutoff), Some(identified_precursor_idx)) => {
+                    algorithm::search_with_admission_generic(
+                        &self.params,
+                        data,
+                        lib,
+                        score_cutoff,
+                        &identified_precursor_idx,
+                    )
+                }
+                _ => algorithm::search_generic(&self.params, data, lib),
             }
-            _ => algorithm::search_generic(&self.params, data, lib),
-        })
+        )
     }
 }
 

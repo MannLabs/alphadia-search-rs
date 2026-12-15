@@ -1,6 +1,5 @@
 use super::algorithm::{
-    add_rt_log_prior, candidate_cycle_limits, find_local_maxima, selection_evidence,
-    separate_peaks,
+    add_rt_log_prior, candidate_cycle_limits, find_local_maxima, selection_evidence, separate_peaks,
 };
 use super::parameters::SelectionParameters;
 use numpy::ndarray::{arr1, Array2};

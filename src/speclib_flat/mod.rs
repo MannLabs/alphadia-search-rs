@@ -1408,7 +1408,7 @@ impl SpecLibFlat {
 
     /// The elution group of precursor `index` of this view.
     pub fn elution_group_idx(&self, index: usize) -> usize {
-        self.data.precursor_elution_group_idx[self.rows[index] as usize]
+        self.data.precursor_elution_group_idx[self.rows[index] as usize] as usize
     }
 
     /// The precursor with `precursor_idx` and the fragments that `selected_fragments` chooses.

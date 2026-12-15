@@ -1,8 +1,9 @@
 use super::algorithm::{
-    add_rt_log_prior, candidate_cycle_limits, find_local_maxima, separate_peaks,
+    add_rt_log_prior, candidate_cycle_limits, find_local_maxima, selection_evidence,
+    separate_peaks,
 };
 use super::parameters::SelectionParameters;
-use numpy::ndarray::arr1;
+use numpy::ndarray::{arr1, Array2};
 use pyo3::types::{PyDict, PyDictMethods};
 use pyo3::Python;
 
@@ -315,4 +316,78 @@ fn test_min_prominence_default_and_update() {
         // Then: the parameter has the new value
         assert_eq!(params.min_prominence, 0.0);
     });
+}
+
+#[test]
+fn test_selection_evidence_reads_the_traces_around_the_apex() {
+    // given: 4 fragments over 40 cycles; three have signal in the apex cycle 30, one of them also next to it, and
+    // the fourth has signal far from the apex only. The cycles 20 to 39 are around the apex, and the flank cycles
+    // (at least FLANK_MIN_DISTANCE from the apex) of every fragment have no signal.
+    let mut fragment_xics = Array2::<f32>::zeros((4, 40));
+    fragment_xics[[0, 30]] = 10.0;
+    fragment_xics[[1, 30]] = 10.0;
+    fragment_xics[[1, 31]] = 5.0;
+    fragment_xics[[2, 30]] = 10.0;
+    fragment_xics[[3, 5]] = 10.0;
+    let library_intensities = [4.0f32, 3.0, 2.0, 1.0];
+
+    // when
+    let evidence = selection_evidence(&fragment_xics, 30, &library_intensities, 2.5);
+
+    // then: cycle 5 is outside the HALF_WIDTH cycles on each side of the apex and the signal next to the apex is
+    // not in the flank, so every fragment has the chance rate of the pseudo hits alone over the 15 flank cycles
+    let apex_coincidence = evidence.apex_coincidence;
+    let chance_rate = 0.5 / 16.0;
+    assert_eq!(evidence.abs_delta_rt, 2.5);
+    assert!((apex_coincidence.flank_hit_rate - chance_rate).abs() < 1e-6);
+    // the fragments at the apex hold 0.9 of the library intensity, the chance rates predict chance_rate of it
+    assert!((apex_coincidence.apex_lib_excess - (0.9 - chance_rate)).abs() < 1e-6);
+    // three of four fragments at the apex are very unlikely at this chance rate
+    assert!(apex_coincidence.apex_coincidence > 2.0);
+}
+
+#[test]
+fn test_selection_evidence_at_the_first_cycle_is_finite() {
+    // given: an apex in the first cycle of the traces
+    let mut fragment_xics = Array2::<f32>::zeros((2, 15));
+    fragment_xics[[0, 0]] = 1.0;
+
+    // when
+    let evidence = selection_evidence(&fragment_xics, 0, &[1.0, 1.0], 0.0);
+
+    // then: the cycles 0 to 10 are around the apex, of which 3 to 10 are flank cycles without signal, and the
+    // fragment at the apex holds half of the library intensity
+    assert!(evidence.values().iter().all(|value| value.is_finite()));
+    let chance_rate = 0.5 / 9.0;
+    assert!((evidence.apex_coincidence.apex_lib_excess - (0.5 - chance_rate)).abs() < 1e-6);
+}
+
+#[test]
+fn test_search_with_too_few_identified_precursors_keeps_the_candidates_above_the_score_cutoff() {
+    use super::algorithm::{search_generic, search_with_admission_generic};
+    use crate::peak_group_scoring::tests::feature_sets::{dia_data, library};
+
+    // Given: a library that is too small for an admission rule, and a cutoff just below the best score
+    let (dia_data, library) = (dia_data(), library());
+    let all = search_generic(&SelectionParameters::new(), &dia_data, &library);
+    let best = all
+        .iter()
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+        .unwrap();
+    let mut params = SelectionParameters::new();
+    let score_cutoff = best.score - 1e-3 * best.score.abs().max(1.0);
+    params.score_cutoff = Some(score_cutoff);
+
+    // When: the search gets identified precursors
+    let admitted = search_with_admission_generic(
+        &params,
+        &dia_data,
+        &library,
+        score_cutoff,
+        &[best.precursor_idx],
+    );
+
+    // Then: the candidates above the cutoff are kept, as without identified precursors
+    let keys: Vec<(usize, usize)> = admitted.iter().map(|c| (c.precursor_idx, c.rank)).collect();
+    assert_eq!(keys, vec![(best.precursor_idx, best.rank)]);
 }

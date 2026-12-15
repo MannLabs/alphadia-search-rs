@@ -6,6 +6,7 @@ pub mod any_dia_data;
 pub mod benchmark;
 pub mod calibration;
 pub mod candidate;
+pub mod candidate_admission;
 pub mod constants;
 pub mod convolution;
 mod dense_xic_observation;

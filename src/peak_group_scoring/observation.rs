@@ -16,6 +16,7 @@ use crate::isolation::{
 };
 use crate::isotope::{isotope_mz, MMINUS1, MONOISOTOPIC, MPLUS1};
 use crate::mz_index::MZIndex;
+use crate::packed_observation::{add_peak_with_mz, PackedObservation};
 use crate::peak_group_scoring::apex_coincidence::{cycle_range, fwhm_cycles, half_width};
 use crate::peak_group_scoring::detection::shadow::shadow_mz;
 use crate::peak_group_scoring::detection::window;
@@ -27,7 +28,6 @@ use crate::peak_group_scoring::ms1::{isotope_trace_mz, ISOTOPES_BELOW};
 use crate::peak_group_scoring::utils::calculate_correlation_safe;
 use crate::peak_group_scoring::ScoringParameters;
 use crate::precursor::{Precursor, PrecursorIsotopes};
-use crate::quadrupole_observation::{add_peak_with_mz, QuadrupoleObservation};
 use crate::rt_index::RTIndex;
 use crate::tims_dia_data::{TimsDIAData, TimsQuadrupoleObservation};
 use crate::traits::{
@@ -682,7 +682,7 @@ pub enum Ms1Source<'a> {
 
 /// The MS1 peaks of one candidate's slice.
 enum Ms1Peaks<'a> {
-    Spectra(&'a QuadrupoleObservation),
+    Spectra(&'a PackedObservation),
     Tims(&'a TimsQuadrupoleObservation, Vec<bool>),
 }
 

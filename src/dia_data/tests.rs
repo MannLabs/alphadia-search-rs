@@ -49,7 +49,7 @@ fn test_build_assigns_spectrum_i_to_scan_i_mod_cycle_len_and_cycle_i_div_cycle_l
     let bin = MZIndex::global().find_closest_index(510.0);
     let (cycles, intensities) = dia_data.quadrupole_observations[1].get_slice_data(bin);
     assert_eq!(cycles, [0, 1]);
-    assert_eq!(intensities, [2000.0, 5000.0]);
+    assert_eq!(intensities, qs(&[2000.0, 5000.0]));
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn test_build_sorts_the_peaks_of_a_bin_by_cycle() {
     let bin = MZIndex::global().find_closest_index(520.0);
     let (cycles, intensities) = dia_data.quadrupole_observations[0].get_slice_data(bin);
     assert_eq!(cycles, [0, 1, 2]);
-    assert_eq!(intensities, [1000.0, 2000.0, 3000.0]);
+    assert_eq!(intensities, qs(&[1000.0, 2000.0, 3000.0]));
 }
 
 #[test]
@@ -101,9 +101,7 @@ fn test_build_is_deterministic() {
         .iter()
         .zip(&second.quadrupole_observations)
     {
-        assert_eq!(a.slice_starts, b.slice_starts);
-        assert_eq!(a.cycle_indices, b.cycle_indices);
-        assert_eq!(a.intensities, b.intensities);
+        assert_eq!(a, b);
     }
 }
 
@@ -255,8 +253,8 @@ fn test_ms1_scans_become_ms1_data_on_their_own_time_axis() {
         2,
         |cycle, intensity, _| m1[cycle] += intensity,
     );
-    assert_eq!(m0.to_vec(), vec![100.0, 200.0]);
-    assert_eq!(m1.to_vec(), vec![60.0, 120.0]);
+    assert_eq!(m0.to_vec(), qs(&[100.0, 200.0]));
+    assert_eq!(m1.to_vec(), qs(&[60.0, 120.0]));
 }
 
 #[test]
@@ -313,7 +311,7 @@ fn test_from_cycle_keeps_ms1_scans_off_the_ms2_cycle() {
         dia_data.rt_values.to_vec(),
         vec![1.0, 2.0, 4.0, 5.0, 7.0, 8.0]
     );
-    assert_eq!(xic(&dia_data, 1, 2), vec![2.0, 7.0]);
+    assert_eq!(xic(&dia_data, 1, 2), qs(&[2.0, 7.0]));
     assert_eq!(
         dia_data.observation_positions,
         vec![0.0, 1.0 / 3.0, 2.0 / 3.0]
@@ -392,7 +390,7 @@ fn test_from_cycle_drops_padding_and_ends_the_rt_index_at_the_trailing_padding()
     assert_eq!(dia_data.num_observations(), 2);
     assert_eq!(dia_data.mz_range(), (400.0, 625.0));
     assert_eq!(dia_data.rt_values.to_vec(), vec![2.0, 3.0, 5.0, 6.0]);
-    assert_eq!(xic(&dia_data, 0, 2), vec![2.0, 5.0]);
+    assert_eq!(xic(&dia_data, 0, 2), qs(&[2.0, 5.0]));
     // the last cycle ends at the trailing padding spectrum 8, so the MS1 scan 9 is never read
     assert_eq!(dia_data.rt_index.rt.to_vec(), vec![2.0, 5.0]);
     assert_eq!(dia_data.rt_index.cycle_start_rt(2), 8.0);
@@ -430,9 +428,9 @@ fn test_from_cycle_makes_one_observation_per_window_of_several_cycles_per_patter
     // Then: W0 is one observation with a spectrum in every cycle; W1 and W2 in every other cycle
     assert_eq!(dia_data.num_observations(), 3);
     assert_eq!(dia_data.num_cycles(), 4);
-    assert_eq!(xic(&dia_data, 0, 4), vec![0.0, 3.0, 4.0, 7.0]);
-    assert_eq!(xic(&dia_data, 1, 4), vec![1.0, 0.0, 5.0, 0.0]);
-    assert_eq!(xic(&dia_data, 2, 4), vec![0.0, 2.0, 0.0, 6.0]);
+    assert_eq!(xic(&dia_data, 0, 4), qs(&[0.0, 3.0, 4.0, 7.0]));
+    assert_eq!(xic(&dia_data, 1, 4), qs(&[1.0, 0.0, 5.0, 0.0]));
+    assert_eq!(xic(&dia_data, 2, 4), qs(&[0.0, 2.0, 0.0, 6.0]));
     assert_eq!(dia_data.observation_positions, vec![0.0, 0.5, 0.0]);
     assert_eq!(dia_data.rt_index.rt.to_vec(), vec![0.0, 2.0, 4.0, 6.0]);
 }
@@ -447,7 +445,10 @@ fn test_two_spectra_of_one_window_in_one_cycle_add_up() {
     let dia_data = DIAData::from_cycle(&fixture.run(), &fixture.cycle_idx).unwrap();
 
     // Then
-    assert_eq!(xic(&dia_data, 0, 2), vec![0.0 + 2.0, 4.0 + 6.0]);
+    assert_eq!(
+        xic(&dia_data, 0, 2),
+        vec![qs(&[0.0])[0] + qs(&[2.0])[0], qs(&[4.0])[0] + qs(&[6.0])[0]]
+    );
 }
 
 #[test]
@@ -509,22 +510,11 @@ fn test_select_observations_ignores_the_mobility_filter_without_a_mobility_dimen
     }
 }
 
-#[test]
-fn test_observation_allocates_the_slice_index_exactly() {
-    // Given: peaks in three bins, two of them in one bin, sorted by bin
-    let mz_index = MZIndex::global();
-    let bins = [510.0, 520.0, 530.0].map(|mz| mz_index.find_closest_index(mz));
-    let peaks = [
-        (bins[0], 0, 1.0),
-        (bins[0], 1, 2.0),
-        (bins[1], 0, 3.0),
-        (bins[2], 2, 4.0),
-    ];
-
-    // When: the observation is built
-    let observation = observation([500.0, 550.0], 3, &peaks);
-
-    // Then: the index is allocated for exactly the three bins with peaks
-    assert!(observation.slice_starts.is_allocated_exactly());
-    assert_eq!(observation.get_slice_data(bins[0]).0, &[0, 1]);
+/// The intensities as the packed store keeps them.
+fn qs(intensities: &[f32]) -> Vec<f32> {
+    use crate::packed_observation::{decode_intensity, encode_intensity};
+    intensities
+        .iter()
+        .map(|&i| decode_intensity(encode_intensity(i)))
+        .collect()
 }

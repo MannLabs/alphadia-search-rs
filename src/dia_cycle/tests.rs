@@ -2,8 +2,8 @@ use super::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-/// One sweep of `n` windows of `width` from `lower`, overlapping by `overlap`.
-fn sweep(lower: f32, width: f32, n: usize, overlap: f32) -> Vec<[f32; 2]> {
+/// `n` ascending windows of `width` from `lower`, overlapping by `overlap`.
+fn ascending_windows(lower: f32, width: f32, n: usize, overlap: f32) -> Vec<[f32; 2]> {
     (0..n)
         .map(|i| {
             let lo = lower + i as f32 * width;
@@ -12,12 +12,12 @@ fn sweep(lower: f32, width: f32, n: usize, overlap: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// `num_schemes` sweeps of 100 windows of 10 m/z, each shifted by 10 / num_schemes m/z.
-fn schemes(num_schemes: usize, overlap: f32) -> Vec<[f32; 2]> {
-    (0..num_schemes)
+/// `num_cycles` cycles of 100 windows of 10 m/z, each shifted by 10 / num_cycles m/z.
+fn offset_cycles(num_cycles: usize, overlap: f32) -> Vec<[f32; 2]> {
+    (0..num_cycles)
         .flat_map(|s| {
-            sweep(
-                400.0 + s as f32 * 10.0 / num_schemes as f32,
+            ascending_windows(
+                400.0 + s as f32 * 10.0 / num_cycles as f32,
                 10.0,
                 100,
                 overlap,
@@ -26,12 +26,12 @@ fn schemes(num_schemes: usize, overlap: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn repeat(pattern: &[[f32; 2]], num: usize) -> Vec<[f32; 2]> {
-    pattern
+fn repeat(sequence: &[[f32; 2]], num: usize) -> Vec<[f32; 2]> {
+    sequence
         .iter()
         .copied()
         .cycle()
-        .take(pattern.len() * num)
+        .take(sequence.len() * num)
         .collect()
 }
 
@@ -70,14 +70,16 @@ fn test_standard_dia_with_constant_padding_before() {
     // given: the cases of the Python cycle detection, constant padding (0) before a repeating cycle
     for (start, len, num_cycles) in [(0, 5, 10), (3, 5, 4), (17, 7, 12), (99, 9, 49), (50, 6, 30)] {
         let mut windows = vec![[0.0, 0.0]; start];
-        windows.extend(repeat(&sweep(400.0, 25.0, len, 0.0), num_cycles));
+        windows.extend(repeat(
+            &ascending_windows(400.0, 25.0, len, 0.0),
+            num_cycles,
+        ));
 
         // when
         let cycle = detect(&windows).unwrap();
 
         // then
-        assert_eq!(cycle.pattern_len, len);
-        assert_eq!(cycle.cycles_per_pattern, 1);
+        assert_eq!(cycle.segments[0].cycle_len, len as f32);
         assert_eq!(cycle.start, start);
         assert_eq!(cycle.stop, windows.len());
         assert_eq!(cycle.num_cycles(), num_cycles);
@@ -102,17 +104,16 @@ fn test_a_signature_without_repeat_is_an_error() {
 }
 
 #[test]
-fn test_four_alternating_schemes_are_one_pattern_of_four_cycles() {
+fn test_four_cycles_of_offset_windows_are_four_cycles() {
     for overlap in [0.0, 1.0] {
         // given
-        let windows = repeat(&schemes(4, overlap), 20);
+        let windows = repeat(&offset_cycles(4, overlap), 20);
 
         // when
         let cycle = detect(&windows).unwrap();
 
         // then
-        assert_eq!(cycle.pattern_len, 400);
-        assert_eq!(cycle.cycles_per_pattern, 4);
+        assert_eq!(cycle.segments[0].cycle_len, 100.0);
         assert_eq!(cycle.num_cycles(), 80);
         assert_eq!(
             boundaries(&cycle),
@@ -122,24 +123,23 @@ fn test_four_alternating_schemes_are_one_pattern_of_four_cycles() {
 }
 
 #[test]
-fn test_a_priority_window_twice_per_sweep_does_not_start_a_cycle() {
-    // given: a priority window in the middle of the m/z range and one below it, each inserted twice per sweep
+fn test_a_priority_window_twice_per_cycle_does_not_start_a_cycle() {
+    // given: a priority window in the middle of the m/z range and one below it, each inserted twice per cycle
     for priority in [[650.0, 652.0], [380.0, 382.0]] {
-        let mut pattern = vec![];
+        let mut sequence = vec![];
         for s in 0..4 {
-            let mut one_sweep = sweep(400.0 + s as f32 * 2.5, 10.0, 100, 1.0);
-            one_sweep.insert(70, priority);
-            one_sweep.insert(20, priority);
-            pattern.extend(one_sweep);
+            let mut one_cycle = ascending_windows(400.0 + s as f32 * 2.5, 10.0, 100, 1.0);
+            one_cycle.insert(70, priority);
+            one_cycle.insert(20, priority);
+            sequence.extend(one_cycle);
         }
-        let windows = repeat(&pattern, 10);
+        let windows = repeat(&sequence, 10);
 
         // when
         let cycle = detect(&windows).unwrap();
 
         // then
-        assert_eq!(cycle.pattern_len, 408);
-        assert_eq!(cycle.cycles_per_pattern, 4);
+        assert_eq!(cycle.segments[0].cycle_len, 102.0);
         assert_eq!(
             boundaries(&cycle),
             (0..40).map(|c| c * 102).collect::<Vec<_>>()
@@ -148,28 +148,27 @@ fn test_a_priority_window_twice_per_sweep_does_not_start_a_cycle() {
 }
 
 #[test]
-fn test_padding_before_and_after_and_a_start_mid_sweep_are_dropped() {
-    // given: constant and random padding, then the method starting mid-sweep, then random padding
+fn test_padding_before_and_after_and_a_start_mid_cycle_are_dropped() {
+    // given: constant and random padding, then the method starting mid-cycle, then random padding
     let mut rng = StdRng::seed_from_u64(1);
-    let pattern = schemes(4, 1.0);
+    let sequence = offset_cycles(4, 1.0);
     let mut windows = vec![[0.0, 0.0]; 300];
     windows.extend(random_windows(&mut rng, 1500));
     let method_start = windows.len();
-    windows.extend(repeat(&pattern, 30).into_iter().skip(163));
+    windows.extend(repeat(&sequence, 30).into_iter().skip(163));
     let method_stop = windows.len();
     windows.extend(random_windows(&mut rng, 300));
 
     // when
     let cycle = detect(&windows).unwrap();
 
-    // then: the incomplete sweep at the start (37 spectra) is padding
-    assert_eq!(cycle.pattern_len, 400);
-    assert_eq!(cycle.cycles_per_pattern, 4);
+    // then: the incomplete cycle at the start (37 spectra) is padding
+    assert_eq!(cycle.segments[0].cycle_len, 100.0);
     assert_eq!(cycle.start, method_start + 37);
     assert_eq!(cycle.stop, method_stop);
     assert!(cycle.cycle_idx[..cycle.start].iter().all(Option::is_none));
     assert!(cycle.cycle_idx[cycle.stop..].iter().all(Option::is_none));
-    // 120 sweeps minus the incomplete first one
+    // 120 cycles minus the incomplete first one
     assert_eq!(cycle.num_cycles(), 118);
     let expected: Vec<usize> = (0..118).map(|c| cycle.start + c * 100).collect();
     assert_eq!(boundaries(&cycle), expected);
@@ -178,9 +177,9 @@ fn test_padding_before_and_after_and_a_start_mid_sweep_are_dropped() {
 #[test]
 fn test_the_incomplete_last_cycle_is_kept() {
     // given
-    let pattern = sweep(400.0, 25.0, 10, 0.0);
-    let mut windows = repeat(&pattern, 5);
-    windows.extend_from_slice(&pattern[..4]);
+    let sequence = ascending_windows(400.0, 25.0, 10, 0.0);
+    let mut windows = repeat(&sequence, 5);
+    windows.extend_from_slice(&sequence[..4]);
 
     // when
     let cycle = detect(&windows).unwrap();
@@ -192,13 +191,13 @@ fn test_the_incomplete_last_cycle_is_kept() {
 }
 
 #[test]
-fn test_an_interruption_in_the_middle_gives_two_segments_of_one_scheme() {
-    // given: 30 sweeps, 7 other spectra, 10 sweeps
+fn test_an_interruption_in_the_middle_gives_two_segments_with_the_same_windows() {
+    // given: 30 cycles, 7 other spectra, 10 cycles
     let mut rng = StdRng::seed_from_u64(1);
-    let pattern = sweep(400.0, 25.0, 10, 0.0);
-    let mut windows = repeat(&pattern, 30);
+    let sequence = ascending_windows(400.0, 25.0, 10, 0.0);
+    let mut windows = repeat(&sequence, 30);
     windows.extend(random_windows(&mut rng, 7));
-    windows.extend(repeat(&pattern, 10));
+    windows.extend(repeat(&sequence, 10));
 
     // when
     let cycle = detect(&windows).unwrap();
@@ -215,7 +214,7 @@ fn test_an_interruption_in_the_middle_gives_two_segments_of_one_scheme() {
 fn test_scheduled_windows_are_an_error() {
     // given: the windows move by 1 m/z every 2 cycles
     let windows: Vec<[f32; 2]> = (0..50)
-        .flat_map(|block| repeat(&sweep(400.0 + block as f32, 10.0, 31, 0.0), 2))
+        .flat_map(|block| repeat(&ascending_windows(400.0 + block as f32, 10.0, 31, 0.0), 2))
         .collect();
 
     // when / then
@@ -224,40 +223,39 @@ fn test_scheduled_windows_are_an_error() {
 
 #[test]
 fn test_four_time_segments_have_one_cycle_axis() {
-    // given: four schemes one after the other over the gradient, each starting mid-sweep after the scheme before,
+    // given: four window sets one after the other over the gradient, each starting mid-cycle after the set before,
     // with 15 to 40 cycles and 8 to 30 windows
-    let schemes = [
-        (sweep(400.0, 25.0, 8, 0.0), 40),
-        (sweep(400.0, 10.0, 20, 1.0), 15),
-        (sweep(380.0, 20.0, 30, 0.0), 25),
-        (sweep(400.0, 12.5, 16, 0.5), 30),
+    let window_sets = [
+        (ascending_windows(400.0, 25.0, 8, 0.0), 40),
+        (ascending_windows(400.0, 10.0, 20, 1.0), 15),
+        (ascending_windows(380.0, 20.0, 30, 0.0), 25),
+        (ascending_windows(400.0, 12.5, 16, 0.5), 30),
     ];
     let mut windows = Vec::new();
     let mut expected_starts = Vec::new();
-    for (i, (pattern, num)) in schemes.iter().enumerate() {
+    for (i, (sequence, num)) in window_sets.iter().enumerate() {
         if i > 0 {
-            // the last sweep of the scheme before is cut short
+            // the last cycle of the set before is cut short
             windows.truncate(windows.len() - 3);
         }
         expected_starts.push(windows.len());
-        windows.extend(repeat(pattern, *num));
+        windows.extend(repeat(sequence, *num));
     }
 
     // when
     let cycle = detect(&windows).unwrap();
 
-    // then: one segment per scheme, the cycles numbered across them
+    // then: one segment per window set, the cycles numbered across them
     assert_eq!(cycle.segments.len(), 4);
     let starts: Vec<usize> = cycle.segments.iter().map(|s| s.start).collect();
     assert_eq!(starts, expected_starts);
-    let pattern_lens: Vec<usize> = cycle.segments.iter().map(|s| s.pattern_len).collect();
-    assert_eq!(pattern_lens, vec![8, 20, 30, 16]);
+    let cycle_lens: Vec<f32> = cycle.segments.iter().map(|s| s.cycle_len).collect();
+    assert_eq!(cycle_lens, vec![8.0, 20.0, 30.0, 16.0]);
     let num_cycles: Vec<usize> = cycle.segments.iter().map(|s| s.num_cycles).collect();
     assert_eq!(num_cycles, vec![40, 15, 25, 30]);
     let first_cycles: Vec<usize> = cycle.segments.iter().map(|s| s.first_cycle).collect();
     assert_eq!(first_cycles, vec![0, 40, 55, 80]);
     assert_eq!(cycle.num_cycles(), 110);
-    assert_eq!((cycle.pattern_len, cycle.cycles_per_pattern), (8, 1));
     let mut previous = None;
     for c in cycle.cycle_idx.iter().flatten() {
         assert!(
@@ -269,10 +267,10 @@ fn test_four_time_segments_have_one_cycle_axis() {
 }
 
 #[test]
-fn test_a_scheme_change_gives_two_segments() {
-    // given: the method changes from a sweep of 5 windows to a sweep of 8 windows in the second quarter
-    let mut windows = repeat(&sweep(300.0, 10.0, 5, 0.0), 20);
-    windows.extend(repeat(&sweep(400.0, 25.0, 8, 0.0), 40));
+fn test_a_change_of_the_windows_gives_two_segments() {
+    // given: the method changes from cycles of 5 windows to cycles of 8 windows in the second quarter
+    let mut windows = repeat(&ascending_windows(300.0, 10.0, 5, 0.0), 20);
+    windows.extend(repeat(&ascending_windows(400.0, 25.0, 8, 0.0), 40));
 
     // when
     let cycle = detect(&windows).unwrap();
@@ -285,9 +283,9 @@ fn test_a_scheme_change_gives_two_segments() {
 
 #[test]
 fn test_padding_that_repeats_fewer_than_four_times_is_an_error() {
-    // given: three sweeps of 5 windows before 40 sweeps of 8 windows
-    let mut windows = repeat(&sweep(300.0, 10.0, 5, 0.0), 3);
-    windows.extend(repeat(&sweep(400.0, 25.0, 8, 0.0), 40));
+    // given: three cycles of 5 windows before 40 cycles of 8 windows
+    let mut windows = repeat(&ascending_windows(300.0, 10.0, 5, 0.0), 3);
+    windows.extend(repeat(&ascending_windows(400.0, 25.0, 8, 0.0), 40));
 
     // when
     let error = detect(&windows).unwrap_err();
@@ -304,8 +302,8 @@ fn test_lengths_must_agree() {
 
 #[test]
 fn test_detection_is_fast_on_a_whole_run() {
-    // given: 4 schemes with overlaps over 1,546 passes, as the simulated run
-    let windows = repeat(&schemes(4, 1.0), 1546 / 4);
+    // given: 4 cycles of offset windows with overlaps, 1,546 cycles, as the simulated run
+    let windows = repeat(&offset_cycles(4, 1.0), 1546 / 4);
 
     // when
     let time = std::time::Instant::now();
@@ -317,44 +315,42 @@ fn test_detection_is_fast_on_a_whole_run() {
 }
 
 #[test]
-fn test_half_sweeps_that_each_cover_part_of_the_range_are_one_cycle() {
-    // given: 300 windows of 2 m/z that tile 380 to 980, measured as two rising half-sweeps of alternating windows,
+fn test_two_interleaved_halves_of_the_windows_are_one_cycle() {
+    // given: 300 windows of 2 m/z that tile 380 to 980, measured as two rising halves of alternating windows,
     // as on an Orbitrap Astral method
-    let tiles = sweep(380.0, 2.0, 300, 0.0);
-    let pattern: Vec<[f32; 2]> = tiles
+    let tiles = ascending_windows(380.0, 2.0, 300, 0.0);
+    let sequence: Vec<[f32; 2]> = tiles
         .iter()
         .step_by(2)
         .chain(tiles.iter().skip(1).step_by(2))
         .copied()
         .collect();
-    let windows = repeat(&pattern, 10);
+    let windows = repeat(&sequence, 10);
 
     // when
     let cycle = detect(&windows).unwrap();
 
-    // then: a cycle is the whole pattern, so every window is measured once per cycle
-    assert_eq!(cycle.pattern_len, 300);
-    assert_eq!(cycle.cycles_per_pattern, 1);
+    // then: a cycle holds both halves, so every window is measured once per cycle
+    assert_eq!(cycle.segments[0].cycle_len, 300.0);
     assert_eq!(cycle.start, 0);
     assert_eq!(cycle.num_cycles(), 10);
 }
 
 #[test]
-fn test_partial_sweeps_are_merged_until_they_cover_the_range() {
-    // given: a full sweep, then the upper and the lower half of the range as two sweeps, then a full sweep
-    let full = sweep(400.0, 10.0, 60, 0.0);
-    let mut pattern = full.clone();
-    pattern.extend(sweep(700.0, 10.0, 30, 0.0));
-    pattern.extend(sweep(400.0, 10.0, 30, 0.0));
-    pattern.extend(sweep(400.5, 10.0, 60, 0.0));
-    let windows = repeat(&pattern, 8);
+fn test_a_cycle_lasts_until_its_windows_cover_the_range() {
+    // given: all windows, then the upper and the lower half of the range in two ascending runs, then all windows
+    let full = ascending_windows(400.0, 10.0, 60, 0.0);
+    let mut sequence = full.clone();
+    sequence.extend(ascending_windows(700.0, 10.0, 30, 0.0));
+    sequence.extend(ascending_windows(400.0, 10.0, 30, 0.0));
+    sequence.extend(ascending_windows(400.5, 10.0, 60, 0.0));
+    let windows = repeat(&sequence, 8);
 
     // when
     let cycle = detect(&windows).unwrap();
 
-    // then: three cycles per pattern, the half sweeps one cycle
-    assert_eq!(cycle.pattern_len, 180);
-    assert_eq!(cycle.cycles_per_pattern, 3);
+    // then: three cycles per repeat, the two halves one cycle
+    assert_eq!(cycle.segments[0].cycle_len, 60.0);
     assert_eq!(&boundaries(&cycle)[..4], &[0, 60, 120, 180]);
 }
 

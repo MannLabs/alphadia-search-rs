@@ -30,13 +30,9 @@ pub struct DIAData {
     /// position of each quadrupole observation within its DIA cycle: the offset of its first spectrum in its cycle
     /// over the number of MS2 spectra of that cycle
     pub observation_positions: Vec<f32>,
-    /// retention time of each regular MS2 spectrum in seconds, in acquisition order, [n_regular_ms2]
+    /// retention time of each MS2 spectrum of a cycle in seconds, in acquisition order, [n_cycle_ms2]
     pub rt_values: Array1<f32>,
-    /// number of MS2 spectra in one repeat of the acquisition pattern of the time segment with the most cycles
-    pub pattern_len: usize,
-    /// number of cycles in one repeat of the acquisition pattern of the time segment with the most cycles
-    pub cycles_per_pattern: usize,
-    /// number of time segments of the run, each with its own acquisition scheme
+    /// number of segments of the run (see `crate::dia_cycle`)
     pub num_segments: usize,
     /// the cycles of the segments in which each quadrupole observation has spectra, as ascending ranges; empty if
     /// the run has one segment, so that every observation is acquired in every cycle
@@ -98,8 +94,6 @@ impl DIAData {
             quadrupole_observations: Vec::new(),
             observation_positions: Vec::new(),
             rt_values: Array1::zeros((0,)),
-            pattern_len: 0,
-            cycles_per_pattern: 0,
             num_segments: 0,
             acquired_cycles: Vec::new(),
             ms1: None,
@@ -109,8 +103,8 @@ impl DIAData {
     /// Builds the DIA data from the columns of the alpharaw `spectrum_df` and `peak_df` of a whole run, MS1 and
     /// MS2 spectra mixed, padding included.
     ///
-    /// The DIA cycle is detected from the isolation windows of the MS2 spectra (`detect_dia_cycle`); MS2 spectra
-    /// outside its regular region are dropped. MS1 spectra have the isolation window [-1, -1] and become `Ms1Data`.
+    /// The cycles and segments are detected from the isolation windows of the MS2 spectra (`detect_dia_cycle`); MS2
+    /// spectra outside the segments are dropped. MS1 spectra have the isolation window [-1, -1] and become `Ms1Data`.
     ///
     /// `spectra` holds `rt` in minutes, `isolation_lower_mz` and `isolation_upper_mz` as float32 and
     /// `peak_start_idx` and `peak_stop_idx` as int64. `peaks` holds `mz` and `intensity` as float32. Other keys are
@@ -220,19 +214,16 @@ impl DIAData {
         self.rt_index.delta_t()
     }
 
-    /// Number of MS2 spectra in one repeat of the acquisition pattern of the time segment with the most cycles.
+    /// Mean number of MS2 spectra of a cycle, 0 without cycles.
     #[getter]
-    pub fn pattern_len(&self) -> usize {
-        self.pattern_len
+    pub fn cycle_len(&self) -> f32 {
+        match self.rt_index.len() {
+            0 => 0.0,
+            num_cycles => self.rt_values.len() as f32 / num_cycles as f32,
+        }
     }
 
-    /// Number of DIA cycles in one repeat of the acquisition pattern of the time segment with the most cycles.
-    #[getter]
-    pub fn cycles_per_pattern(&self) -> usize {
-        self.cycles_per_pattern
-    }
-
-    /// Number of time segments of the run, each with its own acquisition scheme.
+    /// Number of segments of the run: time ranges in which the sequence of isolation windows repeats exactly.
     #[getter]
     pub fn num_segments(&self) -> usize {
         self.num_segments
@@ -277,8 +268,6 @@ impl DIAData {
             .collect();
         let cycle = detect_dia_cycle(&lower, &upper)?;
         let mut dia_data = Self::from_cycle(run, &cycle.cycle_idx)?;
-        dia_data.pattern_len = cycle.pattern_len;
-        dia_data.cycles_per_pattern = cycle.cycles_per_pattern;
         dia_data.num_segments = cycle.segments.len();
         if cycle.segments.len() > 1 {
             dia_data.acquired_cycles = dia_data
@@ -308,8 +297,7 @@ impl DIAData {
     /// the RT of the first padding MS2 spectrum after the cycles, so that the MS1 scans of the trailing padding are
     /// never read.
     ///
-    /// `pattern_len` is set to the number of MS2 spectra of cycle 0, `cycles_per_pattern` and `num_segments` to 1;
-    /// `from_run` sets the detected values.
+    /// `num_segments` is set to 1; `from_run` sets the detected value.
     ///
     /// Returns `Err` if the input does not agree (see `RunSpectra`), if the cycle indices are not ascending from 0
     /// without gaps, or if there are more cycles than an observation can index (u16).
@@ -324,14 +312,14 @@ impl DIAData {
                 ms2_spectra.len()
             ));
         }
-        // the regular MS2 spectra and their cycles, in acquisition order
-        let regular: Vec<(usize, u32)> = ms2_spectra
+        // the MS2 spectra of the cycles and their cycles, in acquisition order
+        let cycle_spectra: Vec<(usize, u32)> = ms2_spectra
             .iter()
             .zip(cycle_idx)
             .filter_map(|(&spectrum, &cycle)| Some((spectrum, cycle?)))
             .collect();
         let mut expected = 0;
-        for &(spectrum, cycle) in &regular {
+        for &(spectrum, cycle) in &cycle_spectra {
             if cycle != expected && cycle + 1 != expected {
                 return Err(format!(
                     "the cycle indices must ascend from 0 without gaps, but spectrum {spectrum} has cycle {cycle} \
@@ -352,10 +340,10 @@ impl DIAData {
         // one observation per distinct isolation window, in order of first appearance
         let mut windows: Vec<[f32; 2]> = Vec::new();
         let mut window_spectra: Vec<Vec<(usize, u16)>> = Vec::new();
-        // position in `regular` of the first spectrum of each window
+        // position in `cycle_spectra` of the first spectrum of each window
         let mut window_first: Vec<usize> = Vec::new();
         let mut window_index = std::collections::HashMap::new();
-        for (k, &(spectrum, cycle)) in regular.iter().enumerate() {
+        for (k, &(spectrum, cycle)) in cycle_spectra.iter().enumerate() {
             let window = [run.isolation_lower[spectrum], run.isolation_upper[spectrum]];
             let key = (window[0].to_bits(), window[1].to_bits());
             let o = *window_index.entry(key).or_insert_with(|| {
@@ -367,10 +355,10 @@ impl DIAData {
             window_spectra[o].push((spectrum, cycle as u16));
         }
 
-        // first regular MS2 spectrum (its position in `regular`) and number of MS2 spectra of each cycle
+        // first MS2 spectrum (its position in `cycle_spectra`) and number of MS2 spectra of each cycle
         let mut cycle_first = vec![0usize; num_cycles];
         let mut cycle_count = vec![0usize; num_cycles];
-        for (k, &(_, cycle)) in regular.iter().enumerate() {
+        for (k, &(_, cycle)) in cycle_spectra.iter().enumerate() {
             if cycle_count[cycle as usize] == 0 {
                 cycle_first[cycle as usize] = k;
             }
@@ -379,7 +367,7 @@ impl DIAData {
         let observation_positions = window_first
             .iter()
             .map(|&k| {
-                let cycle = regular[k].1 as usize;
+                let cycle = cycle_spectra[k].1 as usize;
                 (k - cycle_first[cycle]) as f32 / cycle_count[cycle] as f32
             })
             .collect();
@@ -406,13 +394,16 @@ impl DIAData {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        let cycle_start_rt: Vec<f32> = cycle_first.iter().map(|&k| run.rt[regular[k].0]).collect();
-        // RT of the first padding MS2 spectrum after the last regular one
-        let last_regular = regular.last().map(|&(spectrum, _)| spectrum);
+        let cycle_start_rt: Vec<f32> = cycle_first
+            .iter()
+            .map(|&k| run.rt[cycle_spectra[k].0])
+            .collect();
+        // RT of the first padding MS2 spectrum after the last cycle
+        let last_cycle_spectrum = cycle_spectra.last().map(|&(spectrum, _)| spectrum);
         let rt_end = ms2_spectra
             .iter()
             .zip(cycle_idx)
-            .find(|&(&spectrum, cycle)| cycle.is_none() && Some(spectrum) > last_regular)
+            .find(|&(&spectrum, cycle)| cycle.is_none() && Some(spectrum) > last_cycle_spectrum)
             .map_or(f32::INFINITY, |(&spectrum, _)| run.rt[spectrum]);
 
         let column = |values: &[i64], spectra: &[usize]| -> Vec<i64> {
@@ -432,12 +423,10 @@ impl DIAData {
                 .with_rt_end(rt_end),
             quadrupole_observations,
             observation_positions,
-            rt_values: regular
+            rt_values: cycle_spectra
                 .iter()
                 .map(|&(spectrum, _)| run.rt[spectrum])
                 .collect(),
-            pattern_len: cycle_count.first().copied().unwrap_or(0),
-            cycles_per_pattern: 1,
             num_segments: 1,
             acquired_cycles: Vec::new(),
             ms1,

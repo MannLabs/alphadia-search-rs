@@ -189,8 +189,7 @@ fn test_geometry_getters() {
 
     assert_eq!(dia_data.num_cycles(), 2);
     assert_eq!(dia_data.cycle_duration(), 3.0);
-    assert_eq!(dia_data.pattern_len(), 3);
-    assert_eq!(dia_data.cycles_per_pattern(), 1);
+    assert_eq!(dia_data.cycle_len(), 3.0);
     assert_eq!(dia_data.rt_range(), (0.0, 5.0));
     assert_eq!(dia_data.mz_range(), (400.0, 625.0));
 }
@@ -414,8 +413,8 @@ fn test_without_trailing_padding_the_rt_index_has_no_end() {
 }
 
 #[test]
-fn test_from_cycle_makes_one_observation_per_window_of_several_cycles_per_pattern() {
-    // Given: two alternating schemes W0 W1 and W2 W0, one spectrum of each window per cycle; W0 is in both schemes
+fn test_from_cycle_makes_one_observation_per_window_of_cycles_with_different_windows() {
+    // Given: cycles alternating between the windows W0 W1 and W2 W0, one spectrum of each window per cycle; W0 is in both
     //   spectrum: 0   1   2   3   4   5   6   7
     //   window:   W0  W1  W2  W0  W0  W1  W2  W0
     //   cycle:    0   0   1   1   2   2   3   3
@@ -465,8 +464,7 @@ fn test_from_run_detects_the_cycle() {
 
     // Then
     assert_eq!(dia_data.num_cycles(), 6);
-    assert_eq!(dia_data.pattern_len(), 2);
-    assert_eq!(dia_data.cycles_per_pattern(), 1);
+    assert_eq!(dia_data.cycle_len(), 2.0);
     assert_eq!(dia_data.num_observations(), 2);
     assert_eq!(
         dia_data.rt_index.rt.to_vec(),
@@ -477,13 +475,13 @@ fn test_from_run_detects_the_cycle() {
 
 #[test]
 fn test_from_run_numbers_the_cycles_of_two_time_segments_on_one_axis() {
-    // Given: 5 cycles of scheme A with two windows, then 6 cycles of scheme B with three other windows, and a peak
+    // Given: 5 cycles of two windows, then 6 cycles of three other windows, and a peak
     // at 500 m/z of intensity 1 in every spectrum
-    let scheme_a = [[480.0, 520.0], [520.0, 560.0]];
-    let scheme_b = [[490.0, 510.0], [510.0, 530.0], [530.0, 550.0]];
-    let windows: Vec<[f32; 2]> = std::iter::repeat_n(scheme_a, 5)
+    let windows_a = [[480.0, 520.0], [520.0, 560.0]];
+    let windows_b = [[490.0, 510.0], [510.0, 530.0], [530.0, 550.0]];
+    let windows: Vec<[f32; 2]> = std::iter::repeat_n(windows_a, 5)
         .flatten()
-        .chain(std::iter::repeat_n(scheme_b, 6).flatten())
+        .chain(std::iter::repeat_n(windows_b, 6).flatten())
         .collect();
     let spectra: Vec<(f32, Vec<(f32, f32)>)> = (0..windows.len())
         .map(|i| (i as f32, vec![(500.0, 1.0)]))
@@ -504,10 +502,8 @@ fn test_from_run_numbers_the_cycles_of_two_time_segments_on_one_axis() {
         dia_data.rt_index.rt.to_vec(),
         vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 16.0, 19.0, 22.0, 25.0]
     );
-    assert_eq!(
-        (dia_data.pattern_len(), dia_data.cycles_per_pattern()),
-        (3, 1)
-    );
+    // 10 spectra in the 5 cycles of two windows and 18 in the 6 cycles of three
+    assert!((dia_data.cycle_len() - 28.0 / 11.0).abs() < 1e-6);
     use crate::traits::{DIADataTrait, MobilityFilter};
     let mut summed = vec![0.0; 11];
     for (observation, ()) in dia_data.select_observations(500.0, MobilityFilter::Any) {

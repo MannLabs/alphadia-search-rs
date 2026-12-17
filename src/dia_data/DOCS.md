@@ -24,10 +24,10 @@ one row = one scan                       one row = one chromatogram
 |---|---|
 | `spectrum_idx` | Position in the flat, global list of spectra. |
 | MS2 signature | The isolation window of each MS2 spectrum, in acquisition order. MS1 spectra (isolation window `[-1, -1]`) are not part of it. |
-| pattern | The shortest sequence of MS2 isolation windows that repeats exactly. Standard DIA: one sweep. 4 alternating schemes of 100 windows: 400 windows (`pattern_len`), 4 cycles (`cycles_per_pattern`). |
-| cycle | One sweep of the isolation windows across the m/z range. A pattern holds one or more cycles. |
+| cycle | Consecutive MS2 spectra whose isolation windows cover the m/z range of their segment, so that every precursor m/z is isolated once per cycle. Standard DIA: one pass over the windows. Windows measured as two interleaved halves: both halves. The time axis of the XICs. |
+| segment | A time range of the run in which the sequence of isolation windows repeats exactly. A method that changes its windows over the gradient has one segment per window set. The cycles of all segments are counted on one axis. |
 | `cycle_idx` | The cycle of an MS2 spectrum, counted from 0 over the run (`dia_cycle::detect_dia_cycle`). |
-| padding | MS2 spectra outside the region where the pattern repeats, and the incomplete cycle at its start. They are dropped. |
+| padding | MS2 spectra outside the segments, and the incomplete cycle at the start of a segment. They are dropped. |
 | observation | All MS2 spectra of one distinct isolation window. For standard DIA this is one scan position of the cycle. A window measured twice per cycle is one observation with two spectra per cycle. |
 | `mz_index` | Bin in the global `MZIndex`, a 1 ppm grid spanning 150 to 2000 m/z (2_590_781 bins). |
 

@@ -613,7 +613,7 @@ mod ms1 {
             FRAGMENT_MZ,
             &isotopes,
             &candidate,
-            &data.rt_index.rt,
+            &data.rt_index,
             10.0,
             mobility,
             true,

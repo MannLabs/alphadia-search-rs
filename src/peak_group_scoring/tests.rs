@@ -1866,7 +1866,6 @@ pub(crate) mod feature_sets {
     };
     use crate::peak_group_scoring::{FeatureSet, PeakGroupScoring, ScoringParameters};
     use crate::speclib_flat::{LibraryColumns, SpecLibFlat};
-    use numpy::ndarray::{Array1, Array4};
     use pyo3::prelude::*;
     use pyo3::types::PyDict;
 
@@ -1916,10 +1915,16 @@ pub(crate) mod feature_sets {
         let mut peak_intensity = Vec::new();
         let mut peak_start = Vec::new();
         let mut peak_stop = Vec::new();
+        let (mut lower, mut upper, mut cycle_idx) = (Vec::new(), Vec::new(), Vec::new());
         for cycle in 0..NUM_CYCLES {
             let elution = 5.0 - (cycle as f32 - APEX_CYCLE as f32).abs();
-            for (scan, &(_, _, peaks, factor)) in scans.iter().enumerate() {
+            for (scan, &(scan_lower, scan_upper, peaks, factor)) in scans.iter().enumerate() {
                 rt.push(cycle as f32 * 2.0 + scan as f32 * 0.1);
+                lower.push(scan_lower);
+                upper.push(scan_upper);
+                if scan_upper >= 0.0 {
+                    cycle_idx.push(Some(cycle as u32));
+                }
                 peak_start.push(peak_mz.len() as i64);
                 if elution > 0.0 {
                     for &(mz, intensity) in peaks {
@@ -1930,20 +1935,17 @@ pub(crate) mod feature_sets {
                 peak_stop.push(peak_mz.len() as i64);
             }
         }
-        let mut cycle = Array4::<f32>::zeros((1, scans.len(), 1, 2));
-        for (scan, &(scan_lower, scan_upper, _, _)) in scans.iter().enumerate() {
-            cycle[[0, scan, 0, 0]] = scan_lower;
-            cycle[[0, scan, 0, 1]] = scan_upper;
-        }
-        DIAData::build(
-            cycle,
-            Array1::from(rt),
-            &peak_start,
-            &peak_stop,
-            &peak_mz,
-            &peak_intensity,
-        )
-        .unwrap()
+        let fixture = crate::dia_data::RunFixture {
+            rt,
+            lower,
+            upper,
+            start: peak_start,
+            stop: peak_stop,
+            mz: peak_mz,
+            intensity: peak_intensity,
+            cycle_idx,
+        };
+        DIAData::from_cycle(&fixture.run(), &fixture.cycle_idx).unwrap()
     }
 
     pub(crate) fn library() -> SpecLibFlat {
@@ -2419,12 +2421,13 @@ pub(crate) mod feature_sets {
             .collect()
     }
 
-    /// Like `dia_data`, with an MS1 survey scan before the MS2 window of every cycle, in which the precursor's
-    /// isotopes M0..M2 elute with the fragments.
+    /// Like `dia_data`, with an MS1 survey scan after the MS2 window of every cycle, in which the precursor's
+    /// isotopes M0..M2 elute with the fragments. A cycle starts with its first MS2 spectrum, so the MS1 scan is in
+    /// the cycle of the MS2 window before it.
     fn dia_data_with_ms1() -> DIAData {
         dia_data_from_scans(&[
-            (-1.0, -1.0, &isotope_peaks(), 1000.0),
             (400.0, 600.0, &FRAGMENTS, 100.0),
+            (-1.0, -1.0, &isotope_peaks(), 1000.0),
         ])
     }
 
@@ -2537,8 +2540,7 @@ pub(crate) mod feature_sets {
         let in_cycle = score_lib(&dia_data_with_ms1(), &lib, FeatureSet::Full);
         let apart = score_lib(&apart, &lib, FeatureSet::Full);
 
-        // then: the same MS1 features, except the fine shape: the MS2 window sits at 0.5 of the cycle with the MS1
-        // scan in the cycle, at 0 without it
+        // then: the same MS1 features, except the fine shape, which places the MS1 scans at their own RT
         let apex = |collection: &CandidateFeatureCollection| {
             collection
                 .iter()
@@ -2826,7 +2828,6 @@ mod observation_tests {
     use crate::precursor::Precursor;
     use crate::traits::MobilityFilter;
     use crate::utils::calculate_fragment_mz_and_errors;
-    use numpy::ndarray::{Array1, Array4};
 
     const NUM_CYCLES: usize = 8;
     const PEAKS_PER_CYCLE: usize = 40;
@@ -2879,19 +2880,17 @@ mod observation_tests {
             peak_mz.extend(mz);
             peak_stop.push(peak_mz.len() as i64);
         }
-        let mut cycle = Array4::<f32>::zeros((1, 1, 1, 2));
-        cycle[[0, 0, 0, 0]] = 499.0;
-        cycle[[0, 0, 0, 1]] = 501.0;
-        let rt: Vec<f32> = (0..NUM_CYCLES).map(|c| c as f32).collect();
-        let dia_data = DIAData::build(
-            cycle,
-            Array1::from(rt),
-            &peak_start,
-            &peak_stop,
-            &peak_mz,
-            &peak_intensity,
-        )
-        .unwrap();
+        let fixture = crate::dia_data::RunFixture {
+            rt: (0..NUM_CYCLES).map(|c| c as f32).collect(),
+            lower: vec![499.0; NUM_CYCLES],
+            upper: vec![501.0; NUM_CYCLES],
+            start: peak_start,
+            stop: peak_stop,
+            mz: peak_mz,
+            intensity: peak_intensity,
+            cycle_idx: (0..NUM_CYCLES as u32).map(Some).collect(),
+        };
+        let dia_data = DIAData::from_cycle(&fixture.run(), &fixture.cycle_idx).unwrap();
         let mut params = ScoringParameters::new();
         params.mass_tolerance = 30.0;
         params.feature_set = FeatureSet::Calibration;

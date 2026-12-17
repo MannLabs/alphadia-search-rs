@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use numpy::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
+use numpy::ndarray::{s, Array2, ArrayView1, ArrayView2};
 
 use crate::candidate::Candidate;
 use crate::dia_data::Ms1Data;
@@ -28,6 +28,7 @@ use crate::peak_group_scoring::utils::calculate_correlation_safe;
 use crate::peak_group_scoring::ScoringParameters;
 use crate::precursor::{Precursor, PrecursorIsotopes};
 use crate::quadrupole_observation::{add_peak_with_mz, QuadrupoleObservation};
+use crate::rt_index::RTIndex;
 use crate::tims_dia_data::{TimsDIAData, TimsQuadrupoleObservation};
 use crate::traits::{
     DIADataTrait, MobilityFilter, QuadrupoleObservationTrait, SelectedObservation,
@@ -465,7 +466,7 @@ impl PeakGroupObservation {
                     precursor.mz,
                     isotopes,
                     candidate,
-                    &dia_data.rt_index().rt,
+                    dia_data.rt_index(),
                     params.ms1_mass_tolerance,
                     precursor.mobility_filter(params.mobility_tolerance),
                     has_ms1_block,
@@ -713,16 +714,16 @@ impl Ms1Peaks<'_> {
 
 impl Ms1Observation {
     /// The isotope XICs of a precursor at `mono_mz` with `isotopes` over the MS1 scans of `candidate`'s cycles
-    /// (`cycle_rt`: the RT of every cycle of the run), at `ms1_mass_tolerance`; on timsTOF data, only from the scans
-    /// within `mobility`. With `accurate`, also M0 and M+1 at ACCURATE_PPM; with `closest`, also the m/z of the peak
-    /// closest to M0 in each scan.
+    /// (`rt_index`: the RT of every cycle of the run and the end of the last one), at `ms1_mass_tolerance`; on
+    /// timsTOF data, only from the scans within `mobility`. With `accurate`, also M0 and M+1 at ACCURATE_PPM; with
+    /// `closest`, also the m/z of the peak closest to M0 in each scan.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ms1: Ms1Source,
         mono_mz: f32,
         isotopes: &PrecursorIsotopes,
         candidate: &Candidate,
-        cycle_rt: &Array1<f32>,
+        rt_index: &RTIndex,
         ms1_mass_tolerance: f32,
         mobility: MobilityFilter,
         accurate: bool,
@@ -730,11 +731,9 @@ impl Ms1Observation {
     ) -> Self {
         let (peaks, scan_start_idx, scan_stop_idx, all_scan_rt) = match ms1 {
             Ms1Source::Spectra(ms1) => {
-                let rt_start = cycle_rt[candidate.cycle_start];
-                let rt_stop = cycle_rt
-                    .get(candidate.cycle_stop)
-                    .copied()
-                    .unwrap_or(f32::INFINITY);
+                let rt_start = rt_index.rt[candidate.cycle_start];
+                // the end of the last cycle, so that the MS1 scans of trailing padding are not read
+                let rt_stop = rt_index.cycle_start_rt(candidate.cycle_stop);
                 let (start, stop) = ms1.scan_range(rt_start, rt_stop);
                 let peaks = Ms1Peaks::Spectra(&ms1.quadrupole_observation);
                 (peaks, start, stop, &ms1.rt_values)
@@ -742,7 +741,12 @@ impl Ms1Observation {
             Ms1Source::Tims(tims) => {
                 let peaks =
                     Ms1Peaks::Tims(tims.ms1_observation(), tims.mobility_scan_mask(mobility));
-                (peaks, candidate.cycle_start, candidate.cycle_stop, cycle_rt)
+                (
+                    peaks,
+                    candidate.cycle_start,
+                    candidate.cycle_stop,
+                    &rt_index.rt,
+                )
             }
         };
         let n_scans = scan_stop_idx - scan_start_idx;

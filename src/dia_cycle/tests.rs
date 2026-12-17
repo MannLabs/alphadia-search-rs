@@ -192,8 +192,8 @@ fn test_the_incomplete_last_cycle_is_kept() {
 }
 
 #[test]
-fn test_an_interruption_in_the_middle_is_an_error() {
-    // given
+fn test_an_interruption_in_the_middle_gives_two_segments_of_one_scheme() {
+    // given: 30 sweeps, 7 other spectra, 10 sweeps
     let mut rng = StdRng::seed_from_u64(1);
     let pattern = sweep(400.0, 25.0, 10, 0.0);
     let mut windows = repeat(&pattern, 30);
@@ -201,17 +201,21 @@ fn test_an_interruption_in_the_middle_is_an_error() {
     windows.extend(repeat(&pattern, 10));
 
     // when
-    let error = detect(&windows).unwrap_err();
+    let cycle = detect(&windows).unwrap();
 
-    // then
-    assert!(error.contains("step 1"), "{error}");
+    // then: the cycles continue after the interruption, which is padding
+    assert_eq!(cycle.segments.len(), 2);
+    assert_eq!(cycle.num_cycles(), 40);
+    assert_eq!(cycle.cycle_idx[299], Some(29));
+    assert!(cycle.cycle_idx[300..307].iter().all(Option::is_none));
+    assert_eq!(cycle.cycle_idx[307], Some(30));
 }
 
 #[test]
 fn test_scheduled_windows_are_an_error() {
-    // given: the windows move by 1 m/z every 10 cycles
-    let windows: Vec<[f32; 2]> = (0..10)
-        .flat_map(|block| repeat(&sweep(400.0 + block as f32, 10.0, 31, 0.0), 10))
+    // given: the windows move by 1 m/z every 2 cycles
+    let windows: Vec<[f32; 2]> = (0..50)
+        .flat_map(|block| repeat(&sweep(400.0 + block as f32, 10.0, 31, 0.0), 2))
         .collect();
 
     // when / then
@@ -219,9 +223,70 @@ fn test_scheduled_windows_are_an_error() {
 }
 
 #[test]
-fn test_padding_that_repeats_with_a_shorter_lag_is_an_error() {
+fn test_four_time_segments_have_one_cycle_axis() {
+    // given: four schemes one after the other over the gradient, each starting mid-sweep after the scheme before,
+    // with 15 to 40 cycles and 8 to 30 windows
+    let schemes = [
+        (sweep(400.0, 25.0, 8, 0.0), 40),
+        (sweep(400.0, 10.0, 20, 1.0), 15),
+        (sweep(380.0, 20.0, 30, 0.0), 25),
+        (sweep(400.0, 12.5, 16, 0.5), 30),
+    ];
+    let mut windows = Vec::new();
+    let mut expected_starts = Vec::new();
+    for (i, (pattern, num)) in schemes.iter().enumerate() {
+        if i > 0 {
+            // the last sweep of the scheme before is cut short
+            windows.truncate(windows.len() - 3);
+        }
+        expected_starts.push(windows.len());
+        windows.extend(repeat(pattern, *num));
+    }
+
+    // when
+    let cycle = detect(&windows).unwrap();
+
+    // then: one segment per scheme, the cycles numbered across them
+    assert_eq!(cycle.segments.len(), 4);
+    let starts: Vec<usize> = cycle.segments.iter().map(|s| s.start).collect();
+    assert_eq!(starts, expected_starts);
+    let pattern_lens: Vec<usize> = cycle.segments.iter().map(|s| s.pattern_len).collect();
+    assert_eq!(pattern_lens, vec![8, 20, 30, 16]);
+    let num_cycles: Vec<usize> = cycle.segments.iter().map(|s| s.num_cycles).collect();
+    assert_eq!(num_cycles, vec![40, 15, 25, 30]);
+    let first_cycles: Vec<usize> = cycle.segments.iter().map(|s| s.first_cycle).collect();
+    assert_eq!(first_cycles, vec![0, 40, 55, 80]);
+    assert_eq!(cycle.num_cycles(), 110);
+    assert_eq!((cycle.pattern_len, cycle.cycles_per_pattern), (8, 1));
+    let mut previous = None;
+    for c in cycle.cycle_idx.iter().flatten() {
+        assert!(
+            previous.is_none_or(|p| *c == p || *c == p + 1),
+            "{c} after {previous:?}"
+        );
+        previous = Some(*c);
+    }
+}
+
+#[test]
+fn test_a_scheme_change_gives_two_segments() {
     // given: the method changes from a sweep of 5 windows to a sweep of 8 windows in the second quarter
     let mut windows = repeat(&sweep(300.0, 10.0, 5, 0.0), 20);
+    windows.extend(repeat(&sweep(400.0, 25.0, 8, 0.0), 40));
+
+    // when
+    let cycle = detect(&windows).unwrap();
+
+    // then
+    assert_eq!(cycle.segments.len(), 2);
+    assert_eq!(cycle.num_cycles(), 60);
+    assert_eq!(boundaries(&cycle)[20], 100);
+}
+
+#[test]
+fn test_padding_that_repeats_fewer_than_four_times_is_an_error() {
+    // given: three sweeps of 5 windows before 40 sweeps of 8 windows
+    let mut windows = repeat(&sweep(300.0, 10.0, 5, 0.0), 3);
     windows.extend(repeat(&sweep(400.0, 25.0, 8, 0.0), 40));
 
     // when

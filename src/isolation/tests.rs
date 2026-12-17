@@ -134,13 +134,35 @@ fn test_matched_filter_is_the_least_squares_amplitude_of_its_rows() {
 
     // When they are combined
     let (keys, estimate, estimate_mz) =
-        matched_filter(&rows, &xic, Some(&mz), |r| r.fragment, true);
+        matched_filter(&rows, &xic, Some(&mz), |r| r.fragment, true, None);
 
     // Then the estimate is (1 * 10 + 0.5 * 8) / (1 + 0.25), with the summed expected signal and the m/z of the
     // row with the larger weighted intensity
     assert_eq!(keys, vec![(0, 1.5)]);
     assert!((estimate[[0, 0]] - 14.0 / 1.25).abs() < 1e-5);
     assert_eq!(estimate_mz.unwrap()[[0, 0]], 300.0);
+}
+
+#[test]
+fn test_matched_filter_uses_only_the_windows_acquired_in_a_cycle() {
+    // Given two rows of one fragment with expected signal 1 and 0.5, in two cycles; the window of the second row is
+    // of a later time segment and is acquired in the second cycle only
+    let row = |window, expected| SignalRow {
+        window,
+        fragment: 0,
+        isotope: MONOISOTOPIC,
+        expected,
+    };
+    let rows = [row(0, 1.0), row(1, 0.5)];
+    let xic = array![[10.0f32, 10.0], [0.0, 8.0]];
+    let acquired = array![[true, true], [false, true]];
+
+    // When they are combined
+    let (_, estimate, _) = matched_filter(&rows, &xic, None, |r| r.fragment, true, Some(&acquired));
+
+    // Then the first cycle is the estimate of the first row alone, and the second cycle that of both rows
+    assert!((estimate[[0, 0]] - 10.0).abs() < 1e-5);
+    assert!((estimate[[0, 1]] - 14.0 / 1.25).abs() < 1e-5);
 }
 
 #[test]

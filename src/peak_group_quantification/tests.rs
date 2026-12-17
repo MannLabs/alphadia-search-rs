@@ -370,7 +370,7 @@ mod isotope_windows {
             candidate.cycle_stop,
             7.0,
         );
-        let (_, expected, _) = matched_filter(&rows, &xic, None, |row| row.fragment, true);
+        let (_, expected, _) = matched_filter(&rows, &xic, None, |row| row.fragment, true, None);
         assert!(observation.xic().sum() > 0.0);
         assert_eq!(observation.xic(), expected);
     }

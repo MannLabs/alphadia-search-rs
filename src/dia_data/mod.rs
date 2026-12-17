@@ -12,6 +12,7 @@ use crate::packed_observation::PackedObservation;
 use crate::rt_index::RTIndex;
 use crate::utils::dict_array;
 pub use ms1_data::Ms1Data;
+use std::ops::Range;
 
 const SECONDS_PER_MINUTE: f32 = 60.0;
 
@@ -31,10 +32,15 @@ pub struct DIAData {
     pub observation_positions: Vec<f32>,
     /// retention time of each regular MS2 spectrum in seconds, in acquisition order, [n_regular_ms2]
     pub rt_values: Array1<f32>,
-    /// number of MS2 spectra in one repeat of the acquisition pattern
+    /// number of MS2 spectra in one repeat of the acquisition pattern of the time segment with the most cycles
     pub pattern_len: usize,
-    /// number of cycles in one repeat of the acquisition pattern
+    /// number of cycles in one repeat of the acquisition pattern of the time segment with the most cycles
     pub cycles_per_pattern: usize,
+    /// number of time segments of the run, each with its own acquisition scheme
+    pub num_segments: usize,
+    /// the cycles of the segments in which each quadrupole observation has spectra, as ascending ranges; empty if
+    /// the run has one segment, so that every observation is acquired in every cycle
+    pub acquired_cycles: Vec<Vec<Range<usize>>>,
     /// MS1 survey scans on their own time axis; None if the run has none
     pub ms1: Option<Ms1Data>,
 }
@@ -94,6 +100,8 @@ impl DIAData {
             rt_values: Array1::zeros((0,)),
             pattern_len: 0,
             cycles_per_pattern: 0,
+            num_segments: 0,
+            acquired_cycles: Vec::new(),
             ms1: None,
         }
     }
@@ -212,16 +220,22 @@ impl DIAData {
         self.rt_index.delta_t()
     }
 
-    /// Number of MS2 spectra in one repeat of the acquisition pattern.
+    /// Number of MS2 spectra in one repeat of the acquisition pattern of the time segment with the most cycles.
     #[getter]
     pub fn pattern_len(&self) -> usize {
         self.pattern_len
     }
 
-    /// Number of DIA cycles in one repeat of the acquisition pattern.
+    /// Number of DIA cycles in one repeat of the acquisition pattern of the time segment with the most cycles.
     #[getter]
     pub fn cycles_per_pattern(&self) -> usize {
         self.cycles_per_pattern
+    }
+
+    /// Number of time segments of the run, each with its own acquisition scheme.
+    #[getter]
+    pub fn num_segments(&self) -> usize {
+        self.num_segments
     }
 
     /// First and last RT of the run in seconds, (0, 0) without spectra.
@@ -265,6 +279,23 @@ impl DIAData {
         let mut dia_data = Self::from_cycle(run, &cycle.cycle_idx)?;
         dia_data.pattern_len = cycle.pattern_len;
         dia_data.cycles_per_pattern = cycle.cycles_per_pattern;
+        dia_data.num_segments = cycle.segments.len();
+        if cycle.segments.len() > 1 {
+            dia_data.acquired_cycles = dia_data
+                .quadrupole_observations
+                .iter()
+                .map(|observation| {
+                    cycle
+                        .segments
+                        .iter()
+                        .map(|segment| {
+                            segment.first_cycle..segment.first_cycle + segment.num_cycles
+                        })
+                        .filter(|cycles| observation.has_spectrum_in(cycles.clone()))
+                        .collect()
+                })
+                .collect();
+        }
         Ok(dia_data)
     }
 
@@ -277,8 +308,8 @@ impl DIAData {
     /// the RT of the first padding MS2 spectrum after the cycles, so that the MS1 scans of the trailing padding are
     /// never read.
     ///
-    /// `pattern_len` is set to the number of MS2 spectra of cycle 0 and `cycles_per_pattern` to 1; `from_run` sets
-    /// the detected values.
+    /// `pattern_len` is set to the number of MS2 spectra of cycle 0, `cycles_per_pattern` and `num_segments` to 1;
+    /// `from_run` sets the detected values.
     ///
     /// Returns `Err` if the input does not agree (see `RunSpectra`), if the cycle indices are not ascending from 0
     /// without gaps, or if there are more cycles than an observation can index (u16).
@@ -407,6 +438,8 @@ impl DIAData {
                 .collect(),
             pattern_len: cycle_count.first().copied().unwrap_or(0),
             cycles_per_pattern: 1,
+            num_segments: 1,
+            acquired_cycles: Vec::new(),
             ms1,
         })
     }
@@ -575,6 +608,12 @@ impl crate::traits::DIADataTrait for DIAData {
 
     fn rt_index(&self) -> &crate::rt_index::RTIndex {
         &self.rt_index
+    }
+
+    fn acquired_cycles(&self, observation: usize) -> Option<&[Range<usize>]> {
+        self.acquired_cycles
+            .get(observation)
+            .map(|cycles| cycles.as_slice())
     }
 
     fn quadrupole_observations(&self) -> &[Self::QuadrupoleObservation] {

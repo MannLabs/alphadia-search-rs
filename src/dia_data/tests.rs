@@ -476,6 +476,52 @@ fn test_from_run_detects_the_cycle() {
 }
 
 #[test]
+fn test_from_run_numbers_the_cycles_of_two_time_segments_on_one_axis() {
+    // Given: 5 cycles of scheme A with two windows, then 6 cycles of scheme B with three other windows, and a peak
+    // at 500 m/z of intensity 1 in every spectrum
+    let scheme_a = [[480.0, 520.0], [520.0, 560.0]];
+    let scheme_b = [[490.0, 510.0], [510.0, 530.0], [530.0, 550.0]];
+    let windows: Vec<[f32; 2]> = std::iter::repeat_n(scheme_a, 5)
+        .flatten()
+        .chain(std::iter::repeat_n(scheme_b, 6).flatten())
+        .collect();
+    let spectra: Vec<(f32, Vec<(f32, f32)>)> = (0..windows.len())
+        .map(|i| (i as f32, vec![(500.0, 1.0)]))
+        .collect();
+    let mut fixture = RunFixture::new(&[[0.0, 0.0]], &spectra);
+    fixture.lower = windows.iter().map(|w| w[0]).collect();
+    fixture.upper = windows.iter().map(|w| w[1]).collect();
+
+    // When
+    let dia_data = DIAData::from_run(&fixture.run()).unwrap();
+
+    // Then: 11 cycles, one observation per window, and the XIC at 500 m/z over the windows that contain it has the
+    // peak of every cycle
+    assert_eq!(dia_data.num_segments(), 2);
+    assert_eq!(dia_data.num_cycles(), 11);
+    assert_eq!(dia_data.num_observations(), 5);
+    assert_eq!(
+        dia_data.rt_index.rt.to_vec(),
+        vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 16.0, 19.0, 22.0, 25.0]
+    );
+    assert_eq!(
+        (dia_data.pattern_len(), dia_data.cycles_per_pattern()),
+        (3, 1)
+    );
+    use crate::traits::{DIADataTrait, MobilityFilter};
+    let mut summed = vec![0.0; 11];
+    for (observation, ()) in dia_data.select_observations(500.0, MobilityFilter::Any) {
+        dia_data.quadrupole_observations[observation].for_each_peak(
+            MZIndex::global().tolerance_range(500.0, 5.0),
+            0,
+            11,
+            |cycle, intensity, _| summed[cycle] += intensity,
+        );
+    }
+    assert_eq!(summed, qs(&[1.0; 11]));
+}
+
+#[test]
 fn test_from_run_fails_without_a_cycle() {
     let fixture = run_of(&[Some(0), Some(1), Some(2)], &[]);
     let error = DIAData::from_run(&fixture.run()).err().unwrap();

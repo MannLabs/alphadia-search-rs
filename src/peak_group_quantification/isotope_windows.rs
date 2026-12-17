@@ -56,6 +56,9 @@ pub(super) fn quantify<T: DIADataTrait>(
         Some(&window_mz),
         |row| (row.isotope, row.fragment),
         false,
+        isolation
+            .acquired(dia_data, cycle_start, cycle_stop)
+            .as_ref(),
     ) else {
         unreachable!("the matched filter returns the m/z if it gets the m/z")
     };

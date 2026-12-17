@@ -79,6 +79,12 @@ pub trait DIADataTrait {
     fn rt_index(&self) -> &RTIndex;
     fn quadrupole_observations(&self) -> &[Self::QuadrupoleObservation];
 
+    /// The cycles in which the quadrupole observation `observation` was acquired, as ascending ranges. None if it was
+    /// acquired in every cycle of the run.
+    fn acquired_cycles(&self, _observation: usize) -> Option<&[Range<usize>]> {
+        None
+    }
+
     // Common functionality that both implementations have
     fn num_observations(&self) -> usize {
         self.quadrupole_observations().len()

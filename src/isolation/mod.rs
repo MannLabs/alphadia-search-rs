@@ -324,6 +324,42 @@ impl<T: DIADataTrait> IsolatedPrecursor<'_, T> {
         rows
     }
 
+    /// Whether each window was acquired in each cycle of `cycle_start..cycle_stop`: windows x cycles. None if every
+    /// window was acquired in every cycle of the run, as in a run with one time segment.
+    pub fn acquired(
+        &self,
+        dia_data: &T,
+        cycle_start: usize,
+        cycle_stop: usize,
+    ) -> Option<Array2<bool>> {
+        let observations = || {
+            self.windows
+                .iter()
+                .flat_map(|window| window.observations.iter().map(|&(idx, _)| idx))
+        };
+        if observations().all(|idx| dia_data.acquired_cycles(idx).is_none()) {
+            return None;
+        }
+        let mut acquired = Array2::from_elem((self.windows.len(), cycle_stop - cycle_start), false);
+        for (window_index, window) in self.windows.iter().enumerate() {
+            for &(idx, _) in window.observations {
+                match dia_data.acquired_cycles(idx) {
+                    None => acquired.row_mut(window_index).fill(true),
+                    Some(ranges) => {
+                        for range in ranges {
+                            let (start, stop) =
+                                (range.start.max(cycle_start), range.end.min(cycle_stop));
+                            for cycle in start..stop.max(start) {
+                                acquired[[window_index, cycle - cycle_start]] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(acquired)
+    }
+
     /// The XIC and the observed m/z of each row: rows x cycles.
     pub fn extract(
         &self,
@@ -424,12 +460,17 @@ impl<T: DIADataTrait> IsolatedPrecursor<'_, T> {
 /// Returns the groups in sorted order with the summed expected signal of their rows and their estimated XICs. With
 /// `mz`, also the observed m/z of each cycle: the m/z of the row with the largest weighted intensity, of the
 /// monoisotopic rows only if `monoisotopic_mz`.
+///
+/// With `acquired` (windows x cycles, see `IsolatedPrecursor::acquired`), the estimate of a cycle uses only the rows
+/// of the windows acquired in that cycle: in a run with time segments, a window of another segment has no scans in
+/// the cycle and is no observation of zero signal.
 pub fn matched_filter<K: Ord + Copy>(
     rows: &[SignalRow],
     xic: &Array2<f32>,
     mz: Option<&Array2<f32>>,
     key: impl Fn(&SignalRow) -> K,
     monoisotopic_mz: bool,
+    acquired: Option<&Array2<bool>>,
 ) -> (Vec<(K, f64)>, Array2<f32>, Option<Array2<f32>>) {
     let mut keys: Vec<K> = rows.iter().map(&key).collect();
     keys.sort_unstable();
@@ -459,9 +500,29 @@ pub fn matched_filter<K: Ord + Copy>(
             }
         }
     }
-    for (group, &n) in norm.iter().enumerate() {
-        if n > 0.0 {
-            estimate.row_mut(group).mapv_inplace(|v| v / n as f32);
+    match acquired {
+        None => {
+            for (group, &n) in norm.iter().enumerate() {
+                if n > 0.0 {
+                    estimate.row_mut(group).mapv_inplace(|v| v / n as f32);
+                }
+            }
+        }
+        Some(acquired) => {
+            let mut cycle_norm = Array2::<f64>::zeros(shape);
+            for row in rows {
+                let group = keys.binary_search(&key(row)).expect("every row has a key");
+                for (cycle, &is_acquired) in acquired.row(row.window).iter().enumerate() {
+                    if is_acquired {
+                        cycle_norm[[group, cycle]] += row.expected * row.expected;
+                    }
+                }
+            }
+            for (value, &n) in estimate.iter_mut().zip(&cycle_norm) {
+                if n > 0.0 {
+                    *value /= n as f32;
+                }
+            }
         }
     }
     let estimate_mz = with_mz.map(|(_, estimate_mz, _)| estimate_mz);

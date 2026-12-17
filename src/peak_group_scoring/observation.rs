@@ -891,6 +891,17 @@ fn isolated_xic<'x, T: DIADataTrait>(
         None,
         |window| !(isolation.own_window_extracted && window == OWN_WINDOW),
     );
-    let (_, estimate, _) = matched_filter(rows, &xic, None, |row| row.fragment, true);
+    let acquired =
+        isolation
+            .isolated
+            .acquired(dia_data, candidate.cycle_start, candidate.cycle_stop);
+    let (_, estimate, _) = matched_filter(
+        rows,
+        &xic,
+        None,
+        |row| row.fragment,
+        true,
+        acquired.as_ref(),
+    );
     estimate
 }

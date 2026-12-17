@@ -186,6 +186,12 @@ impl PackedObservation {
 
     /// The spectra `[k0, k1)` of the cycles `[cycle_start, cycle_stop)`.
     #[inline]
+    /// Whether the observation has a spectrum in one of the cycles `cycles`.
+    pub fn has_spectrum_in(&self, cycles: Range<usize>) -> bool {
+        let (k0, k1) = self.spectrum_range(cycles.start, cycles.end);
+        k0 < k1
+    }
+
     fn spectrum_range(&self, cycle_start: usize, cycle_stop: usize) -> (u32, u32) {
         let below = |cycle: usize| {
             self.spectrum_cycle_idx

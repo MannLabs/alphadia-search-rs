@@ -18,7 +18,9 @@ pub struct QuantificationParameters {
     #[pyo3(get, set)]
     pub top_k_fragments: usize,
 
-    /// Whether each isotope-eligible fragment gets one more fragment row for its M+1 peak
+    /// Whether each isotope-eligible fragment gets one more fragment row for its M+1 peak. Then a fragment row
+    /// also holds the signal of the other isolation windows that isolate a part of the precursor isotope peaks
+    /// (see `crate::isolation`), if the precursor charge is known.
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
 }

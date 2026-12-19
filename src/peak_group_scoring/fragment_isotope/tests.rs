@@ -22,6 +22,7 @@ fn precursor() -> Precursor {
         rt_library: 10.0,
         mobility: f32::NAN,
         naa: 20,
+        charge: 2,
         fragment_mz: FRAGMENT_MZ.to_vec(),
         fragment_mz_library: FRAGMENT_MZ.to_vec(),
         fragment_intensity: LIBRARY.to_vec(),

@@ -11,6 +11,7 @@ fn test_precursor() -> Precursor {
         rt_library: 100.5,
         mobility: f32::NAN,
         naa: 10,
+        charge: 2,
         fragment_mz: vec![200.0, 300.0, 400.0, 500.0, 600.0],
         fragment_mz_library: vec![200.5, 300.5, 400.5, 500.5, 600.5],
         fragment_intensity: vec![0.0, 10.0, 5.0, 20.0, 0.0],

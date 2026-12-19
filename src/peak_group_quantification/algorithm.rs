@@ -15,7 +15,9 @@ use crate::utils::calculate_fragment_mz_and_errors;
 use crate::{SpecLibFlat, SpecLibFlatQuantified};
 use numpy::ndarray::Axis;
 
+use super::isotope_windows;
 use super::QuantificationParameters;
+use crate::isolation::IsolatedPrecursor;
 
 pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     params: &QuantificationParameters,
@@ -34,17 +36,31 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
                 params.top_k_fragments,
             ) {
                 Some(precursor) => {
-                    let precursor = if params.fragment_isotopes {
-                        let eligible = isotope_eligible_fragments(
-                            &precursor,
-                            lib.elution_group_members(precursor.precursor_idx),
-                            params.tolerance_ppm,
+                    if !params.fragment_isotopes {
+                        return quantify_precursor(params, dia_data, &precursor, candidate);
+                    }
+                    let eligible = isotope_eligible_fragments(
+                        &precursor,
+                        lib.elution_group_members(precursor.precursor_idx),
+                        params.tolerance_ppm,
+                    );
+                    // None if the precursor charge is unknown: then only the own window is quantified
+                    if let Some(isolation) = IsolatedPrecursor::new(
+                        dia_data,
+                        precursor.mz,
+                        precursor.charge,
+                        precursor.mobility_filter(params.mobility_tolerance),
+                    ) {
+                        return isotope_windows::quantify(
+                            params, dia_data, &precursor, &eligible, &isolation, candidate,
                         );
-                        precursor.with_mplus1_rows(&eligible)
-                    } else {
-                        precursor
-                    };
-                    quantify_precursor(params, dia_data, &precursor, candidate)
+                    }
+                    quantify_precursor(
+                        params,
+                        dia_data,
+                        &precursor.with_mplus1_rows(&eligible),
+                        candidate,
+                    )
                 }
                 None => None,
             }

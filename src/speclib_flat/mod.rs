@@ -1302,6 +1302,7 @@ impl SpecLibFlat {
             rt_library: self.precursor_rt_library[index],
             mobility: self.mobility_at(row),
             naa: data.precursor_naa[row],
+            charge: data.precursor_charge.get(row).copied().unwrap_or(0),
             fragment_mz: self.fragment_mz_of(index).to_vec(),
             fragment_mz_library: data.fragment_mz_library[range.clone()].to_vec(),
             fragment_intensity: data.fragment_intensity[range.clone()].to_vec(),
@@ -1350,6 +1351,7 @@ impl SpecLibFlat {
         precursor.rt_library = self.precursor_rt_library[index];
         precursor.mobility = self.mobility_at(row);
         precursor.naa = data.precursor_naa[row];
+        precursor.charge = data.precursor_charge.get(row).copied().unwrap_or(0);
         gather_into(&selected, fragment_mz, &mut precursor.fragment_mz);
         gather_into(
             &selected,

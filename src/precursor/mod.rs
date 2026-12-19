@@ -11,6 +11,8 @@ pub struct Precursor {
     /// Ion mobility (1/K0), NaN when the library has none.
     pub mobility: f32,
     pub naa: u8,
+    /// precursor charge, 0 if unknown
+    pub charge: u8,
     pub fragment_mz: Vec<f32>,
     pub fragment_mz_library: Vec<f32>,
     pub fragment_intensity: Vec<f32>,

@@ -2,6 +2,7 @@
 //! time), the tolerance and threshold limits, the winner of a conflict, and the rejected inputs.
 
 use super::algorithm::{compete_for_fragments, rt_tolerance};
+use crate::window_groups::WindowGroups;
 
 /// The charge of the candidates of `compete`. Its isotopes reach 1 m/z above the precursor.
 const CHARGE: u8 = 2;
@@ -27,6 +28,7 @@ fn compete(
     fragment_mz: &[f32],
     windows: &[[f32; 2]],
 ) -> Result<Vec<bool>, String> {
+    let window_groups = WindowGroups::new(windows);
     compete_for_fragments(
         precursor_mz,
         &vec![CHARGE; precursor_mz.len()],
@@ -36,7 +38,7 @@ fn compete(
         frag_start_idx,
         frag_stop_idx,
         fragment_mz,
-        windows,
+        &window_groups,
         3.0,
         15.0,
     )
@@ -266,7 +268,7 @@ fn test_higher_charge_keeps_isotopes_in_the_window() {
         &[0, 10],
         &[10, 20],
         &shared_fragments(2),
-        &windows,
+        &WindowGroups::new(&windows),
         3.0,
         15.0,
     )
@@ -293,7 +295,7 @@ fn test_zero_charge_is_rejected() {
         &[0, 10],
         &[10, 20],
         &shared_fragments(2),
-        &single_window(),
+        &WindowGroups::new(&single_window()),
         3.0,
         15.0,
     )

@@ -8,6 +8,8 @@
 //! candidates survive. For this reason, this module sorts the candidates itself. It does not use
 //! the row order of the caller.
 
+use crate::window_groups::WindowGroups;
+
 /// Two candidates compete only if they share this number of ions or more. Fewer shared ions
 /// are a coincidence.
 ///
@@ -46,19 +48,14 @@ pub fn rt_tolerance(rt_tol_seconds: f32, rt_tol_cycles: f32, cycle_time: f32) ->
     rt_tol_seconds.max(rt_tol_cycles * cycle_time)
 }
 
-/// The isolation windows `[lower, upper)` that hold any m/z from the monoisotopic peak to the
-/// last competing isotope. A candidate outside all windows gets the index `windows.len()`, which
+/// The isolation windows that hold any m/z from the monoisotopic peak to the last competing
+/// isotope. A candidate outside all windows gets the index `window_groups.num_windows()`, which
 /// all such candidates share.
-fn windows_of(mz: f32, charge: u8, windows: &[[f32; 2]]) -> Vec<usize> {
+fn windows_of(mz: f32, charge: u8, window_groups: &WindowGroups) -> Vec<usize> {
     let last_isotope = mz + COMPETING_ISOTOPES * ISOTOPE_SPACING / f32::from(charge);
-    let held: Vec<usize> = windows
-        .iter()
-        .enumerate()
-        .filter(|(_, [lower, upper])| *lower <= last_isotope && mz < *upper)
-        .map(|(window, _)| window)
-        .collect();
+    let held = window_groups.windows_holding(mz, last_isotope);
     if held.is_empty() {
-        vec![windows.len()]
+        vec![window_groups.num_windows()]
     } else {
         held
     }
@@ -91,7 +88,7 @@ pub fn compete_for_fragments(
     frag_start_idx: &[i64],
     frag_stop_idx: &[i64],
     fragment_mz: &[f32],
-    windows: &[[f32; 2]],
+    window_groups: &WindowGroups,
     rt_tol_seconds: f32,
     mass_tol_ppm: f32,
 ) -> Result<Vec<bool>, String> {
@@ -118,12 +115,12 @@ pub fn compete_for_fragments(
         rank_of[row] = rank;
     }
     let candidate_windows: Vec<Vec<usize>> = (0..n)
-        .map(|row| windows_of(precursor_mz[row], precursor_charge[row], windows))
+        .map(|row| windows_of(precursor_mz[row], precursor_charge[row], window_groups))
         .collect();
 
     // The candidates of each window as (RT, rank), sorted by RT, so that each comparison looks
     // only at the candidates within the RT tolerance.
-    let mut members: Vec<Vec<(f32, usize)>> = vec![Vec::new(); windows.len() + 1];
+    let mut members: Vec<Vec<(f32, usize)>> = vec![Vec::new(); window_groups.num_windows() + 1];
     for row in 0..n {
         for &window in &candidate_windows[row] {
             members[window].push((rt_observed[row], rank_of[row]));

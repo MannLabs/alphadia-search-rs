@@ -13,6 +13,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::dia_data::DIAData;
+use crate::window_groups::WindowGroups;
 
 /// Arrays in, mask out.
 ///
@@ -73,13 +74,6 @@ impl FragmentCompetition {
         fragment_mz: PyReadonlyArray1<'_, f32>,
         dia_data: PyRef<'_, DIAData>,
     ) -> PyResult<Bound<'py, PyArray1<bool>>> {
-        let windows: Vec<[f32; 2]> = dia_data
-            .quadrupole_observations
-            .iter()
-            .map(|observation| observation.isolation_window)
-            // an MS1 scan has no isolation window, its limits are NaN or empty
-            .filter(|[lower, upper]| lower < upper)
-            .collect();
         let rt_tol_seconds = algorithm::rt_tolerance(
             self.rt_tol_seconds,
             self.rt_tol_cycles,
@@ -94,7 +88,7 @@ impl FragmentCompetition {
             frag_start_idx.as_slice()?,
             frag_stop_idx.as_slice()?,
             fragment_mz.as_slice()?,
-            &windows,
+            &WindowGroups::of_observations(&dia_data.quadrupole_observations),
             rt_tol_seconds,
             self.mass_tol_ppm,
         )

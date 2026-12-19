@@ -62,9 +62,10 @@ result. If you give the same candidates in a different order, the same candidate
 
 **1. Find the windows of each candidate.** `dia_data` gives the m/z range of each window. A
 candidate is in each window that holds any m/z from its monoisotopic peak to its second
-isotope, `precursor_mz + 2 × 1.003355 / precursor_charge`. The quadrupole isolates the
-isotopes too, so their fragments are in the MS2 spectra of those windows. A candidate in the
-overlap of two windows, or with isotopes in the next window, is therefore in both windows:
+isotope, `precursor_mz + 2 × 1.003355 / precursor_charge` (`crate::window_groups`). The
+quadrupole isolates the isotopes too, so their fragments are in the MS2 spectra of those
+windows. A candidate in the overlap of two windows, or with isotopes in the next window, is
+therefore in both windows:
 
 ```text
   m/z →   [400, 425)          [424, 450)

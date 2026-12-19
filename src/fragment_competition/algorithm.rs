@@ -37,7 +37,8 @@ fn fragment_overlap(frag_mz_1: &[f32], frag_mz_2: &[f32], mass_tol_ppm: f32) -> 
 }
 
 /// Runs the competition inside one window group. The rows in `rows` are in priority order.
-/// The result has the same order.
+/// The result has the same order. `is_near_tie` gets the row of a winner and the row of a
+/// candidate that it invalidates.
 fn compete_within_window(
     rows: &[usize],
     rt_observed: &[f32],
@@ -46,6 +47,7 @@ fn compete_within_window(
     fragment_mz: &[f32],
     rt_tol_seconds: f32,
     mass_tol_ppm: f32,
+    is_near_tie: impl Fn(usize, usize) -> bool,
 ) -> Vec<bool> {
     let n = rows.len();
     let mut valid = vec![true; n];
@@ -57,6 +59,9 @@ fn compete_within_window(
             continue;
         }
         let frags_i = frags(rows[i]);
+        // The scores cannot decide a near tie, so its winner is removed too, after it has
+        // invalidated all its competitors.
+        let mut near_tie = false;
         for j in 0..n {
             if i == j || !valid[j] {
                 continue;
@@ -68,7 +73,11 @@ fn compete_within_window(
             if fragment_overlap(frags_i, frags(rows[j]), mass_tol_ppm) >= MIN_OVERLAPPING_FRAGMENTS
             {
                 valid[j] = false;
+                near_tie |= is_near_tie(rows[i], rows[j]);
             }
+        }
+        if near_tie {
+            valid[i] = false;
         }
     }
 
@@ -107,6 +116,11 @@ fn windows_in_priority_order(
 /// `fragment_mz` holds the ions of all candidates. `frag_start_idx` and `frag_stop_idx` give
 /// the range of each candidate. The function gives an error if the array lengths do not
 /// agree, if a fragment range is outside `fragment_mz`, or if a float input contains NaN.
+///
+/// A winner whose `proba` is less than `tie_ratio` times the `proba` of a candidate it
+/// invalidates is removed as well, unless both have the same `tie_group`. A `tie_ratio` up to
+/// 1 keeps every winner. `tie_group` is empty (every candidate is its own group) or has one
+/// value per candidate.
 #[allow(clippy::too_many_arguments)]
 pub fn compete_for_fragments(
     precursor_mz: &[f32],
@@ -119,7 +133,17 @@ pub fn compete_for_fragments(
     window_groups: &WindowGroups,
     rt_tol_seconds: f32,
     mass_tol_ppm: f32,
+    tie_ratio: f64,
+    tie_group: &[i64],
 ) -> Result<Vec<bool>, String> {
+    if !tie_group.is_empty() && tie_group.len() != precursor_mz.len() {
+        return Err(format!(
+            "tie_group has {} values for {} candidates",
+            tie_group.len(),
+            precursor_mz.len()
+        ));
+    }
+    validate_no_nan("tie_ratio", [tie_ratio])?;
     validate_lengths(
         precursor_mz,
         precursor_idx,
@@ -140,6 +164,15 @@ pub fn compete_for_fragments(
         .collect();
     let windows = windows_in_priority_order(&window_idx, proba, precursor_idx);
 
+    // A near tie: the winner is less than `tie_ratio` times better than a candidate it
+    // invalidates. Candidates of the same `tie_group` (the same peptide sequence, for example
+    // two localizations of a modification) are never a near tie: whichever wins, the sequence
+    // is the same.
+    let is_near_tie = |winner: usize, loser: usize| {
+        let same_group = !tie_group.is_empty() && tie_group[winner] == tie_group[loser];
+        !same_group && proba[loser] < tie_ratio * proba[winner]
+    };
+
     let swept: Vec<Vec<bool>> = windows
         .par_iter()
         .map(|rows| {
@@ -151,6 +184,7 @@ pub fn compete_for_fragments(
                 fragment_mz,
                 rt_tol_seconds,
                 mass_tol_ppm,
+                is_near_tie,
             )
         })
         .collect();

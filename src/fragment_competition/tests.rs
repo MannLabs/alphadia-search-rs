@@ -37,6 +37,8 @@ fn compete(
         &window_groups,
         3.0,
         15.0,
+        1.0,
+        &[],
     )
 }
 
@@ -427,4 +429,103 @@ fn test_mass_tolerance_boundary() {
     )
     .unwrap();
     assert_eq!(valid, vec![true, false]);
+}
+
+/// Lets candidates that share all ions at the same RT in one window compete, with the given
+/// near-tie settings.
+fn compete_near_tie(proba: &[f64], tie_ratio: f64, tie_group: &[i64]) -> Result<Vec<bool>, String> {
+    let n = proba.len();
+    let idx: Vec<i64> = (0..n as i64).collect();
+    compete_for_fragments(
+        &vec![500.0; n],
+        &idx,
+        proba,
+        &vec![10.0; n],
+        &idx.iter().map(|i| i * 10).collect::<Vec<_>>(),
+        &idx.iter().map(|i| (i + 1) * 10).collect::<Vec<_>>(),
+        &shared_fragments(n),
+        &WindowGroups::new(&single_window()),
+        3.0,
+        15.0,
+        tie_ratio,
+        tie_group,
+    )
+}
+
+#[test]
+fn test_near_tie_removes_the_winner_too() {
+    // Given: the best candidate is 2 times better than the second and 10 times better than the
+    // third
+    let proba = [0.01, 0.02, 0.1];
+
+    // When: they compete with a tie ratio of 3
+    let valid = compete_near_tie(&proba, 3.0, &[]).unwrap();
+
+    // Then: the second candidate is a near tie of the winner, so the winner is removed too, and
+    // the candidates it invalidated stay removed
+    assert_eq!(valid, vec![false, false, false]);
+}
+
+#[test]
+fn test_tie_ratio_of_one_keeps_every_winner() {
+    // Given: the best candidate is only 2 times better than the second
+    let proba = [0.01, 0.02, 0.1];
+
+    // When: they compete with a tie ratio of 1
+    let valid = compete_near_tie(&proba, 1.0, &[]).unwrap();
+
+    // Then: there is no near-tie rule, the best candidate wins
+    assert_eq!(valid, vec![true, false, false]);
+}
+
+#[test]
+fn test_near_tie_limit_is_exclusive() {
+    // Given: the best candidate is exactly 2 times better than the second
+    let proba = [0.01, 0.02, 0.1];
+
+    // When: they compete with a tie ratio of 2
+    let valid = compete_near_tie(&proba, 2.0, &[]).unwrap();
+
+    // Then: exactly 2 times better is not a near tie, the winner stays
+    assert_eq!(valid, vec![true, false, false]);
+}
+
+#[test]
+fn test_near_tie_spares_candidates_of_the_same_group() {
+    // Given: the best candidate is 2 times better than the other
+    let proba = [0.01, 0.02];
+
+    // When: they compete with a tie ratio of 3, in different groups and in the same group
+    let different_groups = compete_near_tie(&proba, 3.0, &[7, 8]).unwrap();
+    let same_group = compete_near_tie(&proba, 3.0, &[7, 7]).unwrap();
+
+    // Then: in different groups both are removed. In the same group (e.g. two localizations of
+    // a modification) the better one stays
+    assert_eq!(different_groups, vec![false, false]);
+    assert_eq!(same_group, vec![true, false]);
+}
+
+#[test]
+fn test_near_tie_with_another_group_removes_the_winner() {
+    // Given: the winner has a near tie in its own group and a near tie in another group
+    let proba = [0.01, 0.02, 0.02];
+    let tie_group = [7, 7, 8];
+
+    // When: they compete with a tie ratio of 3
+    let valid = compete_near_tie(&proba, 3.0, &tie_group).unwrap();
+
+    // Then: the near tie of the other group removes the winner
+    assert_eq!(valid, vec![false, false, false]);
+}
+
+#[test]
+fn test_tie_group_needs_one_value_per_candidate() {
+    let err = compete_near_tie(&[0.01, 0.02], 3.0, &[7]).unwrap_err();
+    assert!(err.contains("tie_group"), "{err}");
+}
+
+#[test]
+fn test_nan_tie_ratio_is_rejected() {
+    let err = compete_near_tie(&[0.01, 0.02], f64::NAN, &[]).unwrap_err();
+    assert!(err.contains("tie_ratio"), "{err}");
 }

@@ -42,6 +42,7 @@ fn numbered_calibration_feature() -> CandidateFeature {
         ms1_apex: None,
         apex_coincidence: None,
         scan_context: None,
+        reference_shape: None,
     }
 }
 
@@ -118,6 +119,33 @@ fn numbered_full_feature() -> CandidateFeature {
             scan_log_candidates: 69.0,
             claim_rarity: 70.0,
         }),
+        reference_shape: Some(ReferenceShapeFeatures {
+            ref_best_sum: 71.0,
+            ref_best_sum_top: 72.0,
+            ref_best_lib: 73.0,
+            ref_best_rank: 74.0,
+            ref_best_1: 75.0,
+            ref_best_2: 76.0,
+            ref_best_3: 77.0,
+            ref_best_4: 78.0,
+            ref_best_5: 79.0,
+            ref_pair_mean_top: 80.0,
+            ref_pair_lib: 81.0,
+            ref_weighted_lib: 82.0,
+            ref_weighted_mean_top: 83.0,
+            ref_weighted_coeluting: 84.0,
+            ref_fit_cosine: 85.0,
+            ref_fit_cosine_sqrt: 86.0,
+            ref_fit_clipped: 87.0,
+            ref_fit_explained: 88.0,
+            ref_fit_residual: 89.0,
+            ref_weighted_apex_off: 90.0,
+            ref_snr_lib: 91.0,
+            ref_snr_top: 92.0,
+            ref_snr_count: 93.0,
+            ref_snr_profile: 94.0,
+            ref_missing_lib: 95.0,
+        }),
     }
 }
 
@@ -182,7 +210,8 @@ fn test_full_feature_names_are_the_names_of_its_blocks_in_order() {
             Ms1Features::NAMES,
             DetectionFeatures::NAMES,
             ApexCoincidenceFeatures::NAMES,
-            ScanContextFeatures::NAMES
+            ScanContextFeatures::NAMES,
+            ReferenceShapeFeatures::NAMES
         ]
         .concat()
     );
@@ -261,13 +290,21 @@ fn test_full_appends_the_ms1_and_detection_blocks_after_the_fragment_isotope_blo
     // given / when
     let names = FeatureSet::Full.feature_names();
 
-    // then: the columns before them keep their positions, and the apex-coincidence and scan-context blocks follow them
-    let num_after = ApexCoincidenceFeatures::NAMES.len() + ScanContextFeatures::NAMES.len();
+    // then: the columns before them keep their positions, and the apex-coincidence, scan-context and reference-shape
+    // blocks follow them
+    let num_after = ApexCoincidenceFeatures::NAMES.len()
+        + ScanContextFeatures::NAMES.len()
+        + ReferenceShapeFeatures::NAMES.len();
     let num_before = names.len() - 13 - num_after;
     assert_eq!(names[num_before - 1], "mminus1_intensity_share");
     assert_eq!(
         names[names.len() - num_after..],
-        [ApexCoincidenceFeatures::NAMES, ScanContextFeatures::NAMES].concat()
+        [
+            ApexCoincidenceFeatures::NAMES,
+            ScanContextFeatures::NAMES,
+            ReferenceShapeFeatures::NAMES
+        ]
+        .concat()
     );
     assert_eq!(
         names[num_before..names.len() - num_after],

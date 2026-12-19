@@ -76,7 +76,7 @@ pub struct PeakGroupObservation {
     /// detection slice: only with the detection block in the feature set
     pub detection: Option<DetectionObservation>,
     /// fragment XICs over the cycles of the apex-coincidence block (`apex_coincidence::cycle_range`): only with that block in
-    /// the feature set
+    /// the feature set. The reference-shape block reads them too.
     pub context_xic: Option<ContextXic>,
 }
 

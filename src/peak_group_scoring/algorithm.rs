@@ -17,6 +17,7 @@ use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureColl
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
+use crate::peak_group_scoring::reference_shape::calculate_reference_shape_features;
 use crate::peak_group_scoring::ms1::{
     calculate_ms1_apex_features, calculate_ms1_features, fragment_position, Ms1ApexFeatures,
     Ms1Features,
@@ -285,6 +286,14 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         );
     }
 
+    let reference_shape = observation.context_xic.as_ref().map(|context| {
+        calculate_reference_shape_features(
+            &context.dense_xic,
+            candidate.cycle_center - context.cycle_start,
+            &precursor.fragment_intensity,
+        )
+    });
+
     let apex_coincidence = observation.context_xic.as_ref().map(|context| {
         calculate_apex_coincidence_features(
             &context.dense_xic,
@@ -365,6 +374,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         apex_coincidence,
         // set with the whole block by set_cross_candidate_features
         scan_context: None,
+        reference_shape,
     };
     Some((feature, cross_candidate_input))
 }

@@ -1,5 +1,4 @@
-//! One rule for "which isolation window is this precursor in", shared by the window-share features and fragment
-//! competition.
+//! One rule for "which isolation window is this precursor in", for the window-share features.
 //!
 //! A precursor's **window group** is the set of isolation windows `[lower, upper)` that contain its m/z. These are
 //! the quadrupole observations its XICs are read from. Every m/z has exactly one group. Without overlap, a group is

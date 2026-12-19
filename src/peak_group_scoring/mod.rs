@@ -23,6 +23,7 @@ pub mod parameters;
 pub mod scan_context;
 #[cfg(test)]
 pub(crate) mod tests;
+pub mod trace_export;
 pub mod utils;
 pub mod window_share;
 pub use feature_set::FeatureSet;
@@ -54,6 +55,42 @@ impl PeakGroupScoring {
                 lib,
                 candidates,
                 &algorithm::RunInputs::for_tims(data, &self.params),
+            ),
+        }
+    }
+
+    /// Research export: the fragment XICs and mass errors of `candidates` around their apex, see `trace_export`.
+    pub fn export_fragment_traces(
+        &self,
+        py: Python,
+        dia_data: AnyDIAData<'_>,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        half_width: usize,
+        wide_half_width: usize,
+        wide_tolerance: f32,
+    ) -> PyResult<Py<PyAny>> {
+        let window = trace_export::TraceExportWindow {
+            half_width,
+            wide_half_width,
+            wide_tolerance,
+        };
+        match dia_data {
+            AnyDIAData::Dia(ref data) => trace_export::export_fragment_traces(
+                py,
+                &self.params,
+                &**data,
+                lib,
+                candidates,
+                &window,
+            ),
+            AnyDIAData::Tims(ref data) => trace_export::export_fragment_traces(
+                py,
+                &self.params,
+                &**data,
+                lib,
+                candidates,
+                &window,
             ),
         }
     }

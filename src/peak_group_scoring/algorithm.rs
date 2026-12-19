@@ -17,6 +17,7 @@ use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureColl
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
 use crate::peak_group_scoring::library_agreement::calculate_library_agreement_features;
+use crate::peak_group_scoring::mass_evidence::{calculate_mass_evidence_features, mass_evidence};
 use crate::peak_group_scoring::ms1::{
     calculate_ms1_apex_features, calculate_ms1_features, fragment_position, Ms1ApexFeatures,
     Ms1Features,
@@ -160,6 +161,7 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
         set_cross_candidate_features(
             params.feature_set,
             params.top_k_fragments,
+            params.mass_tolerance,
             &mut features,
             inputs,
         );
@@ -349,6 +351,21 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         features
     });
 
+    let mass = observation.wide.as_ref().map(|wide| {
+        let apex_col = candidate.cycle_center.saturating_sub(candidate.cycle_start);
+        let monoisotopic = observation.monoisotopic_xic();
+        if apex_col < monoisotopic.ncols() {
+            cross_candidate_input.mass = mass_evidence(
+                &monoisotopic.column(apex_col).to_vec(),
+                &observation.dense_mz.column(apex_col).to_vec(),
+                &precursor.fragment_mz,
+                &precursor.fragment_number,
+                candidate.score,
+            );
+        }
+        calculate_mass_evidence_features(wide, params.mass_tolerance)
+    });
+
     let feature = CandidateFeature {
         precursor_idx: candidate.precursor_idx,
         rank: candidate.rank,
@@ -365,6 +382,8 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         apex_coincidence,
         // set with the whole block by set_cross_candidate_features
         scan_context: None,
+        // model values set by set_cross_candidate_features
+        mass_evidence: mass,
     };
     Some((feature, cross_candidate_input))
 }

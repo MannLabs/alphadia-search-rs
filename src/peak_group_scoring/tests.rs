@@ -1665,6 +1665,7 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
         detection: Some(Default::default()),
         apex_coincidence: None,
         scan_context: None,
+        mass_evidence: None,
     };
     let mut features = vec![candidate(), candidate()];
     let inputs = vec![
@@ -1680,7 +1681,7 @@ fn test_set_cross_candidate_features_sets_the_whole_window_share_block() {
         },
     ];
 
-    set_cross_candidate_features(FeatureSet::Full, 12, &mut features, inputs);
+    set_cross_candidate_features(FeatureSet::Full, 12, 10.0, &mut features, inputs);
 
     let low = features[0].window_share.unwrap();
     let high = features[1].window_share.unwrap();
@@ -1709,6 +1710,7 @@ fn test_set_cross_candidate_features_sets_the_whole_scan_context_block() {
         ms1_apex: None,
         apex_coincidence: None,
         scan_context: None,
+        mass_evidence: None,
     };
     let mut features = vec![candidate(), candidate(), candidate()];
     let inputs = [(1, 5), (1, 5), (2, 5)]
@@ -1720,7 +1722,7 @@ fn test_set_cross_candidate_features_sets_the_whole_scan_context_block() {
         .collect();
 
     // When: the cross-candidate features are set
-    set_cross_candidate_features(FeatureSet::Full, 12, &mut features, inputs);
+    set_cross_candidate_features(FeatureSet::Full, 12, 10.0, &mut features, inputs);
 
     // Then: every candidate has the block, with the count of its own scan
     let scan_log_candidates: Vec<f32> = features
@@ -1775,6 +1777,7 @@ fn test_set_cross_candidate_features_fills_the_faint_terms_from_the_evidence() {
             ..Default::default()
         }),
         scan_context: None,
+        mass_evidence: None,
     };
     let evidence = [detection_evidence(1000.0), detection_evidence(0.0)];
     let mut features = vec![candidate(), candidate()];
@@ -1788,7 +1791,7 @@ fn test_set_cross_candidate_features_fills_the_faint_terms_from_the_evidence() {
         .collect();
 
     // when
-    set_cross_candidate_features(FeatureSet::Full, 12, &mut features, inputs);
+    set_cross_candidate_features(FeatureSet::Full, 12, 10.0, &mut features, inputs);
 
     // then: the faint terms are those of the model fitted on all evidence, the shadow share is kept
     let model = DetectionModel::fit(&evidence.iter().collect::<Vec<_>>());
@@ -2649,6 +2652,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         detection: Some(Default::default()),
         apex_coincidence: None,
         scan_context: None,
+        mass_evidence: None,
     };
     let evidence = vec![
         vec![fragment(90, true, true), fragment(0, false, false)],
@@ -2666,7 +2670,7 @@ fn test_set_cross_candidate_features_fits_noise_model_on_non_best_candidates() {
         })
         .collect();
 
-    set_cross_candidate_features(FeatureSet::Full, 12, &mut features, inputs);
+    set_cross_candidate_features(FeatureSet::Full, 12, 10.0, &mut features, inputs);
 
     // the best candidate (rank 0) is scored by the model but not part of its fit
     let model = IonNoiseModel::fit(

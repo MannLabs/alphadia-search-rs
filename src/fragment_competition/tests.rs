@@ -1,8 +1,11 @@
-//! These tests cover the two competition criteria (shared ions and retention time), the
-//! tolerance and threshold limits, the winner of a conflict, and the rejected inputs.
+//! These tests cover the competition criteria (shared windows, shared ions and retention
+//! time), the tolerance and threshold limits, the winner of a conflict, and the rejected inputs.
 
-use super::algorithm::compete_for_fragments;
+use super::algorithm::{compete_for_fragments, rt_tolerance};
 use crate::window_groups::WindowGroups;
+
+/// The charge of the candidates of `compete`. Its isotopes reach 1 m/z above the precursor.
+const CHARGE: u8 = 2;
 
 /// One window that contains all candidates. Only RT and overlap decide the result.
 fn single_window() -> Vec<[f32; 2]> {
@@ -28,6 +31,7 @@ fn compete(
     let window_groups = WindowGroups::new(windows);
     compete_for_fragments(
         precursor_mz,
+        &vec![CHARGE; precursor_mz.len()],
         precursor_idx,
         proba,
         rt,
@@ -185,9 +189,12 @@ fn test_candidates_in_different_windows_do_not_compete() {
 }
 
 #[test]
-fn test_candidates_in_a_window_overlap_compete_only_with_each_other() {
+fn test_candidates_in_a_window_overlap_compete_in_both_windows() {
     // windows [90, 110) and [105, 130): 107 and 108 are in both, 100 and 120 in one each
     let windows = [[90.0, 110.0], [105.0, 130.0]];
+
+    // 100 wins window 0 and invalidates 107 and 108. 120 meets only those two, which already
+    // lost, so it keeps its fragments.
     let valid = compete(
         &[100.0, 107.0, 108.0, 120.0],
         &[0, 1, 2, 3],
@@ -199,7 +206,101 @@ fn test_candidates_in_a_window_overlap_compete_only_with_each_other() {
         &windows,
     )
     .unwrap();
-    assert_eq!(valid, vec![true, true, false, true]);
+    assert_eq!(valid, vec![true, false, false, true]);
+
+    // 107 is the best. It is in both windows, so it invalidates the candidates of both.
+    let valid = compete(
+        &[100.0, 107.0, 108.0, 120.0],
+        &[0, 1, 2, 3],
+        &[0.2, 0.1, 0.3, 0.4],
+        &[10.0; 4],
+        &[0, 10, 20, 30],
+        &[10, 20, 30, 40],
+        &shared_fragments(4),
+        &windows,
+    )
+    .unwrap();
+    assert_eq!(valid, vec![false, true, false, false]);
+}
+
+#[test]
+fn test_isotopes_in_the_next_window_compete_there() {
+    // windows [90, 110) and [110, 130), charge 2: the isotopes of 109.5 are at 110.0 and 110.5
+    let windows = [[90.0, 110.0], [110.0, 130.0]];
+    let valid = compete(
+        &[109.5, 115.0],
+        &[0, 1],
+        &[0.1, 0.2],
+        &[10.0, 10.0],
+        &[0, 10],
+        &[10, 20],
+        &shared_fragments(2),
+        &windows,
+    )
+    .unwrap();
+    assert_eq!(valid, vec![true, false]);
+
+    // The second isotope of 108.5 is at 109.5, still in window 0.
+    let valid = compete(
+        &[108.5, 115.0],
+        &[0, 1],
+        &[0.1, 0.2],
+        &[10.0, 10.0],
+        &[0, 10],
+        &[10, 20],
+        &shared_fragments(2),
+        &windows,
+    )
+    .unwrap();
+    assert_eq!(valid, vec![true, true]);
+}
+
+#[test]
+fn test_higher_charge_keeps_isotopes_in_the_window() {
+    // window [110, 130) starts 1 m/z above 109; at charge 3 the second isotope is at 109.67
+    let windows = [[90.0, 110.0], [110.0, 130.0]];
+    let valid = compete_for_fragments(
+        &[109.0, 115.0],
+        &[3, 3],
+        &[0, 1],
+        &[0.1, 0.2],
+        &[10.0, 10.0],
+        &[0, 10],
+        &[10, 20],
+        &shared_fragments(2),
+        &WindowGroups::new(&windows),
+        3.0,
+        15.0,
+    )
+    .unwrap();
+    assert_eq!(valid, vec![true, true]);
+}
+
+#[test]
+fn test_rt_tolerance_follows_the_cycle_time() {
+    // A slow cycle: 2.5 cycles of 4 s are longer than 3 s.
+    assert_eq!(rt_tolerance(3.0, 2.5, 4.0), 10.0);
+    // A fast cycle: 2.5 cycles of 1 s are shorter than 3 s.
+    assert_eq!(rt_tolerance(3.0, 2.5, 1.0), 3.0);
+}
+
+#[test]
+fn test_zero_charge_is_rejected() {
+    let error = compete_for_fragments(
+        &[500.0, 500.0],
+        &[2, 0],
+        &[0, 1],
+        &[0.1, 0.2],
+        &[10.0, 10.0],
+        &[0, 10],
+        &[10, 20],
+        &shared_fragments(2),
+        &WindowGroups::new(&single_window()),
+        3.0,
+        15.0,
+    )
+    .unwrap_err();
+    assert!(error.contains("precursor_charge"));
 }
 
 #[test]

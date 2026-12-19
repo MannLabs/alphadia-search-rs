@@ -69,3 +69,22 @@ fn test_of_observations_groups_the_isolation_windows_of_the_observations() {
         assert_eq!(groups.group_of(mz), expected.group_of(mz), "{mz}");
     }
 }
+
+#[test]
+fn test_windows_holding_a_range_lists_every_window_it_touches() {
+    // given: two overlapping windows, an MS1 scan without isolation, and a third window
+    let groups = WindowGroups::new(&[
+        [400.0, 425.0],
+        [424.0, 450.0],
+        [f32::NAN, f32::NAN],
+        [450.0, 475.0],
+    ]);
+
+    // when / then
+    assert_eq!(groups.windows_holding(410.0, 411.0), vec![0]);
+    assert_eq!(groups.windows_holding(424.5, 424.5), vec![0, 1]);
+    assert_eq!(groups.windows_holding(423.0, 424.0), vec![0, 1]);
+    assert_eq!(groups.windows_holding(449.0, 450.0), vec![1, 3]);
+    assert_eq!(groups.windows_holding(475.0, 480.0), Vec::<usize>::new());
+    assert_eq!(groups.num_windows(), 4);
+}

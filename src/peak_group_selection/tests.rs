@@ -1,13 +1,13 @@
 use super::algorithm::{
-    add_rt_log_prior, apex_hits, best_window_score, candidate_cycle_limits, find_local_maxima,
-    separate_peaks, student_t_log_prior,
+    add_rt_log_prior, apex_hits, apex_window, candidate_cycle_limits, find_local_maxima,
+    find_local_maxima_2d, matched_filter_score, separate_peaks, separate_peaks_2d,
+    student_t_log_prior,
 };
 use super::parameters::SelectionParameters;
 use super::score_model::PeakMeasures;
 use crate::kernel::GaussianKernel;
 use crate::traits::MobilityBinnedXics;
-use numpy::ndarray::Array3;
-use numpy::ndarray::{arr1, Array2};
+use numpy::ndarray::{arr1, arr2, Array2, Array3};
 use pyo3::types::{PyDict, PyDictMethods};
 use pyo3::Python;
 
@@ -391,63 +391,6 @@ fn test_min_prominence_default_and_update() {
     });
 }
 
-/// Three mobility bins of one scan each, with one fragment over 9 cycles and a peak at cycle 4 in bin 2.
-fn binned_with_a_peak_in_the_last_bin() -> MobilityBinnedXics {
-    let mut xics = Array3::<f32>::zeros((3, 1, 9));
-    for (cycle, intensity) in [(3, 50.0), (4, 100.0), (5, 50.0)] {
-        xics[[2, 0, cycle]] = intensity;
-    }
-    MobilityBinnedXics {
-        xics,
-        scans: vec![0..1, 1..2, 2..3],
-    }
-}
-
-#[test]
-fn test_best_window_score_takes_the_window_of_the_peak() {
-    // Given a peak in the last of three mobility bins
-    let binned = binned_with_a_peak_in_the_last_bin();
-    let kernel = GaussianKernel::new(1.0, 1.0, 5, 1.0);
-
-    // When every cycle is scored in its best window of two bins
-    let (score, windows) = best_window_score(&kernel, &binned, &[1.0], |_| 0.0);
-
-    // Then the apex scores in the window that holds the peak
-    assert_eq!(score.len(), 9);
-    assert_eq!(windows[4], 1..3);
-}
-
-#[test]
-fn test_best_window_score_adds_the_prior_of_the_window() {
-    // Given a peak in the last bin, and a prior that rules out the window holding it
-    let binned = binned_with_a_peak_in_the_last_bin();
-    let kernel = GaussianKernel::new(1.0, 1.0, 5, 1.0);
-    let prior = |bins: &std::ops::Range<usize>| if bins.end == 3 { -1000.0 } else { 0.0 };
-
-    // When every cycle is scored in its best window
-    let (_, windows) = best_window_score(&kernel, &binned, &[1.0], prior);
-
-    // Then the apex scores in the other window
-    assert_eq!(windows[4], 0..2);
-}
-
-#[test]
-fn test_best_window_score_without_bins_is_empty() {
-    // Given no mobility bins, as for a library mobility outside the scans of the run
-    let binned = MobilityBinnedXics {
-        xics: Array3::zeros((0, 1, 9)),
-        scans: Vec::new(),
-    };
-    let kernel = GaussianKernel::new(1.0, 1.0, 5, 1.0);
-
-    // When the cycles are scored
-    let (score, windows) = best_window_score(&kernel, &binned, &[1.0], |_| 0.0);
-
-    // Then there is no score to find a peak in
-    assert!(score.is_empty());
-    assert!(windows.is_empty());
-}
-
 #[test]
 fn test_student_t_log_prior_is_zero_at_the_prediction_and_falls_away_from_it() {
     // Given a prior of scale 0.02 and 4 degrees of freedom
@@ -458,4 +401,116 @@ fn test_student_t_log_prior_is_zero_at_the_prediction_and_falls_away_from_it() {
     let far = student_t_log_prior(0.04, 0.02, 4.0);
     assert!(far < near && near < 0.0);
     assert_eq!(student_t_log_prior(-0.02, 0.02, 4.0), near);
+}
+
+/// Binned XICs of one fragment over 5 cycles, with bin `b` on the scans `10 * b..10 * (b + 1)`.
+fn binned(num_bins: usize, peaks: &[(usize, usize, f32)]) -> MobilityBinnedXics {
+    let mut xics = Array3::zeros((num_bins, 1, 5));
+    for &(bin, cycle, intensity) in peaks {
+        xics[[bin, 0, cycle]] = intensity;
+    }
+    MobilityBinnedXics {
+        xics,
+        scans: (0..num_bins).map(|bin| 10 * bin..10 * (bin + 1)).collect(),
+    }
+}
+
+fn narrow_kernel() -> GaussianKernel {
+    GaussianKernel::new(1.0, 1.0, 3, 1.0)
+}
+
+#[test]
+fn test_matched_filter_score_is_best_in_the_bin_of_the_peak() {
+    // Given: a peak in bin 2 of 5 bins at cycle 2
+    let binned_xics = binned(5, &[(2, 2, 1000.0)]);
+
+    // When: the matched filter score is calculated
+    let score = matched_filter_score(&narrow_kernel(), &binned_xics, &[1.0]);
+
+    // Then: at cycle 2 the score is best in bin 2, the same in its neighbours, and zero two bins away
+    assert_eq!(score.dim(), (5, 5));
+    assert!(score[[2, 2]] > score[[1, 2]]);
+    assert_eq!(score[[1, 2]], score[[3, 2]]);
+    assert!(score[[1, 2]] > 0.0);
+    assert_eq!(score[[0, 2]], 0.0);
+}
+
+#[test]
+fn test_find_local_maxima_2d_in_descending_order() {
+    // Given: a score with maxima at (0, 1) and (2, 3), and its highest value in the last cycle
+    let score = arr2(&[
+        [0.0, 5.0, 1.0, 0.0, 9.0],
+        [0.0, 1.0, 1.0, 1.0, 0.0],
+        [0.0, 0.5, 0.0, 7.0, 0.0],
+    ]);
+
+    // When: the local maxima are found
+    let maxima = find_local_maxima_2d(&score);
+
+    // Then: the border bin 0 holds a maximum, the last cycle holds none, and the better maximum is first
+    assert_eq!(maxima, vec![(2, 3), (0, 1)]);
+}
+
+#[test]
+fn test_separate_peaks_2d_keeps_coeluting_peaks_at_different_mobility() {
+    // Given: two coeluting peaks in bins 0 and 3, with a mobility valley between them
+    let score = arr2(&[
+        [0.0, 8.0, 0.0],
+        [0.0, 3.0, 0.0],
+        [0.0, 3.0, 0.0],
+        [0.0, 6.0, 0.0],
+    ]);
+    let maxima = find_local_maxima_2d(&score);
+
+    // When: the separate peaks are selected
+    let peaks = separate_peaks_2d(&score, &maxima, 2.0, 3);
+
+    // Then: both peaks are candidates
+    assert_eq!(peaks, vec![(0, 1), (3, 1)]);
+}
+
+#[test]
+fn test_separate_peaks_2d_rejects_a_peak_without_valley() {
+    // Given: a better peak at bin 0, cycle 1 and a smaller maximum at bin 1, cycle 3 on its tail
+    let score = arr2(&[
+        [0.0, 9.0, 8.0, 7.0, 6.0, 0.0],
+        [0.0, 7.0, 7.5, 8.2, 6.0, 0.0],
+    ]);
+    let maxima = find_local_maxima_2d(&score);
+    assert_eq!(maxima, vec![(0, 1), (1, 3)]);
+
+    // When: the separate peaks are selected with a prominence of 2
+    let peaks = separate_peaks_2d(&score, &maxima, 2.0, 3);
+
+    // Then: the maximum on the tail is not a candidate
+    assert_eq!(peaks, vec![(0, 1)]);
+}
+
+#[test]
+fn test_apex_window_is_centred_on_the_mobility_apex() {
+    // Given: 4 bins of 10 scans and scores at cycle 0 that are symmetric around bin 1, or higher towards bin 2
+    let scans: Vec<_> = (0..4).map(|bin| 10 * bin..10 * (bin + 1)).collect();
+    let symmetric = arr2(&[[2.0], [4.0], [2.0], [0.0]]);
+    let towards_bin_2 = arr2(&[[2.0], [4.0], [3.0], [0.0]]);
+
+    // When: the windows of the peak in bin 1 are calculated
+    let centred = apex_window(&symmetric, &scans, 1, 0);
+    let shifted = apex_window(&towards_bin_2, &scans, 1, 0);
+
+    // Then: the windows are two bins wide around the apex, which moves towards the higher neighbour
+    assert_eq!(centred, 5..25);
+    assert_eq!(shifted, 7..27);
+}
+
+#[test]
+fn test_apex_window_in_a_border_bin_stays_within_the_scans() {
+    // Given: 3 bins of 10 scans with the best score in the first bin
+    let scans: Vec<_> = (0..3).map(|bin| 10 * bin..10 * (bin + 1)).collect();
+    let score = arr2(&[[4.0], [2.0], [0.0]]);
+
+    // When: the window of the peak in bin 0 is calculated
+    let window = apex_window(&score, &scans, 0, 0);
+
+    // Then: the window starts at the first scan
+    assert_eq!(window, 0..15);
 }

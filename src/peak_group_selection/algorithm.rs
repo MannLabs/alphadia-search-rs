@@ -1,6 +1,5 @@
 use numpy::ndarray::{s, Array1, Array2, Axis};
 use rayon::prelude::*;
-use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -28,11 +27,10 @@ use super::SelectionParameters;
 const NUM_SAMPLED_PRECURSORS: usize = 1_000_000;
 
 /// Ion mobility bins per mobility peak width (FWHM) in which selection extracts the fragment traces.
-///
-/// A mobility window of selection is two neighbouring bins, and so one peak width wide. A mobility peak is then within
-/// one window wherever it falls between the bins.
 const MOBILITY_BINS_PER_FWHM: f32 = 2.0;
-const MOBILITY_BINS_PER_WINDOW: usize = 2;
+/// The weights of a bin and its two neighbours in the mobility score of the bin: a Gaussian with a FWHM of two bins,
+/// and so of one mobility peak width.
+const MOBILITY_FILTER_WEIGHTS: [f32; 3] = [0.5, 1.0, 0.5];
 
 /// The cycle range [start, stop) of a candidate: peak_length cycles on each side of its apex, clipped to the run.
 ///
@@ -72,85 +70,138 @@ pub(super) fn student_t_log_prior(deviation: f32, scale: f32, df: f32) -> f32 {
     -0.5 * (df + 1.0) * (1.0 + deviation * deviation / df).ln()
 }
 
-/// The selection score of every cycle in its best mobility window, and the window of each cycle.
+/// The selection score of every mobility bin (rows) and cycle (columns), for a mobility peak with its apex in the bin.
 ///
-/// The windows are `MOBILITY_BINS_PER_WINDOW` neighbouring bins of `binned`, as ranges of bins. The score of a window
-/// is the dot-product score of its summed fragment traces plus `window_log_prior` of the window. Without bins there is
-/// no window, and the score is empty.
-pub(super) fn best_window_score(
+/// The score of a bin is the dot-product score of the convolved fragment traces of the bin and its neighbours,
+/// weighted by `MOBILITY_FILTER_WEIGHTS`. Ions at different mobilities thus give separate maxima.
+pub(super) fn matched_filter_score(
     kernel: &GaussianKernel,
     binned: &MobilityBinnedXics,
     fragment_intensity: &[f32],
-    window_log_prior: impl Fn(&Range<usize>) -> f32,
-) -> (Array1<f32>, Vec<Range<usize>>) {
-    let num_bins = binned.scans.len();
-    if num_bins == 0 {
-        return (Array1::zeros(0), Vec::new());
-    }
+) -> Array2<f32> {
+    let (num_bins, num_fragments, num_cycles) = binned.xics.dim();
     let convolved: Vec<Array2<f32>> = binned
         .xics
         .axis_iter(Axis(0))
         .map(|bin| convolution(kernel, &bin.to_owned()))
         .collect();
-    let num_cycles = binned.xics.dim().2;
-    let mut best = Array1::from_elem(num_cycles, f32::NEG_INFINITY);
-    let mut best_window = vec![0..0; num_cycles];
-    for first in 0..num_bins.saturating_sub(MOBILITY_BINS_PER_WINDOW - 1).max(1) {
-        let window = first..(first + MOBILITY_BINS_PER_WINDOW).min(num_bins);
-        let window_xic = convolved[window.clone()]
-            .iter()
-            .fold(Array2::zeros(convolved[first].raw_dim()), |sum, bin| {
-                sum + bin
+    let mut score = Array2::<f32>::zeros((num_bins, num_cycles));
+    for bin in 0..num_bins {
+        let mut xic = Array2::<f32>::zeros((num_fragments, num_cycles));
+        for (offset, &weight) in MOBILITY_FILTER_WEIGHTS.iter().enumerate() {
+            if let Some(neighbour) = (bin + offset).checked_sub(1).filter(|&b| b < num_bins) {
+                xic.scaled_add(weight, &convolved[neighbour]);
+            }
+        }
+        score
+            .row_mut(bin)
+            .assign(&axis_log_dot_product(&xic, fragment_intensity));
+    }
+    score
+}
+
+/// The local maxima of a score over mobility bins (rows) and cycles (columns) as (bin, cycle), in descending score
+/// order.
+///
+/// A local maximum is strictly higher than its direct neighbours, also the diagonal ones. As in `find_local_maxima`,
+/// the first and the last cycle are no maxima. A bin at the border of the mobility range can be a maximum.
+pub(super) fn find_local_maxima_2d(score: &Array2<f32>) -> Vec<(usize, usize)> {
+    let (num_bins, num_cycles) = score.dim();
+    let mut maxima = Vec::new();
+    if num_cycles < 3 {
+        return maxima;
+    }
+    for bin in 0..num_bins {
+        for cycle in 1..num_cycles - 1 {
+            let value = score[[bin, cycle]];
+            let is_maximum = (bin.saturating_sub(1)..min(bin + 2, num_bins)).all(|other_bin| {
+                (cycle - 1..cycle + 2).all(|other_cycle| {
+                    (other_bin == bin && other_cycle == cycle)
+                        || score[[other_bin, other_cycle]] < value
+                })
             });
-        let prior = window_log_prior(&window);
-        let score = axis_log_dot_product(&window_xic, fragment_intensity);
-        for (cycle, &value) in score.iter().enumerate() {
-            if value + prior > best[cycle] {
-                best[cycle] = value + prior;
-                best_window[cycle] = window.clone();
+            if is_maximum {
+                maxima.push((bin, cycle));
             }
         }
     }
-    (best, best_window)
+    maxima.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
+    maxima
 }
 
-/// The fragment traces (fragments x cycles) that selection scores a precursor on.
-enum Traces {
-    /// the traces over the whole search window, for data without ion mobility
-    Dense(Array2<f32>),
-    /// the traces per ion mobility bin, and the bins of the best mobility window of every cycle
-    Binned {
-        binned: MobilityBinnedXics,
-        windows: Vec<Range<usize>>,
-    },
-}
-
-impl Traces {
-    /// The traces that the score of column `offset` is from.
-    fn xic_at(&self, offset: usize) -> Cow<'_, Array2<f32>> {
-        match self {
-            Traces::Dense(xic) => Cow::Borrowed(xic),
-            Traces::Binned { binned, windows } => Cow::Owned(
-                binned
-                    .xics
-                    .slice(s![windows[offset].clone(), .., ..])
-                    .sum_axis(Axis(0)),
-            ),
+/// The first `count` maxima that are separate peaks, in the order of `maxima`.
+///
+/// A maximum is a separate peak if the score falls by `min_prominence` or more below it towards each better separate
+/// peak, in retention time or in mobility. In retention time, the score of a cycle is its best score over all bins.
+/// In mobility, the score falls at the cycle of the maximum.
+pub(super) fn separate_peaks_2d(
+    score: &Array2<f32>,
+    maxima: &[(usize, usize)],
+    min_prominence: f32,
+    count: usize,
+) -> Vec<(usize, usize)> {
+    let best_over_bins = score.fold_axis(Axis(0), f32::NEG_INFINITY, |&a, &b| a.max(b));
+    let mut peaks: Vec<(usize, usize)> = Vec::with_capacity(count.min(maxima.len()));
+    for &(bin, cycle) in maxima {
+        if peaks.len() == count {
+            break;
+        }
+        let valley_limit = score[[bin, cycle]] - min_prominence;
+        let is_separate = peaks.iter().all(|&(better_bin, better_cycle)| {
+            let rt_valley = (cycle.min(better_cycle) + 1..cycle.max(better_cycle))
+                .any(|between| best_over_bins[between] <= valley_limit);
+            let mobility_valley = (bin.min(better_bin) + 1..bin.max(better_bin))
+                .any(|between| score[[between, cycle]] <= valley_limit);
+            rt_valley || mobility_valley
+        });
+        if is_separate {
+            peaks.push((bin, cycle));
         }
     }
-
-    /// The scans of the mobility window that the score of column `offset` is from. None without ion mobility.
-    fn scans_at(&self, offset: usize) -> Option<Range<usize>> {
-        match self {
-            Traces::Dense(_) => None,
-            Traces::Binned { binned, windows } => Some(window_scans(binned, &windows[offset])),
-        }
-    }
+    peaks
 }
 
-/// The scans of the mobility bins `bins` of `binned`.
-fn window_scans(binned: &MobilityBinnedXics, bins: &Range<usize>) -> Range<usize> {
-    binned.scans[bins.start].start..binned.scans[bins.end - 1].end
+/// The scans of the mobility window of a peak in `bin` at `cycle`: one bin width on each side of the mobility apex,
+/// within the scans of all bins.
+///
+/// The apex is the vertex of the parabola through the scores of the bin and its neighbours, and stays within the bin.
+pub(super) fn apex_window(
+    score: &Array2<f32>,
+    scans: &[Range<usize>],
+    bin: usize,
+    cycle: usize,
+) -> Range<usize> {
+    let num_bins = scans.len();
+    let (first_scan, stop_scan) = (scans[0].start, scans[num_bins - 1].end);
+    let bin_width = (stop_scan - first_scan) as f32 / num_bins as f32;
+    let mut apex_offset = 0.0;
+    if bin > 0 && bin + 1 < num_bins {
+        let (before, at, after) = (
+            score[[bin - 1, cycle]],
+            score[[bin, cycle]],
+            score[[bin + 1, cycle]],
+        );
+        let curvature = before - 2.0 * at + after;
+        if curvature < 0.0 {
+            apex_offset = (0.5 * (before - after) / curvature).clamp(-0.5, 0.5);
+        }
+    }
+    let apex = (scans[bin].start + scans[bin].end) as f32 / 2.0 + apex_offset * bin_width;
+    let start = (apex - bin_width).round().max(first_scan as f32) as usize;
+    let stop = (apex + bin_width).round().min(stop_scan as f32) as usize;
+    start..stop
+}
+
+/// The fragment traces summed over the mobility bins that overlap the scans `window`.
+fn xics_in_scan_window(binned: &MobilityBinnedXics, window: &Range<usize>) -> Array2<f32> {
+    let (_, num_fragments, num_cycles) = binned.xics.dim();
+    let mut xics = Array2::zeros((num_fragments, num_cycles));
+    for (bin, scans) in binned.scans.iter().enumerate() {
+        if scans.start < window.end && window.start < scans.end {
+            xics += &binned.xics.index_axis(Axis(0), bin);
+        }
+    }
+    xics
 }
 
 /// Finds local maxima in a 1D array.
@@ -528,8 +579,39 @@ fn find_peaks<T: DIADataTrait>(
         return Vec::new();
     }
 
-    // On data with ion mobility, the traces are extracted in mobility bins, and every cycle scores in its best
-    // window of the bins. The mobility prior weighs the windows by their distance from the library mobility.
+    let rt_log_prior = |num_cycles: usize| {
+        let mut prior = Array1::<f32>::zeros(num_cycles);
+        if let Some((scale, df)) = params.rt_prior {
+            add_rt_log_prior(
+                &mut prior,
+                &dia_data.rt_index().rt,
+                cycle_start_idx,
+                precursor.rt,
+                scale,
+                df,
+            );
+        }
+        prior
+    };
+    let fwhm_cycles = fwhm_cycles(Some(params.fwhm_rt), dia_data.rt_index().delta_t());
+    let peak = |offset: usize, score: f32, scans: Option<Range<usize>>, xic: &Array2<f32>| {
+        let hits = measure_apex
+            .then(|| apex_hits(xic, offset, &precursor.fragment_intensity, fwhm_cycles))
+            .flatten();
+        let cycle_center = cycle_start_idx + offset;
+        Peak {
+            cycle_center,
+            scans,
+            measures: PeakMeasures::new(
+                score,
+                (dia_data.rt_index().rt[cycle_center] - precursor.rt).abs(),
+                hits.as_ref(),
+            ),
+        }
+    };
+
+    // On data with ion mobility, every mobility bin scores a mobility peak with its apex in the bin. The mobility
+    // prior weighs the bins by their distance from the library mobility.
     let search_mobility = precursor.mobility_filter(params.mobility_tolerance);
     let binned = dia_data.mobility_binned_xics(
         precursor.mz,
@@ -540,91 +622,67 @@ fn find_peaks<T: DIADataTrait>(
         cycle_stop_idx,
         params.mass_tolerance,
     );
-    let (mut score, traces) = match binned {
-        Some(binned) => {
-            // A precursor without a library mobility has no deviation to weigh.
-            let window_log_prior = |bins: &Range<usize>| {
-                let Some((scale, df)) = params
-                    .mobility_prior
-                    .filter(|_| !precursor.mobility.is_nan())
-                else {
-                    return 0.0;
-                };
-                match dia_data.scans_mobility_filter(window_scans(&binned, bins)) {
-                    Some(MobilityFilter::Window { mobility, .. }) => {
-                        student_t_log_prior(mobility - precursor.mobility, scale, df)
-                    }
-                    _ => 0.0,
+    if let Some(binned) = binned {
+        if binned.scans.is_empty() {
+            return Vec::new();
+        }
+        let mut score = matched_filter_score(kernel, &binned, &precursor.fragment_intensity);
+        score += &rt_log_prior(score.ncols());
+        // A precursor without a library mobility has no deviation to weigh.
+        if let Some((scale, df)) = params
+            .mobility_prior
+            .filter(|_| !precursor.mobility.is_nan())
+        {
+            for (bin, scans) in binned.scans.iter().enumerate() {
+                if let Some(MobilityFilter::Window { mobility, .. }) =
+                    dia_data.scans_mobility_filter(scans.clone())
+                {
+                    let log_prior = student_t_log_prior(mobility - precursor.mobility, scale, df);
+                    score.row_mut(bin).mapv_inplace(|value| value + log_prior);
                 }
-            };
-            let (score, windows) = best_window_score(
-                kernel,
-                &binned,
-                &precursor.fragment_intensity,
-                window_log_prior,
-            );
-            (score, Traces::Binned { binned, windows })
+            }
         }
-        None => {
-            let dense_xic = DenseXICObservation::new(
-                dia_data,
-                precursor.mz,
-                search_mobility,
-                cycle_start_idx,
-                cycle_stop_idx,
-                params.mass_tolerance,
-                &precursor.fragment_mz,
-            )
-            .dense_xic;
-            let convolved_xic = convolution(kernel, &dense_xic);
-            let score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity);
-            (score, Traces::Dense(dense_xic))
-        }
-    };
-
-    if let Some((scale, df)) = params.rt_prior {
-        add_rt_log_prior(
-            &mut score,
-            &dia_data.rt_index().rt,
-            cycle_start_idx,
-            precursor.rt,
-            scale,
-            df,
-        );
+        let maxima = find_local_maxima_2d(&score);
+        return separate_peaks_2d(
+            &score,
+            &maxima,
+            params.min_prominence,
+            params.candidate_count,
+        )
+        .into_iter()
+        .map(|(bin, cycle)| {
+            let window = apex_window(&score, &binned.scans, bin, cycle);
+            let xic = xics_in_scan_window(&binned, &window);
+            peak(cycle, score[[bin, cycle]], Some(window), &xic)
+        })
+        .collect();
     }
 
+    let dense_xic = DenseXICObservation::new(
+        dia_data,
+        precursor.mz,
+        search_mobility,
+        cycle_start_idx,
+        cycle_stop_idx,
+        params.mass_tolerance,
+        &precursor.fragment_mz,
+    )
+    .dense_xic;
+    let convolved_xic = convolution(kernel, &dense_xic);
+    let score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity)
+        + rt_log_prior(dense_xic.ncols());
     let (local_maxima_indices, _) = find_local_maxima(&score, cycle_start_idx);
-    let peak_indices = separate_peaks(
+    separate_peaks(
         &score,
         &local_maxima_indices,
         cycle_start_idx,
         params.min_prominence,
         params.candidate_count,
-    );
-    let fwhm_cycles = fwhm_cycles(Some(params.fwhm_rt), dia_data.rt_index().delta_t());
-    peak_indices
-        .into_iter()
-        .map(|cycle_center| {
-            let offset = cycle_center - cycle_start_idx;
-            let hits = measure_apex
-                .then(|| {
-                    apex_hits(
-                        &traces.xic_at(offset),
-                        offset,
-                        &precursor.fragment_intensity,
-                        fwhm_cycles,
-                    )
-                })
-                .flatten();
-            Peak {
-                cycle_center,
-                scans: traces.scans_at(offset),
-                measures: PeakMeasures::new(
-                    score[cycle_center - cycle_start_idx],
-                    (dia_data.rt_index().rt[cycle_center] - precursor.rt).abs(),
-                    hits.as_ref(),
-                ),
-            }
-        })
-        .collect()
+    )
+    .into_iter()
+    .map(|cycle_center| {
+        let offset = cycle_center - cycle_start_idx;
+        peak(offset, score[offset], None, &dense_xic)
+    })
+    .collect()
 }

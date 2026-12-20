@@ -102,7 +102,7 @@ fn test_cutoff_counts_the_q_value_on_the_best_peak_of_each_precursor() {
 }
 
 #[test]
-fn test_cutoff_keeps_every_peak_when_it_would_lose_high_confidence_precursors() {
+fn test_cutoff_is_lowered_to_hold_the_high_confidence_precursors() {
     // Given: a high-confidence precursor below the cutoff of the q-value
     let limits = CutoffLimits {
         max_q_value: 0.4,
@@ -112,10 +112,10 @@ fn test_cutoff_keeps_every_peak_when_it_would_lose_high_confidence_precursors() 
     // When
     let cutoff = q_value_cutoff(&sampled(&RANKING), &[9.0, 2.0], limits);
 
-    // Then: holding it needs 8 peaks, more than the 6 within the q-value, so every peak is kept
+    // Then: holding it needs 8 peaks, more than the 6 within the q-value, so 8 peaks are kept
     assert_eq!(cutoff.num_for_high_confidence, 8);
-    assert_eq!(cutoff.num_kept, RANKING.len());
-    assert_eq!(cutoff.cutoff, None);
+    assert_eq!(cutoff.num_kept, 8);
+    assert_eq!(cutoff.cutoff, Some(1.0));
 }
 
 #[test]

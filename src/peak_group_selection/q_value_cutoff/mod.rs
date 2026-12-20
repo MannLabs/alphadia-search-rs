@@ -66,9 +66,10 @@ impl fmt::Display for QValueCutoff {
 ///
 /// `sampled` are the peaks of precursors sampled whatever they are, and the q-value is counted on the best peak of
 /// each of them. `high_confidence_scores` are the scores of the best peaks of the high-confidence precursors. If the
-/// q-value is above the maximum from the top on, or the cutoff keeps less than `MIN_SHARE_OF_HIGH_CONFIDENCE` of the
-/// high-confidence precursors, the score cannot tell which peaks of this run can be identified, and every peak is
-/// kept. In both cases at most `limits.max_share_of_peaks` of the sampled peaks are kept.
+/// cutoff keeps less than `MIN_SHARE_OF_HIGH_CONFIDENCE` of the high-confidence precursors, it is lowered until it
+/// keeps that share. If the q-value is above the maximum from the top on, the score cannot tell which peaks of this
+/// run can be identified, and every peak is kept. In all cases at most `limits.max_share_of_peaks` of the sampled
+/// peaks are kept.
 pub fn q_value_cutoff(
     sampled: &[SampledScore],
     high_confidence_scores: &[f32],
@@ -103,9 +104,10 @@ pub fn q_value_cutoff(
         }
     };
 
-    let holds = num_within_q_value > 0 && num_within_q_value >= num_for_high_confidence;
-    let num_wanted = if holds {
-        num_within_q_value
+    // Keeping every peak when only the high-confidence precursors ask for more would keep many times the peaks they
+    // need: their 98th percentile lies a few times deeper than the q-value cutoff, not at the end of the ranking.
+    let num_wanted = if num_within_q_value > 0 {
+        num_within_q_value.max(num_for_high_confidence)
     } else {
         descending.len()
     };

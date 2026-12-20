@@ -14,6 +14,7 @@ use crate::peak_group_scoring::detection::shadow::shadow_mz;
 use crate::peak_group_scoring::detection::window;
 use crate::peak_group_scoring::feature_set::FeatureBlockId;
 use crate::peak_group_scoring::fragment_isotope::counts_for_isotope_features;
+use crate::peak_group_scoring::mass_evidence::{error_ppm, WideObservation, WIDE_TOLERANCE_FACTOR};
 use crate::peak_group_scoring::ms1::accuracy::ACCURATE_PPM;
 use crate::peak_group_scoring::ms1::{isotope_trace_mz, ISOTOPES_BELOW};
 use crate::peak_group_scoring::utils::{
@@ -78,6 +79,8 @@ pub struct PeakGroupObservation {
     /// fragment XICs over the cycles of the apex-coincidence block (`apex_coincidence::cycle_range`): only with that block in
     /// the feature set
     pub context_xic: Option<ContextXic>,
+    /// the peaks around the fragments at the apex scan: only with the mass-evidence block in the feature set
+    pub wide: Option<WideObservation>,
 }
 
 impl PeakGroupObservation {
@@ -152,6 +155,16 @@ impl PeakGroupObservation {
                     mobility,
                 ),
             });
+        }
+
+        if feature_set.has_block(FeatureBlockId::MassEvidence) {
+            observation.wide = Some(wide_observation(
+                dia_data,
+                precursor,
+                candidate,
+                params.mass_tolerance,
+                mobility,
+            ));
         }
 
         let has_ms1_block = feature_set.has_block(FeatureBlockId::Ms1);
@@ -288,6 +301,7 @@ impl PeakGroupObservation {
             ms1: None,
             detection: None,
             context_xic,
+            wide: None,
         };
         (observation, window_xic)
     }
@@ -440,6 +454,41 @@ fn shadow_xic<T: DIADataTrait>(
         &shadow_mz(&precursor.fragment_mz),
     )
     .dense_xic
+}
+
+/// The peaks within `WIDE_TOLERANCE_FACTOR` times the mass tolerance of each fragment at the apex scan of the
+/// candidate.
+fn wide_observation<T: DIADataTrait>(
+    dia_data: &T,
+    precursor: &Precursor,
+    candidate: &Candidate,
+    mass_tolerance: f32,
+    mobility: MobilityFilter,
+) -> WideObservation {
+    let num_fragments = precursor.fragment_mz.len();
+    let mz_values = &dia_data.mz_index().mz;
+    let mut wide = WideObservation {
+        num_peaks: vec![0; num_fragments],
+        hit: vec![false; num_fragments],
+    };
+    XicExtractor::new(
+        dia_data,
+        precursor.mz,
+        mobility,
+        candidate.cycle_center,
+        candidate.cycle_center + 1,
+        WIDE_TOLERANCE_FACTOR * mass_tolerance,
+    )
+    .for_each_row_peak(
+        precursor.fragment_mz.iter().copied().enumerate(),
+        |row, _, _, mz_idx| {
+            wide.num_peaks[row] += 1;
+            if error_ppm(mz_values[mz_idx], precursor.fragment_mz[row]).abs() <= mass_tolerance {
+                wide.hit[row] = true;
+            }
+        },
+    );
+    wide
 }
 
 /// The (row, m/z) pairs of the isotope peak `offset` of the fragments that `rows` marks.

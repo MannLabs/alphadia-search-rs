@@ -1,4 +1,4 @@
-use numpy::ndarray::{s, Array1, Array2};
+use numpy::ndarray::Array1;
 use rayon::prelude::*;
 use std::cmp::min;
 use std::collections::HashSet;
@@ -6,20 +6,19 @@ use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::convolution::convolution;
-use crate::dense_xic_observation::DenseXICObservation;
+use crate::dense_xic_observation::{DenseXICMZObservation, DenseXICObservation};
 use crate::kernel::GaussianKernel;
-use crate::peak_group_scoring::apex_coincidence::{
-    cycle_range, flank_min_distance, fwhm_cycles, half_width, ApexHits,
-};
 use crate::precursor::Precursor;
 use crate::score::axis_log_dot_product;
 use crate::speclib_flat::ShortIons;
 use crate::traits::DIADataTrait;
 use crate::SpecLibFlat;
 
+use super::apex_features::{apex_features, ApexFeatures, PrecursorTraces, ScanTotals, RT_ERROR};
 use super::q_value_cutoff::{q_value_cutoff, CutoffLimits, SampledScore};
-use super::score_model::{fold_of, Example, PeakMeasures, ScoreModel};
+use super::ranker::{fold_of, Label, Peaks, Ranker};
 use super::SelectionParameters;
+
 
 /// With a q-value cutoff, about this many precursors are sampled at a fixed stride. Their peaks give the decoy
 /// examples of the score model and the cutoff. More precursors make both more precise, and more peaks are held until
@@ -115,38 +114,37 @@ pub(super) fn find_local_maxima(array: &Array1<f32>, offset: usize) -> (Vec<usiz
     (indices, values)
 }
 
-/// The apex hits of a peak with its apex in column `apex` of `fragment_xics`, see `apex_coincidence`.
-///
-/// `fragment_xics` holds the traces (fragments x cycles) that selection extracted over the retention time
-/// tolerance, and `library_intensities` holds one value per fragment. The hits are read in the cycles of the
-/// apex-coincidence block around the apex. `fwhm_cycles` is the peak width in cycles, see
-/// `apex_coincidence::fwhm_cycles`.
-pub(super) fn apex_hits(
-    fragment_xics: &Array2<f32>,
-    apex: usize,
-    library_intensities: &[f32],
-    fwhm_cycles: Option<f32>,
-) -> Option<ApexHits> {
-    let (start, stop) = cycle_range(apex, half_width(fwhm_cycles), fragment_xics.ncols());
-    ApexHits::new(
-        &fragment_xics.slice(s![.., start..stop]).to_owned(),
-        apex - start,
-        library_intensities,
-        flank_min_distance(fwhm_cycles),
-    )
-}
-
 /// A separate peak of a precursor, before selection scores it.
 struct Peak {
     /// the cycle of the apex
     cycle_center: usize,
-    measures: PeakMeasures,
+    dot_product_score: f32,
+    /// None if they were not measured, or the precursor has no fragments
+    features: Option<ApexFeatures>,
+}
+
+/// What selection needs to measure the apex features of peaks.
+struct FeatureContext {
+    scan_totals: ScanTotals,
+    ms1_mass_tolerance: f32,
+}
+
+/// The robust spread in seconds of the retention time errors `abs_errors` (absolute values): the median absolute
+/// error scaled to the standard deviation of a normal distribution.
+fn rt_spread(mut abs_errors: Vec<f32>) -> f32 {
+    const MAD_TO_SIGMA: f32 = 1.4826;
+    if abs_errors.is_empty() {
+        return 0.0;
+    }
+    let middle = abs_errors.len() / 2;
+    let (_, median, _) = abs_errors.select_nth_unstable_by(middle, f32::total_cmp);
+    MAD_TO_SIGMA * *median
 }
 
 /// The score of the candidates and the cutoff that a kept candidate is above.
 struct SelectionScore<'a> {
-    /// the fitted score model, or None for the dot-product score
-    model: Option<&'a ScoreModel>,
+    /// the fitted ranker, or None for the dot-product score
+    model: Option<&'a Ranker>,
     /// in the units of the score. None keeps all candidates.
     cutoff: Option<f32>,
 }
@@ -162,16 +160,20 @@ impl SelectionScore<'_> {
         peak_length: usize,
         num_cycles: usize,
     ) -> Vec<Candidate> {
-        let mut scored: Vec<(f32, &Peak)> = peaks
-            .iter()
-            .map(|peak| {
-                let score = match self.model {
-                    Some(model) => model.score(&peak.measures, fold),
-                    None => peak.measures.dot_product_score(),
-                };
-                (score, peak)
-            })
-            .collect();
+        let scores: Vec<f32> = match self.model {
+            Some(model) => {
+                let features: Vec<ApexFeatures> =
+                    peaks.iter().filter_map(|peak| peak.features).collect();
+                // the features of a precursor are measured for all its peaks or for none
+                if features.len() == peaks.len() {
+                    model.scores(&features, fold)
+                } else {
+                    vec![f32::NEG_INFINITY; peaks.len()]
+                }
+            }
+            None => peaks.iter().map(|peak| peak.dot_product_score).collect(),
+        };
+        let mut scored: Vec<(f32, &Peak)> = scores.into_iter().zip(peaks).collect();
         // descending, NaN last; the sort is stable, so peaks of equal score keep their dot-product order
         scored.sort_by(|(a, _), (b, _)| a.is_nan().cmp(&b.is_nan()).then(b.total_cmp(a)));
         scored
@@ -217,8 +219,8 @@ impl SampledPeaks {
 
 /// The selection score of a run and its cutoff.
 struct FittedSelectionScore {
-    /// the fitted score model, or None for the dot-product score
-    model: Option<ScoreModel>,
+    /// the fitted ranker, or None for the dot-product score
+    model: Option<Ranker>,
     /// None keeps all candidates
     cutoff: Option<f32>,
 }
@@ -267,6 +269,10 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
 ) -> CandidateCollection {
     let start_time = Instant::now();
     let kernel = selection_kernel(params, dia_data);
+    let feature_context = FeatureContext {
+        scan_totals: ScanTotals::new(dia_data),
+        ms1_mass_tolerance: params.ms1_mass_tolerance,
+    };
     let (fitted, sample) = match selection {
         Selection::All => (
             FittedSelectionScore {
@@ -282,6 +288,7 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
             params,
             dia_data,
             &kernel,
+            &feature_context,
             lib,
             high_confidence_precursor_idx,
             limits,
@@ -299,7 +306,6 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
             let sampled = sample.peaks_of(index);
             let found;
             let peaks = if sampled.is_empty() {
-                let measure_apex = score.model.is_some();
                 found = find_peaks(
                     params,
                     dia_data,
@@ -307,7 +313,7 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
                     lib,
                     index,
                     precursor,
-                    measure_apex,
+                    score.model.is_some().then_some(&feature_context),
                 );
                 &found
             } else {
@@ -336,14 +342,14 @@ pub(super) fn search_generic<T: DIADataTrait + Sync>(
 /// of the sample.
 ///
 /// The sample is about `NUM_SAMPLED_PRECURSORS` precursors at a fixed stride and the precursors in
-/// `high_confidence_precursor_idx`. The best peaks of the high-confidence precursors and the peaks of the decoys at
-/// the stride are the examples of the score model. If they are too few for a model, the selection score is the
-/// dot-product score. Either way, the cutoff is the q-value cutoff of the score on the peaks at the stride, see
-/// `q_value_cutoff`.
+/// `high_confidence_precursor_idx`. The high-confidence precursors and the decoys at the stride are the examples of
+/// the ranker. If they are too few, the selection score is the dot-product score. Either way, the cutoff is the
+/// q-value cutoff of the score on the peaks at the stride, see `q_value_cutoff`.
 fn fit_selection_score<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     kernel: &GaussianKernel,
+    feature_context: &FeatureContext,
     lib: &SpecLibFlat,
     high_confidence_precursor_idx: &[usize],
     limits: CutoffLimits,
@@ -358,45 +364,88 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
         .into_par_iter()
         .filter(|&index| is_at_stride(index) || high_confidence.contains(&index))
         .map_init(Precursor::default, |precursor, index| {
-            find_peaks(params, dia_data, kernel, lib, index, precursor, true)
+            find_peaks(
+                params,
+                dia_data,
+                kernel,
+                lib,
+                index,
+                precursor,
+                Some(feature_context),
+            )
                 .into_iter()
                 .map(move |peak| (index, peak))
         })
         .flatten_iter()
         .unzip();
 
-    let examples: Vec<Example> = (0..peaks.len())
-        .map(|i| {
-            let index = precursor[i];
-            // The peaks of a precursor are in descending dot-product score.
-            let is_best = i == 0 || precursor[i - 1] != index;
-            if is_best && high_confidence.contains(&index) {
-                Example::HighConfidence
+    let sample = SampledPeaks { precursor, peaks };
+
+    // the precursors of the sample, each with its peaks `first[p]..first[p + 1]`
+    let mut first = Vec::new();
+    let mut sampled_precursors: Vec<usize> = Vec::new();
+    for (i, &index) in sample.precursor.iter().enumerate() {
+        if i == 0 || sample.precursor[i - 1] != index {
+            sampled_precursors.push(index);
+            first.push(i);
+        }
+    }
+    first.push(sample.precursor.len());
+    let labels: Vec<Label> = sampled_precursors
+        .iter()
+        .map(|&index| {
+            if high_confidence.contains(&index) {
+                Label::HighConfidence
             } else if lib.is_decoy_at(index) && is_at_stride(index) {
-                Example::Decoy
+                Label::Decoy
             } else {
-                Example::Unlabelled
+                Label::Unlabelled
             }
         })
         .collect();
-    let folds: Vec<usize> = precursor
+    let precursor_folds: Vec<usize> = sampled_precursors
         .iter()
         .map(|&index| fold_of(lib.elution_group_idx_at(index)))
         .collect();
-    let measures: Vec<PeakMeasures> = peaks.iter().map(|peak| peak.measures).collect();
-    let sample = SampledPeaks { precursor, peaks };
-
-    let model = ScoreModel::fit(&measures, &examples, &folds);
-    if model.is_none() {
-        println!(
-            "Too few examples for a selection score model: selection keeps the dot-product score"
-        );
+    // The peaks of a precursor are in descending dot-product score: the RT spread is that of the best peaks of the
+    // high-confidence precursors.
+    let rt_errors: Vec<f32> = (0..sampled_precursors.len())
+        .filter(|&p| labels[p] == Label::HighConfidence)
+        .filter_map(|p| sample.peaks[first[p]].features.map(|f| f.0[RT_ERROR]))
+        .collect();
+    // In the MBR search the library holds the retention times observed in the first search, so the high-confidence
+    // precursors lie almost exactly on them. An RT error below the peak width says nothing, so the spread is at
+    // least the peak width.
+    let rt_sigma = rt_spread(rt_errors).max(params.fwhm_rt);
+    let features: Vec<ApexFeatures> = sample
+        .peaks
+        .iter()
+        .map(|peak| peak.features.expect("the features of sampled peaks are measured"))
+        .collect();
+    let model = Ranker::fit(
+        &Peaks {
+            features: &features,
+            first: &first,
+            labels: &labels,
+            folds: &precursor_folds,
+        },
+        rt_sigma,
+    );
+    match &model {
+        Some(_) => println!("Selection ranker fitted, retention time spread {rt_sigma:.2} s"),
+        None => println!(
+            "Too few examples for the selection ranker: selection keeps the dot-product score"
+        ),
     }
-    let score_of = |i: usize| match &model {
-        Some(model) => model.score(&measures[i], folds[i]),
-        None => measures[i].dot_product_score(),
+    let scores: Vec<f32> = match &model {
+        Some(model) => (0..sampled_precursors.len())
+            .into_par_iter()
+            .flat_map_iter(|p| model.scores(&features[first[p]..first[p + 1]], precursor_folds[p]))
+            .collect(),
+        None => sample.peaks.iter().map(|peak| peak.dot_product_score).collect(),
     };
-    let sampled: Vec<SampledScore> = (0..measures.len())
+    let score_of = |i: usize| scores[i];
+    let sampled: Vec<SampledScore> = (0..sample.peaks.len())
         .filter(|&i| is_at_stride(sample.precursor[i]))
         .map(|i| SampledScore {
             score: score_of(i),
@@ -404,9 +453,10 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
             is_decoy: lib.is_decoy_at(sample.precursor[i]),
         })
         .collect();
-    let high_confidence_scores: Vec<f32> = (0..measures.len())
-        .filter(|&i| examples[i] == Example::HighConfidence)
-        .map(score_of)
+    // the best peak of each high-confidence precursor under the selection score
+    let high_confidence_scores: Vec<f32> = (0..sampled_precursors.len())
+        .filter(|&p| labels[p] == Label::HighConfidence)
+        .map(|p| (first[p]..first[p + 1]).map(score_of).fold(f32::NEG_INFINITY, f32::max))
         .collect();
     let cutoff = q_value_cutoff(&sampled, &high_confidence_scores, limits);
     println!(
@@ -434,7 +484,7 @@ fn selection_kernel<T: DIADataTrait>(params: &SelectionParameters, dia_data: &T)
 }
 
 /// The separate peaks of precursor `index` of `lib`, at most `params.candidate_count`, in descending dot-product
-/// score. Their apex measures are computed only with `measure_apex`, and are 0 without.
+/// score. Their apex features are measured only with `features`, and are None without.
 fn find_peaks<T: DIADataTrait>(
     params: &SelectionParameters,
     dia_data: &T,
@@ -442,7 +492,7 @@ fn find_peaks<T: DIADataTrait>(
     lib: &SpecLibFlat,
     index: usize,
     precursor: &mut Precursor,
-    measure_apex: bool,
+    features: Option<&FeatureContext>,
 ) -> Vec<Peak> {
     lib.fill_precursor_filtered(index, ShortIons::Drop, params.top_k_fragments, precursor);
     let (cycle_start_idx, cycle_stop_idx) = dia_data.rt_index().get_cycle_idx_limits(
@@ -456,18 +506,36 @@ fn find_peaks<T: DIADataTrait>(
         return Vec::new();
     }
 
-    // Create dense XIC observation using the filtered precursor fragments
-    let dense_xic_obs = DenseXICObservation::new(
-        dia_data,
-        precursor.mz,
-        precursor.mobility_filter(params.mobility_tolerance),
-        cycle_start_idx,
-        cycle_stop_idx,
-        params.mass_tolerance,
-        &precursor.fragment_mz,
-    );
+    let mobility = precursor.mobility_filter(params.mobility_tolerance);
+    // the features read the m/z of the peaks too
+    let (dense_xic, dense_mz) = match features {
+        Some(_) => {
+            let observation = DenseXICMZObservation::new(
+                dia_data,
+                precursor.mz,
+                mobility,
+                cycle_start_idx,
+                cycle_stop_idx,
+                params.mass_tolerance,
+                &precursor.fragment_mz,
+            );
+            (observation.dense_xic, Some(observation.dense_mz))
+        }
+        None => {
+            let observation = DenseXICObservation::new(
+                dia_data,
+                precursor.mz,
+                mobility,
+                cycle_start_idx,
+                cycle_stop_idx,
+                params.mass_tolerance,
+                &precursor.fragment_mz,
+            );
+            (observation.dense_xic, None)
+        }
+    };
 
-    let convolved_xic = convolution(kernel, &dense_xic_obs.dense_xic);
+    let convolved_xic = convolution(kernel, &dense_xic);
 
     let mut score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity);
 
@@ -490,28 +558,32 @@ fn find_peaks<T: DIADataTrait>(
         params.min_prominence,
         params.candidate_count,
     );
-    let fwhm_cycles = fwhm_cycles(Some(params.fwhm_rt), dia_data.rt_index().delta_t());
+    let mut measured: Vec<Option<ApexFeatures>> = vec![None; peak_indices.len()];
+    if let (Some(context), Some(dense_mz)) = (features, &dense_mz) {
+        let apexes: Vec<usize> = peak_indices.iter().map(|&c| c - cycle_start_idx).collect();
+        let traces = PrecursorTraces {
+            precursor,
+            charge: lib.charge_at(index),
+            xic: &dense_xic,
+            mz: dense_mz,
+            cycle_start: cycle_start_idx,
+            mass_tolerance: params.mass_tolerance,
+            ms1_mass_tolerance: context.ms1_mass_tolerance,
+        };
+        let values = apex_features(dia_data, &context.scan_totals, &traces, &apexes);
+        // without library intensities there are no features, and the ranker cannot score the peaks
+        if values.len() != apexes.len() {
+            return Vec::new();
+        }
+        measured = values.into_iter().map(Some).collect();
+    }
     peak_indices
         .into_iter()
-        .map(|cycle_center| {
-            let hits = measure_apex
-                .then(|| {
-                    apex_hits(
-                        &dense_xic_obs.dense_xic,
-                        cycle_center - dense_xic_obs.cycle_start_idx,
-                        &precursor.fragment_intensity,
-                        fwhm_cycles,
-                    )
-                })
-                .flatten();
-            Peak {
-                cycle_center,
-                measures: PeakMeasures::new(
-                    score[cycle_center - cycle_start_idx],
-                    (dia_data.rt_index().rt[cycle_center] - precursor.rt).abs(),
-                    hits.as_ref(),
-                ),
-            }
+        .zip(measured)
+        .map(|(cycle_center, features)| Peak {
+            cycle_center,
+            dot_product_score: score[cycle_center - cycle_start_idx],
+            features,
         })
         .collect()
 }

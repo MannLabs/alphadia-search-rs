@@ -1,6 +1,9 @@
 use numpy::ndarray::Array1;
 use std::f32::consts::PI;
 
+/// Full width at half maximum of a Gaussian in units of its standard deviation.
+pub const FWHM_PER_SIGMA: f32 = 2.3548;
+
 #[derive(Clone)]
 pub struct GaussianKernel {
     pub fwhm_seconds: f32,
@@ -20,7 +23,7 @@ impl GaussianKernel {
         let kernel_width = (kernel_width as f32 / 2.0).ceil() as usize * 2;
 
         // Calculate RT sigma
-        let sigma = fwhm_seconds / 2.3548;
+        let sigma = fwhm_seconds / FWHM_PER_SIGMA;
         let rt_sigma = sigma * sigma_scale_rt / cycle_time_seconds;
 
         // Generate kernel

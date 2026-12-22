@@ -1,0 +1,244 @@
+//! These tests cover the fit (known mixtures), the ions that count as one signal, and which candidates are kept.
+
+use super::algorithm::{has_own_signal, CandidatePeak};
+use super::best_first;
+use super::fit::{MixedSpectrum, NoiseModel};
+use super::signal::LibraryIons;
+use crate::dia_data::DIAData;
+use crate::traits::MobilityFilter;
+
+const TOLERANCE: f32 = 7.0;
+const WINDOWS: [[f32; 2]; 2] = [[500.0, 502.0], [502.0, 504.0]];
+const NUM_CYCLES: usize = 10;
+const PEAK_CYCLES: usize = 5;
+const INTENSITY: f32 = 1000.0;
+/// Relative m/z difference well inside the mass tolerance
+const SMALL_MASS_ERROR: f32 = 2e-6;
+
+/// The rows of a candidate (column 0) and a competitor that share the first three ions; each has three other ions.
+const THREE_SHARED_IONS: [[f64; 2]; 9] = [
+    [1.0, 1.0],
+    [1.0, 1.0],
+    [1.0, 1.0],
+    [0.0, 1.0],
+    [0.0, 1.0],
+    [0.0, 1.0],
+    [1.0, 0.0],
+    [1.0, 0.0],
+    [1.0, 0.0],
+];
+
+fn own_evidence(observed: [f64; 9]) -> f64 {
+    MixedSpectrum::new(observed.to_vec(), THREE_SHARED_IONS.concat(), 2)
+        .own_evidence(&NoiseModel::new(1.0))
+}
+
+/// A run with the windows `WINDOWS`. Each `(window, first cycle, ions)` elutes over `PEAK_CYCLES` cycles with
+/// `INTENSITY` per ion. The intensities of peptides that share an ion add up, as in a real spectrum.
+fn run(peptides: &[(usize, usize, &[f32])]) -> DIAData {
+    let spectra: Vec<(f32, Vec<(f32, f32)>)> = (0..NUM_CYCLES * WINDOWS.len())
+        .map(|scan| {
+            let (cycle, window) = (scan / WINDOWS.len(), scan % WINDOWS.len());
+            let mut mz: Vec<f32> = peptides
+                .iter()
+                .filter(|(w, first, _)| {
+                    *w == window && (*first..first + PEAK_CYCLES).contains(&cycle)
+                })
+                .flat_map(|(_, _, ions)| ions.iter().copied())
+                .collect();
+            mz.sort_by(f32::total_cmp);
+            let peaks = mz
+                .chunk_by(|a, b| a == b)
+                .map(|ion| (ion[0], INTENSITY * ion.len() as f32))
+                .collect();
+            (scan as f32, peaks)
+        })
+        .collect();
+    DIAData::from_spectra(&WINDOWS, &spectra)
+}
+
+fn candidate(precursor_mz: f32, first_cycle: usize, ions: &[f32]) -> CandidatePeak {
+    CandidatePeak {
+        precursor_mz,
+        precursor_charge: 2,
+        mobility: MobilityFilter::Any,
+        first_cycle,
+        elution: vec![1.0 / PEAK_CYCLES as f64; PEAK_CYCLES],
+        ions: LibraryIons {
+            mz: ions.to_vec(),
+            intensity: vec![1.0; ions.len()],
+        },
+    }
+}
+
+/// `n` ions at `first, first + 10, ...`
+fn ions(first: f32, n: usize) -> Vec<f32> {
+    (0..n).map(|i| first + 10.0 * i as f32).collect()
+}
+
+/// The first `n` of `shared`, followed by the ions `own`, ordered by m/z.
+fn sharing(shared: &[f32], n: usize, own: &[f32]) -> Vec<f32> {
+    let mut mz = [&shared[..n], own].concat();
+    mz.sort_by(f32::total_cmp);
+    mz
+}
+
+#[test]
+fn test_no_own_evidence_when_the_competitor_explains_all_signal() {
+    // given: the three ions that only the candidate has are absent
+    let observed = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0];
+
+    // when, then
+    let own = own_evidence(observed);
+    assert!(own < 0.01, "{own}");
+}
+
+#[test]
+fn test_own_evidence_of_a_weak_candidate_under_a_strong_competitor() {
+    // given: both are present, the competitor is 100 times stronger
+    let observed = [
+        10_100.0, 10_100.0, 10_100.0, 10_000.0, 10_000.0, 10_000.0, 100.0, 100.0, 100.0,
+    ];
+
+    // when, then: the three own ions stay as evidence
+    let own = own_evidence(observed);
+    assert!(own > 0.5, "{own}");
+}
+
+#[test]
+fn test_all_evidence_is_own_when_the_competitor_is_absent() {
+    // given: only the ions of the candidate have signal
+    let observed = [100.0, 100.0, 100.0, 0.0, 0.0, 0.0, 100.0, 100.0, 100.0];
+
+    // when, then
+    let own = own_evidence(observed);
+    assert!(own > 0.8, "{own}");
+}
+
+#[test]
+fn test_a_candidate_without_signal_has_nothing_to_lose() {
+    assert_eq!(own_evidence([0.0; 9]), 1.0);
+}
+
+#[test]
+fn test_rider_is_removed_and_co_eluting_peptide_is_kept() {
+    // given: a present peptide, a candidate that only has signal on four of its ions, and a present peptide that
+    // shares the same four ions
+    let present = ions(300.0, 10);
+    let rider = sharing(&present, 4, &ions(305.0, 6));
+    let co_eluting = sharing(&present, 4, &ions(307.0, 6));
+    let data = run(&[(0, 0, &present), (0, 0, &co_eluting)]);
+    let peaks = [
+        candidate(500.5, 0, &present),
+        candidate(500.7, 0, &rider),
+        candidate(500.9, 0, &co_eluting),
+    ];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then
+    assert_eq!(kept, [true, false, true]);
+}
+
+#[test]
+fn test_only_a_better_candidate_competes() {
+    // given: the rider has the better score
+    let present = ions(300.0, 10);
+    let rider = sharing(&present, 4, &ions(305.0, 6));
+    let data = run(&[(0, 0, &present)]);
+    let peaks = [candidate(500.7, 0, &rider), candidate(500.5, 0, &present)];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then: the rider explains only four of the ten ions of the present peptide
+    assert_eq!(kept, [true, true]);
+}
+
+#[test]
+fn test_ions_compete_when_they_pick_up_the_same_raw_peak() {
+    // given: the library m/z of the rider differs a little from the m/z of the peaks
+    let present = ions(300.0, 10);
+    let shifted: Vec<f32> = present
+        .iter()
+        .map(|mz| mz * (1.0 + SMALL_MASS_ERROR))
+        .collect();
+    let rider = sharing(&shifted, 4, &ions(305.0, 6));
+    let data = run(&[(0, 0, &present)]);
+    let peaks = [candidate(500.5, 0, &present), candidate(500.7, 0, &rider)];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then
+    assert_eq!(kept, [true, false]);
+}
+
+#[test]
+fn test_no_competition_between_separate_peaks() {
+    // given: the same ions elute twice, the second time without the other ions
+    let present = ions(300.0, 10);
+    let rider = sharing(&present, 4, &ions(305.0, 6));
+    let data = run(&[(0, 0, &present), (0, PEAK_CYCLES, &present[..4])]);
+    let peaks = [
+        candidate(500.5, 0, &present),
+        candidate(500.7, PEAK_CYCLES, &rider),
+    ];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then
+    assert_eq!(kept, [true, true]);
+}
+
+#[test]
+fn test_competition_through_the_precursor_isotopes() {
+    // given: the monoisotopic peak of the better candidate is in window 0, its M+1 peak at 502.3 in window 1
+    let present = ions(300.0, 10);
+    let rider = sharing(&present, 4, &ions(305.0, 6));
+    let data = run(&[(0, 0, &present), (1, 0, &present)]);
+    let peaks = [candidate(501.8, 0, &present), candidate(503.0, 0, &rider)];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then
+    assert_eq!(kept, [true, false]);
+}
+
+#[test]
+fn test_no_competition_between_windows() {
+    // given: no isotope of the better candidate is in window 1
+    let present = ions(300.0, 10);
+    let rider = sharing(&present, 4, &ions(305.0, 6));
+    let data = run(&[(0, 0, &present), (1, 0, &present[..4])]);
+    let peaks = [candidate(500.1, 0, &present), candidate(503.0, 0, &rider)];
+
+    // when
+    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+
+    // then
+    assert_eq!(kept, [true, true]);
+}
+
+#[test]
+fn test_no_candidates() {
+    assert!(has_own_signal(&run(&[]), &[], TOLERANCE).is_empty());
+}
+
+#[test]
+fn test_best_first_breaks_ties_by_the_candidate() {
+    // given: the rows 0 and 2 have the same score
+    let order = best_first(&[7, 3, 5], &[0, 1, 0], &[0.2, 0.1, 0.2]).unwrap();
+
+    // then: each PSM keeps its row
+    assert_eq!(order, [(1, (3, 1)), (2, (5, 0)), (0, (7, 0))]);
+}
+
+#[test]
+fn test_best_first_checks_its_input() {
+    assert!(best_first(&[1, 2], &[0], &[0.1, 0.2]).is_err());
+    assert!(best_first(&[1], &[0], &[f64::NAN]).is_err());
+}

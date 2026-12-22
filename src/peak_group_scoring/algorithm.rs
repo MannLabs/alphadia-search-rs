@@ -23,7 +23,7 @@ use crate::peak_group_scoring::ms1::{
     Ms1Features,
 };
 use crate::peak_group_scoring::observation::PeakGroupObservation;
-use crate::peak_group_scoring::scan_context::{distinct_peaks, Peak};
+use crate::peak_group_scoring::scan_context::{distinct_peaks, MatchedPeak, Peak};
 use crate::peak_group_scoring::utils::calculate_fwhm_rt;
 use crate::peak_group_scoring::window_share::{window_share_entry, WindowShareRunInputs};
 use crate::precursor::Precursor;
@@ -245,7 +245,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
 
     let ion_coverage = if feature_set.has_block(FeatureBlockId::IonCoverage) {
         let (ion_coverage, ion_evidence) =
-            calculate_ion_coverage_features(&observation, precursor, params.top_k_fragments);
+            calculate_ion_coverage_features(&observation, precursor, params);
         cross_candidate_input.ion_evidence = ion_evidence;
         Some(ion_coverage)
     } else {
@@ -276,6 +276,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
             dia_data,
             precursor,
             observation.mobility,
+            &observation.library_share,
             cross_candidate_input.window_share.apex_cycle as usize,
         );
     }
@@ -301,6 +302,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
                 cycle_rt(),
                 abundance,
                 &observation.median_profile_filtered,
+                observation.fitted_intensities.iter().sum(),
                 observation.apex_col,
                 fragment_position(
                     &observation.quadrupole_observation_indices,
@@ -421,16 +423,18 @@ fn apex_mobilograms<T: DIADataTrait>(
 }
 
 /// The distinct peaks that the fragments match in the cycle `apex_cycle` of the quadrupole observations that
-/// isolated the precursor within `mobility`. A fragment matches its closest peak in the first observation that has one.
+/// isolated the precursor within `mobility`, with the `library_share` of the fragments. A fragment matches its closest
+/// peak in the first observation that has one.
 fn matched_peaks<T: DIADataTrait>(
     params: &ScoringParameters,
     dia_data: &T,
     precursor: &Precursor,
     mobility: MobilityFilter,
+    library_share: &[f64],
     apex_cycle: usize,
-) -> Vec<Peak> {
+) -> Vec<MatchedPeak> {
     let observations = dia_data.select_observations(precursor.mz, mobility);
-    let matched_peak = |mz: f32| {
+    let matched_peak = |(&mz, &library_share): (&f32, &f64)| {
         observations.iter().find_map(|(observation, scan_filter)| {
             dia_data.quadrupole_observations()[*observation]
                 .closest_peak_in_cycle(
@@ -440,13 +444,11 @@ fn matched_peaks<T: DIADataTrait>(
                     params.mass_tolerance,
                     mz,
                 )
-                .map(|mz_idx| Peak::new(*observation, apex_cycle, mz_idx))
+                .map(|mz_idx| MatchedPeak {
+                    peak: Peak::new(*observation, apex_cycle, mz_idx),
+                    library_share: library_share as f32,
+                })
         })
     };
-    distinct_peaks(
-        precursor
-            .fragment_mz
-            .iter()
-            .filter_map(|&mz| matched_peak(mz)),
-    )
+    distinct_peaks((precursor.fragment_mz.iter().zip(library_share)).filter_map(matched_peak))
 }

@@ -9,7 +9,8 @@
 //! - The single MS1 scans: M0 and M+1 at the time of each scan. A cycle can hold several MS1 scans (Astral: about 3 per
 //!   1.5 s cycle of 300 windows). Single scans then sample a narrow peak better than one sum per cycle.
 //!
-//! A feature selection on HeLa 2-12 min gradients, plasma and ProteoBench chose the features of the MS1 block.
+//! A feature selection on HeLa 2-12 min gradients, plasma and ProteoBench chose the features of the MS1 block, except
+//! `ms1_ms2_ratio`.
 //!
 //! All features are 0 without MS1 scans or without library isotopes. No value is NaN, because the classifier input
 //! leaves out rows with NaN.
@@ -53,6 +54,8 @@ feature_block! {
         pub ms1_m_minus_1_frac: f32,
         /// log10(1 + profile-fitted M0 intensity at the profile maximum)
         pub ms1_log_intensity: f32,
+        /// log2 of the profile-fitted M0 intensity over the summed profile-fitted fragment intensities
+        pub ms1_ms2_ratio: f32,
         /// log2 of the observed apex M+1/M0 ratio minus log2 of the library ratio
         pub ms1_iso_m1_err: f32,
         /// share of the apex points (MS1 scan x apex cycle) with an M0 peak within `ACCURATE_PPM`
@@ -258,6 +261,7 @@ pub fn calculate_ms1_apex_features(
 /// - `scan_rt`, `cycle_rt`: RT of the MS1 scans and of the cycles of the candidate
 /// - `isotope_intensity`: library isotope abundances from M0
 /// - `fragment_profile`, `apex`: median fragment profile over the cycles, and the column of its apex
+/// - `fitted_fragment_intensity`: summed fragment intensity that fits the profile
 /// - `fragment_position`: position of the MS2 windows of the precursor in the cycle, as a fraction of the cycle
 /// - `fwhm_rt`: FWHM of the fragment profile in RT
 #[allow(clippy::too_many_arguments)]
@@ -269,6 +273,7 @@ pub fn calculate_ms1_features(
     cycle_rt: &[f32],
     isotope_intensity: &[f32],
     fragment_profile: &[f32],
+    fitted_fragment_intensity: f32,
     apex: usize,
     fragment_position: f32,
     fwhm_rt: f32,
@@ -284,6 +289,7 @@ pub fn calculate_ms1_features(
         &cycle_xic,
         isotope_intensity,
         fragment_profile,
+        fitted_fragment_intensity,
         apex,
     );
     features.ms1_iso_m1_err = apex_isotope_ratio_error(&cycle_xic, isotope_intensity, apex);
@@ -324,6 +330,7 @@ fn set_profile_features(
     dense_xic: &Array2<f32>,
     isotope_intensity: &[f32],
     fragment_profile: &[f32],
+    fitted_fragment_intensity: f32,
     apex: usize,
 ) {
     let num_isotopes = isotope_intensity.len().min(NUM_PROFILE_ISOTOPES);
@@ -381,6 +388,10 @@ fn set_profile_features(
     features.ms1_isotope_cosine = finite_or_zero(ms1_isotope_cosine);
     features.ms1_m_minus_1_frac = finite_or_zero(ms1_m_minus_1_frac);
     features.ms1_log_intensity = finite_or_zero((1.0 + scale_mono * profile_max).log10());
+    let fitted_mono = scale_mono * fragment_profile.iter().sum::<f32>();
+    features.ms1_ms2_ratio = finite_or_zero(
+        ((LOG_EPSILON + fitted_mono) / (LOG_EPSILON + fitted_fragment_intensity)).log2(),
+    );
 }
 
 /// Sets the shares of the MS1 scans near the apex that have an M0 or an M+1 peak in the accurate-mass traces. They do

@@ -23,7 +23,7 @@ use crate::peak_group_scoring::feature_set::FeatureSet;
 use crate::peak_group_scoring::features::CandidateFeature;
 use crate::peak_group_scoring::features::FeatureBlockId;
 use crate::peak_group_scoring::ion_coverage::{self, IonEvidence};
-use crate::peak_group_scoring::scan_context::{self, Peak};
+use crate::peak_group_scoring::scan_context::{self, MatchedPeak};
 use crate::peak_group_scoring::window_share::{self, WindowShareEntry};
 
 /// What one candidate hands to the cross-candidate steps, one field per block. Held for all candidates at once, so
@@ -36,9 +36,9 @@ pub struct CrossCandidateInput {
     /// window-share and scan-context blocks: where the candidate's share is compared, which is also its apex scan
     /// (12 bytes); unused (all 0) without both blocks
     pub window_share: WindowShareEntry,
-    /// scan-context block: the distinct peaks that the fragments match in the apex scan (8 bytes per peak); empty
+    /// scan-context block: the distinct peaks that the fragments match in the apex scan (16 bytes per peak); empty
     /// without the block
-    pub matched_peaks: Vec<Peak>,
+    pub matched_peaks: Vec<MatchedPeak>,
     /// detection block: the fragments at the apex and in the flanks for the detection model (about 12 bytes per
     /// fragment); no fragments without the block
     pub detection: DetectionEvidence,

@@ -10,7 +10,8 @@ use super::utils::{
 };
 use crate::constants::FragmentType;
 use crate::precursor::Precursor;
-use numpy::ndarray::{arr1, arr2, Array1, Array2};
+use crate::ScoringParameters;
+use numpy::ndarray::{arr1, arr2, Array1, Array2, Axis};
 
 #[test]
 fn test_median_axis_0_basic() {
@@ -1052,7 +1053,11 @@ fn ion_coverage(
     };
     let xic = Array2::zeros((library.len(), 1));
     let observation = fragment_observation(&xic, &[0.0], library, observed, correlations);
-    calculate_ion_coverage_features(&observation, &precursor, top_k_fragments)
+    let params = ScoringParameters {
+        top_k_fragments,
+        ..Default::default()
+    };
+    calculate_ion_coverage_features(&observation, &precursor, &params)
 }
 
 fn library_agreement(
@@ -1159,6 +1164,58 @@ fn test_calculate_ion_coverage_features() {
     assert!((features.lib_share_over_50 - 0.75).abs() < 1e-6);
     // neither doubly charged fragment (y5 without signal, y3 at 0.25) co-elutes
     assert_eq!(features.num_over_50_z2, 0.0);
+}
+
+#[test]
+fn test_ion_coverage_weights_mass_errors_with_the_library() {
+    // Given: a fragment at its m/z, one off by a third of the tolerance and one without signal; library 0.5, 0.25, 0.25
+    let params = ScoringParameters::default();
+    let third_ppm = params.mass_tolerance / 3.0;
+    let precursor = Precursor {
+        naa: 10,
+        fragment_intensity: vec![2.0, 1.0, 1.0],
+        fragment_type: vec![FragmentType::Y; 3],
+        fragment_number: vec![4, 5, 6],
+        fragment_charge: vec![1; 3],
+        ..Default::default()
+    };
+    let xic = arr2(&[[1.0], [1.0], [0.0]]);
+    let observation = PeakGroupObservation {
+        mass_errors: [Some(0.0), Some(-third_ppm), None].into_iter().collect(),
+        ..fragment_observation(
+            &xic,
+            &[1.0],
+            &precursor.fragment_intensity,
+            &[1.0, 1.0, 0.0],
+            &[1.0, 1.0, 0.0],
+        )
+    };
+
+    // When: the features are calculated
+    let (features, _) = calculate_ion_coverage_features(&observation, &precursor, &params);
+
+    // Then: the missing fragment counts with the tolerance
+    let expected = 0.25 * third_ppm + 0.25 * params.mass_tolerance;
+    assert_close(features.mass_error_penalized, expected);
+    assert_close(features.mass_accuracy_lib, 0.5 + 0.25 * (-0.5f32).exp());
+}
+
+#[test]
+fn test_pair_correlation_is_the_weighted_mean_over_the_pairs() {
+    use super::ion_coverage::pair_correlation;
+    // rows 0 and 1 have the same shape, row 2 runs against them, row 3 has no signal
+    let xic = arr2(&[
+        [1.0, 2.0, 3.0],
+        [2.0, 4.0, 6.0],
+        [3.0, 2.0, 1.0],
+        [0.0, 0.0, 0.0],
+    ]);
+
+    // pairs 01: +1 at weight 6, 02: -1 at weight 3, 12: -1 at weight 2, with row 3: 0 at weights 12, 8, 4
+    let correlation = pair_correlation(&xic, &[3.0, 2.0, 1.0, 4.0]);
+    assert_close(correlation, (6.0 - 3.0 - 2.0) / 35.0);
+    // one fragment has no pair
+    assert_eq!(pair_correlation(&xic, &[1.0, 0.0, 0.0, 0.0]), 0.0);
 }
 
 #[test]
@@ -1435,6 +1492,39 @@ fn test_fitted_spread_is_zero_for_a_clean_candidate() {
     assert_close(features.fit_intensity_abs_diff_mean, 0.0);
     assert_close(features.fit_intensity_abs_diff_max, 0.0);
     assert_close(features.fit_y_intensity_abs_diff_std, 0.0);
+}
+
+#[test]
+fn test_apex_and_fit_features_separate_a_clean_from_an_interfered_candidate() {
+    // Given: a candidate on the library, and the same candidate with a foreign peak at the edge of its first fragment
+    let score = |edge: f32| {
+        let xic = arr2(&[
+            [edge, 0.0, 3.0, 6.0, 3.0],
+            [0.0, 0.0, 2.0, 4.0, 2.0],
+            [0.0, 0.0, 1.0, 2.0, 1.0],
+        ]);
+        library_agreement(
+            &xic,
+            &[0.0, 0.0, 1.0, 2.0, 1.0],
+            &[3.0, 2.0, 1.0],
+            &xic.sum_axis(Axis(1)).to_vec(),
+            &[1.0; 3],
+            &[FragmentType::Y, FragmentType::Y, FragmentType::B],
+        )
+    };
+
+    // When: both are scored
+    let (clean, interfered) = (score(0.0), score(30.0));
+
+    // Then: only the whole-window features see the peak
+    assert_close(clean.ent_sim_apex, 1.0);
+    assert_close(interfered.ent_sim_apex, 1.0);
+    assert!(interfered.ent_sim < 0.95);
+    assert_close(clean.fit_hyperscore, interfered.fit_hyperscore);
+    assert!(clean.fit_hyperscore > 0.0);
+    assert_close(clean.fit_explained_share, 1.0);
+    // the squared signal is 54 + 24 + 6 = 84 without the peak of 900
+    assert_close(interfered.fit_explained_share, 84.0 / 984.0);
 }
 
 #[test]
@@ -2093,6 +2183,9 @@ pub(crate) mod feature_sets {
         let library_agreement = apex.library_agreement.unwrap();
         assert_eq!(apex.core.num_over_80, FRAGMENTS.len() as f32);
         assert!(ion_coverage.lib_share_over_50 > 0.99);
+        assert!(ion_coverage.pair_correlation_lib > 0.99);
+        assert!(ion_coverage.mass_accuracy_lib > 0.99);
+        assert!(library_agreement.fit_explained_share > 0.99);
         assert!(ion_coverage.ion_fisher_lib > 0.0);
         assert!(library_agreement.ent_sim > 0.99);
         assert!(apex.apex_coincidence.unwrap().apex_lib_excess > 0.0);

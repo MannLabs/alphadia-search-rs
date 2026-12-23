@@ -2,7 +2,7 @@
 
 use crate::peptide::mass_calc::ModificationPatterns;
 
-pub mod composition_decoy;
+mod composition_decoy;
 pub mod decoy;
 pub mod flat;
 

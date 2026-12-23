@@ -316,8 +316,8 @@ pub fn decoy_precursors<'py>(
 
 /// The decoy sequence of each target as ASCII codes, in rows as `sequence`, and whether the decoy is kept.
 ///
-/// `sequence` holds one target per row, padded with zeros, and `naa` the number of amino acids. The row of a
-/// target for which the decoy type has no decoy is zero. A decoy is removed if it is the sequence of a target.
+/// `sequence` holds one target per row, padded with zeros, and `naa` the number of amino acids. A decoy that
+/// is the sequence of a target is not kept.
 #[pyfunction]
 pub fn decoy_sequences<'py>(
     py: Python<'py>,

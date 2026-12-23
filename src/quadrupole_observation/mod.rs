@@ -135,6 +135,21 @@ impl QuadrupoleObservation {
         }
     }
 
+    /// Positions of the peaks of `cycle` in the m/z indices `mz_indices`, in the order of the m/z indices.
+    pub fn peaks_in_cycle(&self, mz_indices: Range<usize>, cycle: usize) -> Vec<usize> {
+        let mut peaks = Vec::new();
+        for mz_idx in mz_indices {
+            let (start, stop) = (
+                self.slice_starts[mz_idx] as usize,
+                self.slice_starts[mz_idx + 1] as usize,
+            );
+            let cycles = &self.cycle_indices[start..stop];
+            let first = start + cycles.partition_point(|&c| (c as usize) < cycle);
+            peaks.extend((first..stop).take_while(|&p| self.cycle_indices[p] as usize == cycle));
+        }
+        peaks
+    }
+
     /// Calculate memory footprint of this optimized observation
     pub fn memory_footprint_bytes(&self) -> usize {
         let mut total_size = 0;

@@ -3,6 +3,7 @@
 
 mod algorithm;
 mod fit;
+mod residual;
 mod signal;
 #[cfg(test)]
 mod tests;
@@ -16,11 +17,13 @@ use rayon::prelude::*;
 
 use crate::any_dia_data::{with_dia_data, AnyDIAData};
 use crate::candidate::{Candidate, CandidateCollection};
+use crate::dia_data::DIAData;
 use crate::kernel::FWHM_PER_SIGMA;
 use crate::speclib_flat::ShortIons;
 use crate::traits::{DIADataTrait, DEFAULT_MOBILITY_TOLERANCE};
 use crate::SpecLibFlat;
-use algorithm::{has_own_signal, CandidatePeak};
+use algorithm::{detection_limit, has_own_signal, own_evidence, CandidatePeak};
+use residual::residual_run;
 use signal::LibraryIons;
 
 /// Candidates in, mask out.
@@ -81,6 +84,73 @@ impl SignalDeconvolution {
             .map_err(PyValueError::new_err)?;
         Ok(mask.into_pyarray(py))
     }
+
+    /// Gives for each PSM the share of its evidence that remains next to the candidates of the better PSMs, about 0 to 1.
+    ///
+    /// The arguments and errors are those of `has_own_signal`, which keeps a PSM if this share is above 1/2.
+    #[allow(clippy::too_many_arguments)]
+    fn own_evidence<'py>(
+        &self,
+        py: Python<'py>,
+        dia_data: AnyDIAData<'_>,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        precursor_idx: PyReadonlyArray1<'_, u64>,
+        rank: PyReadonlyArray1<'_, u64>,
+        proba: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let order = best_first(
+            precursor_idx.as_slice()?,
+            rank.as_slice()?,
+            proba.as_slice()?,
+        )
+        .map_err(PyValueError::new_err)?;
+        let share = with_dia_data!(dia_data, |data| self
+            .candidate_peaks(data, lib, candidates, &order)
+            .map(|peaks| own_evidence(data, &peaks, self.mass_tolerance)))
+        .map_err(PyValueError::new_err)?;
+        let mut in_order = vec![1.0; order.len()];
+        for (&(row, _), share) in order.iter().zip(share) {
+            in_order[row] = share;
+        }
+        Ok(in_order.into_pyarray(py))
+    }
+
+    /// Returns `dia_data` without the MS2 signal that the given candidates explain, see `residual_run`.
+    ///
+    /// `precursor_idx[i]` and `rank[i]` identify a candidate of `candidates`. `margin` scales the fitted intensity that
+    /// is taken away: 1 removes the fit, a larger value also removes what the error of the library can leave behind.
+    ///
+    /// Raises `ValueError` as `has_own_signal`.
+    #[allow(clippy::too_many_arguments)]
+    fn residual_run(
+        &self,
+        dia_data: &DIAData,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        precursor_idx: PyReadonlyArray1<'_, u64>,
+        rank: PyReadonlyArray1<'_, u64>,
+        margin: f64,
+    ) -> PyResult<DIAData> {
+        let precursor_idx = precursor_idx.as_slice()?;
+        let order = best_first(
+            precursor_idx,
+            rank.as_slice()?,
+            &vec![0.0; precursor_idx.len()],
+        )
+        .map_err(PyValueError::new_err)?;
+        let peaks = self
+            .candidate_peaks(dia_data, lib, candidates, &order)
+            .map_err(PyValueError::new_err)?;
+        let limit = detection_limit(dia_data, &peaks, self.mass_tolerance);
+        Ok(residual_run(
+            dia_data,
+            &peaks,
+            self.mass_tolerance,
+            limit,
+            margin,
+        ))
+    }
 }
 
 /// A PSM: its row in the arrays of the caller and the (precursor index, rank) of its candidate.
@@ -122,6 +192,23 @@ impl SignalDeconvolution {
         candidates: &CandidateCollection,
         best_first: &[Psm],
     ) -> Result<Vec<bool>, String> {
+        let peaks = self.candidate_peaks(dia_data, lib, candidates, best_first)?;
+        let mut mask = vec![true; best_first.len()];
+        let own_signal = has_own_signal(dia_data, &peaks, self.mass_tolerance);
+        for (&(row, _), own_signal) in best_first.iter().zip(own_signal) {
+            mask[row] = own_signal;
+        }
+        Ok(mask)
+    }
+
+    /// The candidates of the PSMs `best_first`, in this order.
+    fn candidate_peaks<T: DIADataTrait + Sync>(
+        &self,
+        dia_data: &T,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        best_first: &[Psm],
+    ) -> Result<Vec<CandidatePeak>, String> {
         let mut candidate_of: HashMap<(usize, usize), Option<&Candidate>> =
             best_first.iter().map(|&(_, key)| (key, None)).collect();
         if candidate_of.len() < best_first.len() {
@@ -132,7 +219,7 @@ impl SignalDeconvolution {
                 *slot = Some(candidate);
             }
         }
-        let peaks = best_first
+        best_first
             .par_iter()
             .map(|(_, key)| {
                 let candidate = candidate_of[key].ok_or_else(|| {
@@ -140,14 +227,7 @@ impl SignalDeconvolution {
                 })?;
                 self.candidate_peak(dia_data, lib, candidate)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut mask = vec![true; best_first.len()];
-        let own_signal = has_own_signal(dia_data, &peaks, self.mass_tolerance);
-        for (&(row, _), own_signal) in best_first.iter().zip(own_signal) {
-            mask[row] = own_signal;
-        }
-        Ok(mask)
+            .collect()
     }
 
     fn candidate_peak<T: DIADataTrait>(

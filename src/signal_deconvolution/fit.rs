@@ -72,6 +72,15 @@ impl MixedSpectrum {
         self.evidence(true, noise) / alone
     }
 
+    /// The fitted intensity of each row with all columns.
+    pub fn fitted_intensities(&self, noise: &NoiseModel) -> Vec<f64> {
+        let mut abundance = self.median_abundances();
+        self.fit(&vec![true; self.num_columns], noise, &mut abundance);
+        self.rows()
+            .map(|(_, library)| abundance.iter().zip(library).map(|(a, s)| a * s).sum())
+            .collect()
+    }
+
     /// The evidence for the candidate: how much it improves the fit, in units of the noise variance (twice the log
     /// likelihood ratio). It is the cost of the best fit without the candidate minus the cost of the best fit with it.
     fn evidence(&self, with_competitors: bool, noise: &NoiseModel) -> f64 {

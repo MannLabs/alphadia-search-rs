@@ -6,6 +6,7 @@ use crate::quadrupole_observation::QuadrupoleObservation;
 
 /// The MS1 survey scans of a run, on their own time axis, so they do not need to follow the MS2 cycle. On timsTOF
 /// data, there is one MS1 frame per cycle.
+#[derive(Clone)]
 pub struct Ms1Data<O = QuadrupoleObservation> {
     /// all MS1 scans in one observation; peaks indexed by MS1 scan, not by MS2 cycle
     pub quadrupole_observation: O,

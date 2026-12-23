@@ -33,7 +33,7 @@ pub struct CandidatePeak {
 }
 
 impl CandidatePeak {
-    fn cycle_stop(&self) -> usize {
+    pub fn cycle_stop(&self) -> usize {
         self.first_cycle + self.elution.len()
     }
 
@@ -62,6 +62,18 @@ pub fn has_own_signal<T: DIADataTrait + Sync>(
     peaks: &[CandidatePeak],
     mass_tolerance: f32,
 ) -> Vec<bool> {
+    own_evidence(dia_data, peaks, mass_tolerance)
+        .into_iter()
+        .map(|own_evidence| own_evidence > MIN_OWN_EVIDENCE)
+        .collect()
+}
+
+/// Gives for each candidate the share of its evidence that remains next to the better candidates, see `has_own_signal`.
+pub fn own_evidence<T: DIADataTrait + Sync>(
+    dia_data: &T,
+    peaks: &[CandidatePeak],
+    mass_tolerance: f32,
+) -> Vec<f64> {
     let noise = NoiseModel::new(detection_limit(dia_data, peaks, mass_tolerance));
     let index = CompetitorIndex::new(dia_data, peaks);
     (0..peaks.len())
@@ -69,23 +81,22 @@ pub fn has_own_signal<T: DIADataTrait + Sync>(
         .map(|c| {
             let competitors = index.better_competitors(dia_data, peaks, c, mass_tolerance);
             if competitors.is_empty() {
-                return true;
+                return 1.0;
             }
             let columns: Vec<&LibraryIons> = std::iter::once(c)
                 .chain(competitors)
                 .map(|k| &peaks[k].ions)
                 .collect();
-            let own_evidence = peaks[c]
+            peaks[c]
                 .window(dia_data, mass_tolerance)
                 .mixed_spectrum(&columns)
-                .own_evidence(&noise);
-            own_evidence > MIN_OWN_EVIDENCE
+                .own_evidence(&noise)
         })
         .collect()
 }
 
 /// Intensity below which an ion is not observed, from the raw peaks at the library ions of the candidates.
-fn detection_limit<T: DIADataTrait + Sync>(
+pub fn detection_limit<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],
     mass_tolerance: f32,

@@ -1,12 +1,13 @@
-//! This module sorts the candidates by score and compares each candidate with the worse
-//! candidates in the isolation windows that hold it. If two candidates claim the same fragment
-//! ions, the better candidate invalidates the worse candidate. `DOCS.md` gives the data layout
-//! and an example.
+//! This module groups the candidates by window group (`crate::window_groups`) and sorts each group by score.
+//! If two candidates claim the same fragment ions, the better candidate invalidates the worse
+//! candidate. `DOCS.md` gives the data layout and an example.
 //!
 //! A candidate that loses does not compete again. It cannot invalidate another candidate, and
 //! no other candidate can invalidate it. The order of the comparisons therefore decides which
-//! candidates survive. For this reason, this module sorts the candidates itself. It does not use
-//! the row order of the caller.
+//! candidates survive. For this reason, this module groups and sorts the candidates itself. It
+//! does not use the row order of the caller.
+
+use rayon::prelude::*;
 
 use crate::window_groups::WindowGroups;
 
@@ -17,13 +18,6 @@ use crate::window_groups::WindowGroups;
 /// ions, a shared series can occur by chance. No caller needs a different value, so this
 /// module keeps the value constant.
 const MIN_OVERLAPPING_FRAGMENTS: usize = 3;
-
-/// A candidate also competes in the windows that hold its first isotopes. The quadrupole
-/// isolates them there, so their fragments are in the MS2 spectra of those windows too.
-const COMPETING_ISOTOPES: f32 = 2.0;
-
-/// The m/z distance of two neighbouring isotopes at charge 1, the 13C - 12C mass difference.
-const ISOTOPE_SPACING: f32 = 1.003_355;
 
 /// Counts the ions that two candidates have in common, within `mass_tol_ppm`.
 ///
@@ -42,35 +36,70 @@ fn fragment_overlap(frag_mz_1: &[f32], frag_mz_2: &[f32], mass_tol_ppm: f32) -> 
         .sum()
 }
 
-/// The RT tolerance in seconds: `rt_tol_seconds`, or `rt_tol_cycles` cycles of `cycle_time`
-/// if that is longer.
-pub fn rt_tolerance(rt_tol_seconds: f32, rt_tol_cycles: f32, cycle_time: f32) -> f32 {
-    rt_tol_seconds.max(rt_tol_cycles * cycle_time)
-}
+/// Runs the competition inside one window group. The rows in `rows` are in priority order.
+/// The result has the same order.
+fn compete_within_window(
+    rows: &[usize],
+    rt_observed: &[f32],
+    frag_start_idx: &[i64],
+    frag_stop_idx: &[i64],
+    fragment_mz: &[f32],
+    rt_tol_seconds: f32,
+    mass_tol_ppm: f32,
+) -> Vec<bool> {
+    let n = rows.len();
+    let mut valid = vec![true; n];
+    let frags =
+        |row: usize| &fragment_mz[frag_start_idx[row] as usize..frag_stop_idx[row] as usize];
 
-/// The isolation windows that hold any m/z from the monoisotopic peak to the last competing
-/// isotope. A candidate outside all windows gets the index `window_groups.num_windows()`, which
-/// all such candidates share.
-fn windows_of(mz: f32, charge: u8, window_groups: &WindowGroups) -> Vec<usize> {
-    let last_isotope = mz + COMPETING_ISOTOPES * ISOTOPE_SPACING / f32::from(charge);
-    let held = window_groups.windows_holding(mz, last_isotope);
-    if held.is_empty() {
-        vec![window_groups.num_windows()]
-    } else {
-        held
+    for i in 0..n {
+        if !valid[i] {
+            continue;
+        }
+        let frags_i = frags(rows[i]);
+        for j in 0..n {
+            if i == j || !valid[j] {
+                continue;
+            }
+            let delta_rt = (rt_observed[rows[i]] - rt_observed[rows[j]]).abs();
+            if delta_rt >= rt_tol_seconds {
+                continue;
+            }
+            if fragment_overlap(frags_i, frags(rows[j]), mass_tol_ppm) >= MIN_OVERLAPPING_FRAGMENTS
+            {
+                valid[j] = false;
+            }
+        }
     }
+
+    valid
 }
 
-/// The rows with the lowest (best) `proba` first. `precursor_idx` breaks a tie. The result
-/// therefore does not depend on the row order of the caller.
-fn priority_order(proba: &[f64], precursor_idx: &[i64]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..proba.len()).collect();
+/// Groups the rows by window group, with the lowest (best) `proba` first. `precursor_idx` breaks a
+/// tie. The result therefore does not depend on the row order of the caller.
+fn windows_in_priority_order(
+    window_idx: &[u32],
+    proba: &[f64],
+    precursor_idx: &[i64],
+) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..window_idx.len()).collect();
     order.sort_by(|&a, &b| {
-        proba[a]
-            .total_cmp(&proba[b])
+        window_idx[a]
+            .cmp(&window_idx[b])
+            .then_with(|| proba[a].total_cmp(&proba[b]))
             .then_with(|| precursor_idx[a].cmp(&precursor_idx[b]))
     });
-    order
+
+    let mut windows: Vec<Vec<usize>> = Vec::new();
+    for row in order {
+        match windows.last() {
+            Some(last) if window_idx[last[0]] == window_idx[row] => {
+                windows.last_mut().unwrap().push(row)
+            }
+            _ => windows.push(vec![row]),
+        }
+    }
+    windows
 }
 
 /// Gives a `valid` mask in the candidate order of the caller.
@@ -81,7 +110,6 @@ fn priority_order(proba: &[f64], precursor_idx: &[i64]) -> Vec<usize> {
 #[allow(clippy::too_many_arguments)]
 pub fn compete_for_fragments(
     precursor_mz: &[f32],
-    precursor_charge: &[u8],
     precursor_idx: &[i64],
     proba: &[f64],
     rt_observed: &[f32],
@@ -94,7 +122,6 @@ pub fn compete_for_fragments(
 ) -> Result<Vec<bool>, String> {
     validate_lengths(
         precursor_mz,
-        precursor_charge,
         precursor_idx,
         proba,
         rt_observed,
@@ -106,66 +133,39 @@ pub fn compete_for_fragments(
     validate_no_nan("proba", proba.iter().copied())?;
     validate_no_nan("rt_observed", rt_observed.iter().map(|&rt| rt.into()))?;
     validate_no_nan("fragment_mz", fragment_mz.iter().map(|&mz| mz.into()))?;
-    validate_charges(precursor_charge)?;
 
-    let n = precursor_mz.len();
-    let order = priority_order(proba, precursor_idx);
-    let mut rank_of = vec![0; n];
-    for (rank, &row) in order.iter().enumerate() {
-        rank_of[row] = rank;
-    }
-    let candidate_windows: Vec<Vec<usize>> = (0..n)
-        .map(|row| windows_of(precursor_mz[row], precursor_charge[row], window_groups))
+    let window_idx: Vec<u32> = precursor_mz
+        .iter()
+        .map(|&mz| window_groups.group_of(mz))
+        .collect();
+    let windows = windows_in_priority_order(&window_idx, proba, precursor_idx);
+
+    let swept: Vec<Vec<bool>> = windows
+        .par_iter()
+        .map(|rows| {
+            compete_within_window(
+                rows,
+                rt_observed,
+                frag_start_idx,
+                frag_stop_idx,
+                fragment_mz,
+                rt_tol_seconds,
+                mass_tol_ppm,
+            )
+        })
         .collect();
 
-    // The candidates of each window as (RT, rank), sorted by RT, so that each comparison looks
-    // only at the candidates within the RT tolerance.
-    let mut members: Vec<Vec<(f32, usize)>> = vec![Vec::new(); window_groups.num_windows() + 1];
-    for row in 0..n {
-        for &window in &candidate_windows[row] {
-            members[window].push((rt_observed[row], rank_of[row]));
+    let mut valid = vec![true; precursor_mz.len()];
+    for (rows, window_valid) in windows.iter().zip(swept) {
+        for (&row, is_valid) in rows.iter().zip(window_valid) {
+            valid[row] = is_valid;
         }
     }
-    for window in &mut members {
-        window.sort_by(|a, b| a.0.total_cmp(&b.0));
-    }
-
-    let frags =
-        |row: usize| &fragment_mz[frag_start_idx[row] as usize..frag_stop_idx[row] as usize];
-    let mut valid_by_rank = vec![true; n];
-    for (rank, &row) in order.iter().enumerate() {
-        if !valid_by_rank[rank] {
-            continue;
-        }
-        let rt = rt_observed[row];
-        let frags_i = frags(row);
-        for &window in &candidate_windows[row] {
-            let window = &members[window];
-            // The same f32 differences as the tolerance test below, so the range holds exactly the
-            // candidates closer than `rt_tol_seconds`.
-            let first = window.partition_point(|&(other_rt, _)| rt - other_rt >= rt_tol_seconds);
-            for &(other_rt, other_rank) in &window[first..] {
-                if other_rt - rt >= rt_tol_seconds {
-                    break;
-                }
-                if other_rank <= rank || !valid_by_rank[other_rank] {
-                    continue;
-                }
-                if fragment_overlap(frags_i, frags(order[other_rank]), mass_tol_ppm)
-                    >= MIN_OVERLAPPING_FRAGMENTS
-                {
-                    valid_by_rank[other_rank] = false;
-                }
-            }
-        }
-    }
-
-    Ok(rank_of.iter().map(|&rank| valid_by_rank[rank]).collect())
+    Ok(valid)
 }
 
 fn validate_lengths(
     precursor_mz: &[f32],
-    precursor_charge: &[u8],
     precursor_idx: &[i64],
     proba: &[f64],
     rt_observed: &[f32],
@@ -174,7 +174,6 @@ fn validate_lengths(
 ) -> Result<(), String> {
     let n = precursor_mz.len();
     let lengths = [
-        precursor_charge.len(),
         precursor_idx.len(),
         proba.len(),
         rt_observed.len(),
@@ -183,8 +182,8 @@ fn validate_lengths(
     ];
     if lengths.iter().any(|&len| len != n) {
         return Err(format!(
-            "per-candidate arrays must all have length {n}, got precursor_charge={}, precursor_idx={}, proba={}, rt_observed={}, frag_start_idx={}, frag_stop_idx={}",
-            lengths[0], lengths[1], lengths[2], lengths[3], lengths[4], lengths[5]
+            "per-candidate arrays must all have length {n}, got precursor_idx={}, proba={}, rt_observed={}, frag_start_idx={}, frag_stop_idx={}",
+            lengths[0], lengths[1], lengths[2], lengths[3], lengths[4]
         ));
     }
     Ok(())
@@ -218,14 +217,4 @@ fn validate_no_nan(name: &str, values: impl IntoIterator<Item = f64>) -> Result<
         }
     }
     Ok(())
-}
-
-/// A charge of 0 would put the isotopes at an infinite m/z, in every window.
-fn validate_charges(precursor_charge: &[u8]) -> Result<(), String> {
-    match precursor_charge.iter().position(|&charge| charge == 0) {
-        Some(index) => Err(format!(
-            "precursor_charge must be at least 1, found 0 at index {index}"
-        )),
-        None => Ok(()),
-    }
 }

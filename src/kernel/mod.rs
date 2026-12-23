@@ -6,9 +6,6 @@ pub const FWHM_PER_SIGMA: f32 = 2.3548;
 
 #[derive(Clone)]
 pub struct GaussianKernel {
-    pub fwhm_seconds: f32,
-    pub sigma_scale_rt: f32,
-    pub kernel_width: usize,
     pub kernel_array: Array1<f32>,
 }
 
@@ -29,12 +26,7 @@ impl GaussianKernel {
         // Generate kernel
         let kernel_array = Self::gaussian_kernel_1d(kernel_width, rt_sigma);
 
-        Self {
-            fwhm_seconds,
-            sigma_scale_rt,
-            kernel_width,
-            kernel_array,
-        }
+        Self { kernel_array }
     }
 
     fn gaussian_kernel_1d(size: usize, sigma: f32) -> Array1<f32> {

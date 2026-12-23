@@ -1,7 +1,7 @@
 //! Mirrors `alphabase.spectral_library.decoy`, compared with alphabase 1.11.0, and adds the scheme of
 //! `composition_decoy`.
 
-use super::composition_decoy::CompositionDecoys;
+use super::composition_decoy::composition_decoy;
 use super::Targets;
 use crate::peptide::mass_calc::{MassConstants, ModificationPatterns};
 use crate::peptide::precursor::precursor_mz;
@@ -19,7 +19,7 @@ pub enum DecoyType {
     DiannKeepProline,
     /// `DIANNInnerDecoyGenerator`
     DiannInner,
-    /// Inner amino acids are replaced by draws from the composition of the targets, see `composition_decoy`.
+    /// Inner amino acids are replaced by draws from an amino acid composition, see `composition_decoy`.
     ProteomeInnerKeepKrhByLength,
 }
 
@@ -36,9 +36,9 @@ impl DecoyType {
         }
     }
 
-    /// Returns the decoy of `sequence`, which has the same length. For all schemes, see `DecoyScheme`.
+    /// Returns the decoy of `sequence`, which has the same length.
     ///
-    /// Returns `Err` for the scheme that needs the composition of the targets, if `sequence` has fewer than 4 amino acids, because some alphabase decoys of shorter
+    /// Returns `Err` if `sequence` has fewer than 4 amino acids, because some alphabase decoys of shorter
     /// sequences have another length, or if a DIA-NN scheme has no mutation for an amino acid.
     pub fn decoy(self, sequence: &[u8]) -> Result<Vec<u8>, String> {
         let n = sequence.len();
@@ -67,9 +67,7 @@ impl DecoyType {
                     diann_mutate(sequence, &mut decoy, first, second)?;
                 }
             }
-            Self::ProteomeInnerKeepKrhByLength => {
-                return Err("The decoy scheme needs the composition of the targets".to_string())
-            }
+            Self::ProteomeInnerKeepKrhByLength => return Ok(composition_decoy(sequence)),
         }
         Ok(decoy)
     }
@@ -77,31 +75,6 @@ impl DecoyType {
     /// Whether a decoy that is a target up to I and L is removed. alphabase compares the sequences as they are.
     fn equates_isoleucine_and_leucine(self) -> bool {
         self == Self::ProteomeInnerKeepKrhByLength
-    }
-}
-
-/// A decoy type with what it needs to know of the targets.
-pub struct DecoyScheme {
-    decoy_type: DecoyType,
-    composition: Option<CompositionDecoys>,
-}
-
-impl DecoyScheme {
-    pub fn fit(decoy_type: DecoyType, targets: &Targets) -> Self {
-        let composition = (decoy_type == DecoyType::ProteomeInnerKeepKrhByLength)
-            .then(|| CompositionDecoys::fit(targets));
-        Self {
-            decoy_type,
-            composition,
-        }
-    }
-
-    /// Returns the decoy of `sequence`, or `None` if the scheme has no decoy for it.
-    pub fn decoy(&self, sequence: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        match &self.composition {
-            Some(composition) => Ok(composition.decoy(sequence)),
-            None => self.decoy_type.decoy(sequence).map(Some),
-        }
     }
 }
 
@@ -137,21 +110,18 @@ impl TargetSequences {
 }
 
 /// The decoy sequence of each target, in rows as `Targets::sequences`, and whether the decoy is kept, see
-/// `decoy_precursors`. The row of a target without decoy is zero.
+/// `decoy_precursors`.
 pub fn decoy_sequences(
     targets: &Targets,
     decoy_type: DecoyType,
 ) -> Result<(Vec<u8>, Vec<bool>), String> {
-    let scheme = DecoyScheme::fit(decoy_type, targets);
     let target_sequences = TargetSequences::new(targets, decoy_type);
     let mut sequences = vec![0u8; targets.sequences.len()];
     let keep = sequences
         .par_chunks_mut(targets.sequence_width.max(1))
         .enumerate()
         .map(|(i, row)| {
-            let Some(decoy) = scheme.decoy(targets.sequence(i))? else {
-                return Ok(false);
-            };
+            let decoy = decoy_type.decoy(targets.sequence(i))?;
             row[..decoy.len()].copy_from_slice(&decoy);
             Ok(!target_sequences.contains(&decoy))
         })
@@ -211,7 +181,7 @@ fn keep_proline(sequence: &[u8], decoy: &mut [u8]) -> Result<(), String> {
 ///
 /// The decoy of a target is removed if its sequence is the sequence of a target, as alphabase
 /// `SpecLibDecoy._remove_target_seqs` does. The m/z is that of `update_precursor_mz`, also for a decoy
-/// that is removed, and NaN if the scheme has no decoy for the target.
+/// that is removed.
 pub fn decoy_precursors(
     targets: &Targets,
     patterns: &ModificationPatterns,
@@ -220,14 +190,11 @@ pub fn decoy_precursors(
 ) -> Result<(Vec<bool>, Vec<f64>), String> {
     patterns.validate()?;
     targets.validate(patterns)?;
-    let scheme = DecoyScheme::fit(decoy_type, targets);
     let target_sequences = TargetSequences::new(targets, decoy_type);
     let decoys: Vec<(bool, f64)> = (0..targets.len())
         .into_par_iter()
         .map(|i| {
-            let Some(decoy) = scheme.decoy(targets.sequence(i))? else {
-                return Ok((false, f64::NAN));
-            };
+            let decoy = decoy_type.decoy(targets.sequence(i))?;
             let mz = precursor_mz(
                 &decoy,
                 targets.charge[i],

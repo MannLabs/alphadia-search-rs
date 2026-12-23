@@ -221,7 +221,7 @@ fn sequence_rows(sequences: &[&str]) -> (Vec<u8>, usize, Vec<u8>) {
     )
 }
 
-/// The decoys of `sequences` with the composition of `sequences`, and whether each is kept.
+/// The composition decoys of `sequences`, and whether each is kept.
 fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
     let (rows, sequence_width, naa) = sequence_rows(sequences);
     let zeros = vec![0; sequences.len()];
@@ -247,7 +247,7 @@ fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
 
 #[test]
 fn test_composition_decoys_are_those_of_the_reference() {
-    // Given: targets with their decoys, made by the alphabase generator of the branch that has the scheme
+    // Given: targets and decoys of the library that was used to test the scheme, made by an alphabase branch
     let reference: Vec<Vec<&str>> = include_str!("composition_decoy_reference.tsv")
         .lines()
         .map(|line| line.split('\t').collect())
@@ -257,42 +257,51 @@ fn test_composition_decoys_are_those_of_the_reference() {
     // When: the decoys are made
     let (decoys, keep) = composition_decoys(&targets);
 
-    // Then: the sequences and the removed decoys are the same
-    for (i, row) in reference.iter().enumerate() {
-        assert_eq!(decoys[i], row[1], "decoy of {}", row[0]);
-        assert_eq!(keep[i], row[2] == "1", "decoy of {} is kept", row[0]);
+    // Then: the sequences are the same, and no decoy is a target
+    for (row, decoy) in reference.iter().zip(&decoys) {
+        assert_eq!(decoy, row[1], "decoy of {}", row[0]);
     }
+    assert!(keep.iter().all(|&keep| keep));
 }
 
 #[test]
-fn test_composition_decoys_do_not_depend_on_the_order_or_the_number_of_equal_targets() {
-    // Given: targets, and the same targets reversed with one of them repeated
+fn test_composition_decoys_do_not_depend_on_the_other_targets() {
+    // Given: targets, and a part of them
     let targets = ["AEDFGHIK", "SVTLNGAEDWYIMQFSTAGR", "LLGDFFR", "TPEPTIDEPK"];
-    let mut reordered = targets.to_vec();
-    reordered.reverse();
-    reordered.push(targets[0]);
 
     // When: the decoys are made
-    let (expected, _) = composition_decoys(&targets);
-    let (decoys, _) = composition_decoys(&reordered);
+    let (all, _) = composition_decoys(&targets);
+    let (part, _) = composition_decoys(&targets[1..3]);
 
-    // Then: each target has the same decoy
-    for (target, decoy) in reordered.iter().zip(&decoys) {
-        let i = targets.iter().position(|t| t == target).unwrap();
-        assert_eq!(*decoy, expected[i]);
-    }
+    // Then: the part has the same decoys
+    assert_eq!(part, all[1..3]);
+}
+
+#[test]
+fn test_composition_decoy_that_is_a_target_up_to_leucine_and_isoleucine_is_removed() {
+    // Given: a target, and its decoy with I and L exchanged as another target
+    let target = "LLGDFFR";
+    let decoy = composition_decoys(&[target]).0.remove(0);
+    let exchanged = decoy.replace('L', "I");
+    assert_ne!(exchanged, decoy);
+
+    // When: the decoys are made
+    let (_, keep) = composition_decoys(&[target, &exchanged]);
+
+    // Then: the decoy of the target is removed
+    assert!(!keep[0]);
 }
 
 #[test]
 fn test_composition_decoys_replace_neither_basic_residues_nor_proline_nor_cysteine() {
-    // Given: a target without a residue that can be replaced, and others that give the composition
+    // Given: a target without a residue that can be replaced, and others
     let targets = ["AKRHPCKR", "AEDFGHIK", "LLGDFFR"];
 
     // When: the decoys are made
     let (decoys, keep) = composition_decoys(&targets);
 
-    // Then: it has no decoy, and the others have one replacement at the third-to-last residue
-    assert_eq!(decoys[0], "");
+    // Then: it has no decoy, and the others have one replacement
+    assert_eq!(decoys[0], targets[0]);
     assert_eq!(keep, [false, true, true]);
     for (target, decoy) in targets.iter().zip(&decoys).skip(1) {
         let changed: Vec<usize> = (0..target.len())

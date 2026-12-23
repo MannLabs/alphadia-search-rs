@@ -1,5 +1,6 @@
-use super::decoy::{decoy_precursors, DecoyType};
+use super::decoy::{decoy_precursors, decoy_sequences, DecoyType};
 use super::flat::{flatten, DenseFragments, FlatPrecursors, FlattenParameters};
+use super::Targets;
 use crate::peptide::fragment::fragment_mz;
 use crate::test_fixtures::{b_z1, constants, no_modifications, targets, y_z1, G, K, L, V};
 
@@ -204,4 +205,99 @@ fn test_flatten_of_unsorted_elution_groups_is_an_error() {
 
     // Then: the order of the elution groups is an error
     assert!(result.is_err());
+}
+
+/// The sequences as the rows of `Targets::sequences`, their width and their lengths.
+fn sequence_rows(sequences: &[&str]) -> (Vec<u8>, usize, Vec<u8>) {
+    let width = sequences.iter().map(|s| s.len()).max().unwrap();
+    let mut rows = vec![0; sequences.len() * width];
+    for (row, sequence) in rows.chunks_mut(width).zip(sequences) {
+        row[..sequence.len()].copy_from_slice(sequence.as_bytes());
+    }
+    (
+        rows,
+        width,
+        sequences.iter().map(|s| s.len() as u8).collect(),
+    )
+}
+
+/// The decoys of `sequences` with the composition of `sequences`, and whether each is kept.
+fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
+    let (rows, sequence_width, naa) = sequence_rows(sequences);
+    let zeros = vec![0; sequences.len()];
+    let charge = vec![2; sequences.len()];
+    let t = Targets {
+        sequences: &rows,
+        sequence_width,
+        naa: &naa,
+        charge: &charge,
+        modification: &zeros,
+    };
+    let decoy_type = DecoyType::parse("proteome_inner_keep_krh_by_length").unwrap();
+    let (decoys, keep) = decoy_sequences(&t, decoy_type).unwrap();
+    let decoys = decoys
+        .chunks(sequence_width)
+        .map(|row| String::from_utf8(row.iter().copied().filter(|&aa| aa > 0).collect()).unwrap())
+        .collect();
+    let (keep_precursor, _) =
+        decoy_precursors(&t, &no_modifications(), &constants(), decoy_type).unwrap();
+    assert_eq!(keep, keep_precursor);
+    (decoys, keep)
+}
+
+#[test]
+fn test_composition_decoys_are_those_of_the_reference() {
+    // Given: targets with their decoys, made by the alphabase generator of the branch that has the scheme
+    let reference: Vec<Vec<&str>> = include_str!("composition_decoy_reference.tsv")
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    let targets: Vec<&str> = reference.iter().map(|row| row[0]).collect();
+
+    // When: the decoys are made
+    let (decoys, keep) = composition_decoys(&targets);
+
+    // Then: the sequences and the removed decoys are the same
+    for (i, row) in reference.iter().enumerate() {
+        assert_eq!(decoys[i], row[1], "decoy of {}", row[0]);
+        assert_eq!(keep[i], row[2] == "1", "decoy of {} is kept", row[0]);
+    }
+}
+
+#[test]
+fn test_composition_decoys_do_not_depend_on_the_order_or_the_number_of_equal_targets() {
+    // Given: targets, and the same targets reversed with one of them repeated
+    let targets = ["AEDFGHIK", "SVTLNGAEDWYIMQFSTAGR", "LLGDFFR", "TPEPTIDEPK"];
+    let mut reordered = targets.to_vec();
+    reordered.reverse();
+    reordered.push(targets[0]);
+
+    // When: the decoys are made
+    let (expected, _) = composition_decoys(&targets);
+    let (decoys, _) = composition_decoys(&reordered);
+
+    // Then: each target has the same decoy
+    for (target, decoy) in reordered.iter().zip(&decoys) {
+        let i = targets.iter().position(|t| t == target).unwrap();
+        assert_eq!(*decoy, expected[i]);
+    }
+}
+
+#[test]
+fn test_composition_decoys_replace_neither_basic_residues_nor_proline_nor_cysteine() {
+    // Given: a target without a residue that can be replaced, and others that give the composition
+    let targets = ["AKRHPCKR", "AEDFGHIK", "LLGDFFR"];
+
+    // When: the decoys are made
+    let (decoys, keep) = composition_decoys(&targets);
+
+    // Then: it has no decoy, and the others have one replacement at the third-to-last residue
+    assert_eq!(decoys[0], "");
+    assert_eq!(keep, [false, true, true]);
+    for (target, decoy) in targets.iter().zip(&decoys).skip(1) {
+        let changed: Vec<usize> = (0..target.len())
+            .filter(|&i| target.as_bytes()[i] != decoy.as_bytes()[i])
+            .collect();
+        assert_eq!(changed.len(), 1);
+    }
 }

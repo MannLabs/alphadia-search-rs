@@ -331,6 +331,7 @@ pub fn decoy_sequences<'py>(
         sequences: sequence.as_slice()?,
         sequence_width,
         naa: naa.as_slice()?,
+        // `decoy::decoy_sequences` does not use the charge and the modifications
         charge: &[],
         modification: &[],
     };

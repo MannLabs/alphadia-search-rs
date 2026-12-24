@@ -278,8 +278,11 @@ const REFERENCE_COUNTS: [(u8, u64); 15] = [
     (b'Y', 515_790),
 ];
 
-/// Targets of 7 to 30 amino acids, and their decoys that an alphabase branch made with `REFERENCE_COUNTS`. Every amino
-/// acid that can be replaced is replaced and drawn.
+/// Targets of 7 to 30 amino acids and their decoys with `REFERENCE_COUNTS`. Every amino acid that can be replaced is
+/// replaced and drawn.
+///
+/// The values are fixed because the scheme was tested in searches with these decoys, so they must not change. They are
+/// from the prototype in Python, `proteome_inner_keep_krh_by_length` of a local alphabase branch (commit 42796b0).
 const REFERENCE_DECOYS: [(&str, &str); 25] = [
     ("LSQHCIR", "LSFHCIR"),
     ("SFSAKSLK", "SFSAKTLK"),

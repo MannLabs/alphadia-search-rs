@@ -18,6 +18,8 @@ pub struct FitConfig {
     pub fragment_censoring_correction: bool,
     /// gamma of the measurement variance factor `exp(gamma * (1 - sqrt(C)))`; 0 turns it off.
     pub quality_exponent: f64,
+    /// Weight of the residuals above the fit in the reliability of a fragment, see `scale_by_reliability`; 0 turns it off.
+    pub reliability_asymmetry: f64,
 }
 
 impl FitConfig {
@@ -29,6 +31,7 @@ impl FitConfig {
         tolerance: DEFAULT_TOLERANCE,
         fragment_censoring_correction: false,
         quality_exponent: 0.0,
+        reliability_asymmetry: 0.0,
     };
 }
 
@@ -102,10 +105,13 @@ pub fn fit(
         config,
     };
 
-    let mut states: Vec<State> = (0..groups.len())
-        .into_par_iter()
-        .map(|index| fit.group(index, None))
-        .collect();
+    let fit_all = |fit: &Fit, dropout: Option<&Dropout>| -> Vec<State> {
+        (0..groups.len())
+            .into_par_iter()
+            .map(|index| fit.group(index, dropout))
+            .collect()
+    };
+    let mut states = fit_all(&fit, None);
     let mut dropout = None;
     if config.fragment_censoring_correction {
         for _ in 0..CURVE_ROUNDS {
@@ -113,6 +119,27 @@ pub fn fit(
             states = fit.refit_censored(&curves, states);
             dropout = Some(curves);
         }
+    }
+    if config.reliability_asymmetry > 0.0 {
+        let variances: Vec<Vec<f64>> = (0..groups.len())
+            .into_par_iter()
+            .map(|index| {
+                scale_by_reliability(
+                    &groups[index],
+                    &states[index],
+                    &variances[index],
+                    config.reliability_asymmetry,
+                )
+            })
+            .collect();
+        let fit = Fit {
+            groups: &groups,
+            initial: &initial,
+            variances: &variances,
+            noise: &noise,
+            config,
+        };
+        states = fit_all(&fit, dropout.as_ref());
     }
     FitResult {
         quantity: run_major(&groups, &states, n_runs, n_precursors, config.min_ions),
@@ -265,6 +292,41 @@ fn measurement_variances(
         }
     }
     variance
+}
+
+/// Prior weight of a reliability factor of 1, in runs.
+const RELIABILITY_PRIOR: f64 = 6.0;
+
+/// The variances times one reliability factor per fragment: its mean squared residual relative to the variances, shrunken
+/// towards 1. Interference only adds signal, so a residual above the fit counts `asymmetry` times and one below it
+/// `2 - asymmetry` times.
+fn scale_by_reliability(
+    group: &Group,
+    state: &State,
+    variances: &[f64],
+    asymmetry: f64,
+) -> Vec<f64> {
+    let mut scaled = variances.to_vec();
+    for ion in 0..group.n_ions {
+        let mut sum = 0.0;
+        let mut n_observed = 0;
+        for run in 0..group.n_runs {
+            if let Some(deviation) = group.deviation(ion, run, &state.quantity) {
+                let e = deviation - state.offset[ion];
+                let weight = if e > 0.0 { asymmetry } else { 2.0 - asymmetry };
+                sum += weight * e * e / variances[group.index(ion, run)];
+                n_observed += 1;
+            }
+        }
+        if n_observed >= 2 {
+            let factor =
+                (RELIABILITY_PRIOR + sum) / (RELIABILITY_PRIOR + f64::from(n_observed - 1));
+            for run in 0..group.n_runs {
+                scaled[group.index(ion, run)] *= factor;
+            }
+        }
+    }
+    scaled
 }
 
 /// Fragment offsets and run quantities of one precursor.

@@ -38,6 +38,9 @@ impl VarModelQuantification {
     /// `correlation` has the shape of `intensity` and values in [0, 1]; it is required with, and
     /// only used by, `fragment_censoring_correction`.
     ///
+    /// With `reliability_asymmetry` above 0, a last fit scales the variances of each fragment by its reliability, see
+    /// `algorithm::scale_by_reliability`. 1 counts residuals above and below the fit the same, 2 only those above.
+    ///
     /// This method borrows the arrays and does not copy them. The arrays must therefore be
     /// C-contiguous.
     ///
@@ -52,6 +55,7 @@ impl VarModelQuantification {
         correlation=None,
         *,
         fragment_censoring_correction=false,
+        reliability_asymmetry=0.0,
     ))]
     fn fit(
         &self,
@@ -62,6 +66,7 @@ impl VarModelQuantification {
         n_precursors: usize,
         correlation: Option<PyReadonlyArray2<'_, f32>>,
         fragment_censoring_correction: bool,
+        reliability_asymmetry: f64,
     ) -> PyResult<Py<PyAny>> {
         let shape = intensity.shape();
         let n_runs = shape[0];
@@ -105,6 +110,7 @@ impl VarModelQuantification {
             n_precursors,
             &FitConfig {
                 fragment_censoring_correction,
+                reliability_asymmetry,
                 quality_exponent: if fragment_censoring_correction {
                     QUALITY_EXPONENT
                 } else {

@@ -21,6 +21,11 @@ pub struct QuantificationParameters {
     /// Whether each isotope-eligible fragment gets an extra row for its M+1 peak
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
+
+    /// Full width at half maximum of the elution peaks in seconds. If given, the signal of fragment rows that several
+    /// of the candidates can explain is divided between them. None quantifies each candidate on its own.
+    #[pyo3(get, set)]
+    pub split_fwhm_rt: Option<f32>,
 }
 
 #[pymethods]
@@ -35,6 +40,7 @@ impl QuantificationParameters {
             // very large number to capture them all by default
             top_k_fragments: 10000,
             fragment_isotopes: true,
+            split_fwhm_rt: None,
         }
     }
 
@@ -51,6 +57,9 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("fragment_isotopes")? {
             self.fragment_isotopes = value.extract::<bool>()?;
+        }
+        if let Some(value) = config.get_item("split_fwhm_rt")? {
+            self.split_fwhm_rt = value.extract::<Option<f32>>()?;
         }
         Ok(())
     }

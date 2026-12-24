@@ -5,6 +5,7 @@ mod algorithm;
 mod fit;
 mod signal;
 mod split;
+mod split_quantified;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::SpecLibFlat;
 use algorithm::{own_evidence, CandidatePeak};
 use signal::LibraryIons;
 use split::{Split, Twins};
+pub use split_quantified::split_quantified;
 
 /// The description below comes from `src/signal_deconvolution/DOCS.md`. It gives the problem and the model.
 #[doc = include_str!("DOCS.md")]

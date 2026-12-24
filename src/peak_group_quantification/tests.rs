@@ -115,7 +115,10 @@ fn quantify(
     };
     let apex =
         crate::candidate::Candidate::new(0, 0, 1.0, APEX_CYCLE - 3, APEX_CYCLE, APEX_CYCLE + 3);
-    super::algorithm::quantify_precursor(&params, run, &precursor, &eligible, &apex).unwrap()
+    super::algorithm::quantify_precursor(&params, run, &precursor, &eligible, &apex)
+        .unwrap()
+        .filter_fragments_by_intensity(0.0)
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -243,5 +246,34 @@ mod isolation_windows {
         assert_eq!(both.fragment_intensity[0], 2.0 * own.fragment_intensity[0]);
         assert_eq!(both.fragment_intensity[last], own.fragment_intensity[last]);
         assert!(both.fragment_intensity_library[0] > own.fragment_intensity_library[0]);
+    }
+}
+
+#[cfg(test)]
+mod shared_signal {
+    use super::quantify;
+    use crate::peak_group_scoring::tests::feature_sets::{dia_data, library, FRAGMENTS};
+    use crate::signal_deconvolution::split_quantified;
+
+    #[test]
+    fn test_two_precursors_with_the_same_fragments_get_half_of_the_signal_each() {
+        // Given: the same precursor quantified twice, and once
+        let run = dia_data();
+        let mut twice = [quantify(&run, false), quantify(&run, false)];
+        let mut once = [quantify(&run, false)];
+
+        // When: the shared signal is split
+        split_quantified(&run, &library(), &mut twice, 3.0, 7.0);
+        split_quantified(&run, &library(), &mut once, 3.0, 7.0);
+
+        // Then: a precursor without a competitor keeps its signal, and two equal ones get half of it each
+        let alone = quantify(&run, false).fragment_intensity;
+        assert_eq!(once[0].fragment_intensity, alone);
+        for precursor in &twice {
+            assert_eq!(precursor.fragment_intensity.len(), FRAGMENTS.len());
+            for (half, all) in precursor.fragment_intensity.iter().zip(&alone) {
+                assert!((half / all - 0.5).abs() < 1e-3, "{half} of {all}");
+            }
+        }
     }
 }

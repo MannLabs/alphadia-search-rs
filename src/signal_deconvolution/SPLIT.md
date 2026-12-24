@@ -55,3 +55,4 @@ competitors is taken away: 1 if they are as strong as predicted, 0 if there is n
 
 - Targets and decoys are treated the same; the method does not know which is which.
 - The result does not depend on the order of the PSMs.
+- The same split divides the quantified fragment rows of the accepted precursors, see `split_quantified`.

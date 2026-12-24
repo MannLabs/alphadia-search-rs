@@ -14,6 +14,7 @@ use crate::peak_group_scoring::utils::{
 };
 use crate::precursor::Precursor;
 use crate::precursor_quantified::PrecursorQuantified;
+use crate::signal_deconvolution::split_quantified;
 use crate::speclib_flat::ShortIons;
 use crate::traits::DIADataTrait;
 use crate::utils::calculate_fragment_mz_and_errors;
@@ -34,7 +35,7 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
 ) -> SpecLibFlatQuantified {
     let start_time = Instant::now();
 
-    let quantified_precursors: Vec<PrecursorQuantified> = candidates
+    let mut quantified_precursors: Vec<PrecursorQuantified> = candidates
         .par_iter()
         .filter_map(|candidate| {
             let precursor = lib.get_precursor_by_idx_filtered(
@@ -54,6 +55,19 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
             quantify_precursor(params, dia_data, &precursor, &isotope_eligible, candidate)
         })
         .collect();
+    if let Some(fwhm_rt) = params.split_fwhm_rt {
+        split_quantified(
+            dia_data,
+            lib,
+            &mut quantified_precursors,
+            fwhm_rt,
+            params.tolerance_ppm,
+        );
+    }
+    let quantified_precursors: Vec<PrecursorQuantified> = quantified_precursors
+        .into_par_iter()
+        .filter_map(|precursor| precursor.filter_fragments_by_intensity(0.0))
+        .collect();
 
     let duration = start_time.elapsed();
     println!(
@@ -71,6 +85,7 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
 /// The XIC of a row is the sum over the own window and the other windows with an expected signal of at least
 /// `MIN_EXPECTED_SIGNAL`. The library intensity of a row is the fragment intensity times the summed expected signal,
 /// so the library pattern still predicts every row. Each row correlates with the median profile of the M0 rows.
+/// A row without signal has the intensity 0.
 pub(super) fn quantify_precursor<T: DIADataTrait>(
     params: &QuantificationParameters,
     dia_data: &T,
@@ -120,7 +135,7 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
 
     let of_fragment =
         |values: &[u8]| -> Vec<u8> { rows.iter().map(|row| values[row.fragment]).collect() };
-    PrecursorQuantified {
+    Some(PrecursorQuantified {
         precursor_idx: precursor.precursor_idx,
         mz_library: precursor.mz_library,
         mz: precursor.mz,
@@ -159,6 +174,5 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
         fragment_mz_observed: mz_observed,
         fragment_correlation_observed: correlation,
         fragment_mass_error_observed: mass_error,
-    }
-    .filter_fragments_by_intensity(0.0)
+    })
 }

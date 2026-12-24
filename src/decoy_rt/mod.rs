@@ -19,6 +19,7 @@ mod network;
 #[cfg(test)]
 mod tests;
 
+use crate::numeric::functions::{logit, quantile};
 use linear::LinearRt;
 use network::{Network, NetworkParameters};
 use rand::rngs::StdRng;
@@ -107,29 +108,20 @@ impl RtScale {
     /// The range is from 0, or the 0.1 % quantile if it is negative, to the 99.9 % quantile of the RT.
     /// Returns `None` if all RTs are the same, or if this range is empty.
     fn fit(rt: impl Iterator<Item = f32>) -> Option<Self> {
-        let mut sorted: Vec<f32> = rt.collect();
-        sorted.par_sort_unstable_by(f32::total_cmp);
-        if sorted.first()? == sorted.last()? {
+        let mut rt: Vec<f64> = rt.map(f64::from).collect();
+        if rt.iter().all(|&r| r == rt[0]) {
             return None;
         }
-        let last = (sorted.len() - 1) as f64;
-        // the quantile of numpy: linear between the neighbours
-        let quantile = |q: f64| {
-            let at = q * last;
-            let low = f64::from(sorted[at.floor() as usize]);
-            low + at.fract() * (f64::from(sorted[at.ceil() as usize]) - low)
-        };
         let scale = Self {
-            lower: quantile(0.001).min(0.0),
-            upper: quantile(0.999),
+            lower: quantile(&mut rt, 0.001).min(0.0),
+            upper: quantile(&mut rt, 0.999),
         };
         (scale.upper > scale.lower).then_some(scale)
     }
 
     fn logit(&self, rt: f32) -> f64 {
         let share = (f64::from(rt) - self.lower) / (self.upper - self.lower);
-        let share = share.clamp(LOGIT_EDGE, 1.0 - LOGIT_EDGE);
-        (share / (1.0 - share)).ln()
+        logit(share.clamp(LOGIT_EDGE, 1.0 - LOGIT_EDGE))
     }
 
     fn rt(&self, logit: f64) -> f64 {

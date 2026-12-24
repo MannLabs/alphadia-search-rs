@@ -4,6 +4,7 @@
 //! first and the last three positions, and a constant.
 
 use super::{Peptide, AMINO_ACIDS, NO_RESIDUE, RESIDUE_CODES};
+use crate::numeric::linear_algebra::solve_positive_definite;
 use rayon::prelude::*;
 
 /// The first length of each length range but the first.
@@ -97,37 +98,10 @@ impl NormalEquations {
         let trace: f64 = (0..NUM_FEATURES).map(|i| self.xx[diagonal(i)]).sum();
         let ridge = RIDGE * trace / NUM_FEATURES as f64;
         (0..NUM_FEATURES).for_each(|i| self.xx[diagonal(i)] += ridge);
-        solve_cholesky(&mut self.xx, &mut self.xy)?;
-        self.xy.try_into().ok()
+        let weights = solve_positive_definite(&self.xx, &self.xy).try_into().ok();
+        // the weights are not finite if the matrix is not positive definite
+        weights.filter(|w: &[f64; NUM_FEATURES]| w.iter().all(|w| w.is_finite()))
     }
-}
-
-/// Solves `a x = b` for a symmetric positive definite `a`. `a` is overwritten, and `b` becomes `x`.
-/// Returns `None` if `a` is not positive definite.
-fn solve_cholesky(a: &mut [f64], b: &mut [f64]) -> Option<()> {
-    let n = b.len();
-    for j in 0..n {
-        for i in j..n {
-            let sum: f64 = (0..j).map(|k| a[i * n + k] * a[j * n + k]).sum();
-            let rest = a[i * n + j] - sum;
-            if i > j {
-                a[i * n + j] = rest / a[j * n + j];
-            } else if rest > 0.0 {
-                a[j * n + j] = rest.sqrt();
-            } else {
-                return None;
-            }
-        }
-    }
-    for i in 0..n {
-        let sum: f64 = (0..i).map(|k| a[i * n + k] * b[k]).sum();
-        b[i] = (b[i] - sum) / a[i * n + i];
-    }
-    for i in (0..n).rev() {
-        let sum: f64 = (i + 1..n).map(|k| a[k * n + i] * b[k]).sum();
-        b[i] = (b[i] - sum) / a[i * n + i];
-    }
-    Some(())
 }
 
 impl LinearRt {

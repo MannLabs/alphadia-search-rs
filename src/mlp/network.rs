@@ -38,7 +38,7 @@ pub enum Loss {
     SquaredError,
 }
 
-/// A ReLU network with one output logit and its parameters on cache lines.
+/// A ReLU network with one output and its parameters on cache lines.
 ///
 /// `dims` are the layer widths `[inputs, hidden..., 1]`. The parameters are flat, layer by layer:
 /// the weights of each hidden layer transposed (`wt [k x n]`) followed by its bias, then the

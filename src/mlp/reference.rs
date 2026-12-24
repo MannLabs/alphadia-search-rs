@@ -130,6 +130,23 @@ pub fn output_layer_logits(
     }
 }
 
+/// The value of one parameter after Adam steps with L2 weight decay, in f64 with the textbook formula.
+/// `steps` holds the learning rate, `beta_1` and the gradient of each step.
+pub fn adam(start: f32, weight_decay: f32, steps: &[(f32, f32, f32)]) -> f32 {
+    let (beta_2, eps) = (0.999f64, 1e-8);
+    let (mut p, mut m, mut v) = (f64::from(start), 0.0, 0.0);
+    for (i, &(learning_rate, beta_1, grad)) in steps.iter().enumerate() {
+        let (t, beta_1) = (i as i32 + 1, f64::from(beta_1));
+        let g = f64::from(grad) + f64::from(weight_decay) * p;
+        m = beta_1 * m + (1.0 - beta_1) * g;
+        v = beta_2 * v + (1.0 - beta_2) * g * g;
+        let m_corrected = m / (1.0 - beta_1.powi(t));
+        let v_corrected: f64 = v / (1.0 - beta_2.powi(t));
+        p -= f64::from(learning_rate) * m_corrected / (v_corrected.sqrt() + eps);
+    }
+    p as f32
+}
+
 /// The kernels above as a backend of [`super::Network`] (tests only, not in the registry).
 pub struct Kernels;
 

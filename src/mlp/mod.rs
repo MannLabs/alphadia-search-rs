@@ -1,5 +1,6 @@
-//! A small feed-forward ReLU network with one output logit, the network of the FDR classifier.
-//! [`Network`] trains on row chunks and predicts with fused layer kernels.
+//! A small feed-forward ReLU network with one output, for the FDR classifier and the decoy RT.
+//! [`Network`] gives the gradients of row chunks and predicts with fused layer kernels. [`Adam`]
+//! updates the parameters.
 //!
 //! All matrices are row-major `f32`. A dense layer with `k` inputs and `n` outputs keeps its
 //! weights transposed, `wt[k x n]`, so the forward pass streams contiguous weight rows.

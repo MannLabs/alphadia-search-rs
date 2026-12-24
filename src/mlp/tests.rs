@@ -274,18 +274,21 @@ fn random_network(rng: &mut StdRng, dims: &[usize]) -> Network {
     Network::new(dims, &params)
 }
 
-/// The parameter gradients of one `train_chunk` call (added to 0.25 each).
+const LOSSES: [Loss; 2] = [Loss::BceWithLogits, Loss::SquaredError];
+
+/// The gradients of one `train_chunk` call: of the parameters (added to 0.25 each), and at the input.
 fn chunk_gradients(
     kernels: &dyn crate::simd::SimdBackend,
+    loss: Loss,
     net: &Network,
     x: &[f32],
     y: &[f32],
-) -> Vec<f32> {
+) -> (Vec<f32>, Vec<f32>) {
     let mut ws = TrainWorkspace::new(net);
     let mut grad = vec![0.25; net.params().len()];
-    let loss = Loss::BceWithLogits;
-    net.train_chunk(kernels, loss, x, y, 0.5, &mut ws, &mut grad, None);
-    grad
+    let mut dx = vec![f32::NAN; x.len()];
+    net.train_chunk(kernels, loss, x, y, 0.5, &mut ws, &mut grad, Some(&mut dx));
+    (grad, dx)
 }
 
 // Network shapes: the FDR network, odd widths (masked tails), one hidden layer
@@ -300,15 +303,18 @@ fn test_train_chunk_matches_reference_on_every_backend() {
         let net = random_network(&mut rng, dims);
         let x = random(&mut rng, rows * dims[0]);
         let y: Vec<f32> = (0..rows).map(|r| (r % 3 == 0) as u8 as f32).collect();
-        let expected = chunk_gradients(&reference::Kernels, &net, &x, &y);
+        for loss in LOSSES {
+            let (expected, expected_dx) = chunk_gradients(&reference::Kernels, loss, &net, &x, &y);
 
-        for_each_backend(|backend| {
-            // When training one chunk with each backend
-            let grad = chunk_gradients(backend, &net, &x, &y);
+            for_each_backend(|backend| {
+                // When training one chunk with each backend
+                let (grad, dx) = chunk_gradients(backend, loss, &net, &x, &y);
 
-            // Then the gradients agree with the reference kernels
-            assert_close(&grad, &expected);
-        });
+                // Then the gradients agree with the reference kernels
+                assert_close(&grad, &expected);
+                assert_close(&dx, &expected_dx);
+            });
+        }
     }
 }
 
@@ -322,10 +328,9 @@ fn test_train_chunk_gradient_matches_finite_difference() {
     let rows = 6;
     let x = random(&mut rng, rows * dims[0]);
     let y: Vec<f32> = (0..rows).map(|r| (r % 2) as f32).collect();
-    let grad = chunk_gradients(&reference::Kernels, &net, &x, &y);
 
     // When comparing with central differences of the summed loss (scaled by 0.5)
-    let loss = |params: &[f32]| -> f64 {
+    let summed_loss = |loss: Loss, params: &[f32], x: &[f32]| -> f64 {
         let mut total = 0.0;
         for r in 0..rows {
             let mut a: Vec<f32> = x[r * dims[0]..(r + 1) * dims[0]].to_vec();
@@ -345,25 +350,83 @@ fn test_train_chunk_gradient_matches_finite_difference() {
                     z
                 };
             }
-            total += f64::from(bce_with_logits(a[0], y[r])) * 0.5;
+            let row_loss = match loss {
+                Loss::BceWithLogits => bce_with_logits(a[0], y[r]),
+                Loss::SquaredError => (a[0] - y[r]).powi(2) / 2.0,
+            };
+            total += f64::from(row_loss) * 0.5;
         }
         total
     };
     let eps = 1e-2;
-    let central = |f: &dyn Fn(f32) -> f64| ((f(eps) - f(-eps)) / (2.0 * f64::from(eps))) as f32;
+    // the central difference of `f` in the value `i` of `values`
+    let central = |f: &dyn Fn(&[f32]) -> f64, values: &[f32], i: usize| {
+        let shifted = |by: f32| {
+            let mut values = values.to_vec();
+            values[i] += by;
+            f(&values)
+        };
+        ((shifted(eps) - shifted(-eps)) / (2.0 * f64::from(eps))) as f32
+    };
 
-    // Then the parameter gradients (on top of the initial 0.25) agree
-    for i in 0..params.len() {
-        let numeric = central(&|d| {
-            let mut p = params.clone();
-            p[i] += d;
-            loss(&p)
-        });
-        assert!(
-            (grad[i] - 0.25 - numeric).abs() < 2e-3,
-            "param {i}: {} vs {numeric}",
-            grad[i] - 0.25
-        );
+    for loss in LOSSES {
+        let (grad, dx) = chunk_gradients(&reference::Kernels, loss, &net, &x, &y);
+
+        // Then the parameter gradients (on top of the initial 0.25) agree
+        for i in 0..params.len() {
+            let numeric = central(&|params| summed_loss(loss, params, &x), &params, i);
+            assert!(
+                (grad[i] - 0.25 - numeric).abs() < 2e-3,
+                "param {i}: {} vs {numeric}",
+                grad[i] - 0.25
+            );
+        }
+        // Then the gradient at the input agrees, and is 0 where the input is not positive
+        for i in 0..x.len() {
+            let numeric = if x[i] > 0.0 {
+                central(&|x| summed_loss(loss, &params, x), &x, i)
+            } else {
+                0.0
+            };
+            assert!(
+                (dx[i] - numeric).abs() < 2e-3,
+                "input {i}: {} vs {numeric}",
+                dx[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn test_adam_matches_reference() {
+    // Given parameters for more than one parallel chunk, and steps with changing rates
+    let mut rng = StdRng::seed_from_u64(13);
+    let n = 40_000;
+    let start = random(&mut rng, n);
+    let rates = [(1e-3, 0.95), (3e-3, 0.85), (2e-3, 0.9), (1e-4, 0.95)];
+    let grads: Vec<Vec<f32>> = rates.iter().map(|_| random(&mut rng, n)).collect();
+
+    for weight_decay in [0.0, 1e-2] {
+        // When running the steps
+        let mut params = start.clone();
+        let mut adam = Adam::new(n, weight_decay);
+        for ((learning_rate, beta_1), grad) in rates.into_iter().zip(&grads) {
+            adam.step(learning_rate, beta_1, &mut params, grad);
+        }
+
+        // Then each parameter is that of the reference
+        for (i, (&param, &start)) in params.iter().zip(&start).enumerate() {
+            let steps: Vec<_> = rates
+                .iter()
+                .zip(&grads)
+                .map(|(r, g)| (r.0, r.1, g[i]))
+                .collect();
+            let expected = reference::adam(start, weight_decay, &steps);
+            assert!(
+                (param - expected).abs() < 1e-6,
+                "param {i}: {param} vs {expected}"
+            );
+        }
     }
 }
 
@@ -382,8 +445,9 @@ fn test_network_update_keeps_the_backward_weights_in_step() {
 
     // Then it trains like a network built from the new parameters
     let fresh = Network::new(&dims, &shifted);
-    let grad = chunk_gradients(&reference::Kernels, &net, &x, &y);
-    let expected = chunk_gradients(&reference::Kernels, &fresh, &x, &y);
+    let loss = Loss::BceWithLogits;
+    let grad = chunk_gradients(&reference::Kernels, loss, &net, &x, &y);
+    let expected = chunk_gradients(&reference::Kernels, loss, &fresh, &x, &y);
     assert_eq!(grad, expected);
 }
 

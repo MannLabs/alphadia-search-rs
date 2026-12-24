@@ -1,5 +1,8 @@
-use super::*;
-use rand::Rng;
+use super::algorithm::*;
+use super::linear::LinearRt;
+use super::network::{Network, NetworkParameters};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 /// Peptides of 7 to 19 residues without modifications, and their RT.
 pub struct Library {
@@ -93,7 +96,7 @@ fn test_decoy_rt_is_closer_to_the_rt_of_the_decoy_than_the_rt_of_the_target() {
 
         // When: the RT of the decoys is predicted
         let targets = library.peptides();
-        let rt = decoy_rt_with(&targets, &decoys, &library.rt, &small_network()).unwrap();
+        let rt = decoy_rt(&targets, &decoys, &library.rt, &small_network()).unwrap();
 
         // Then: the error is smaller than that of the RT of the target
         let error = root_mean_square_error(&rt, &expected);
@@ -146,7 +149,7 @@ fn test_decoy_rt_does_not_depend_on_the_number_of_threads_or_the_order_of_the_ta
             .build()
             .unwrap();
         let (targets, decoys) = (library.peptides(), library.decoys().0);
-        pool.install(|| decoy_rt_with(&targets, &decoys, &library.rt, &small_network()).unwrap())
+        pool.install(|| decoy_rt(&targets, &decoys, &library.rt, &small_network()).unwrap())
     };
 
     // When: the RT of the decoys is predicted
@@ -171,7 +174,8 @@ fn test_decoy_rt_on_a_scale_with_negative_values() {
     library.rt = library.rt.iter().map(indexed).collect();
 
     // When: the RT of the decoys is predicted
-    let rt = decoy_rt(&library.peptides(), &decoys, &library.rt).unwrap();
+    let parameters = NetworkParameters::default();
+    let rt = decoy_rt(&library.peptides(), &decoys, &library.rt, &parameters).unwrap();
 
     // Then: the error is smaller than that of the RT of the target
     let error = root_mean_square_error(&rt, &expected);
@@ -189,7 +193,8 @@ fn test_decoys_keep_the_rt_of_the_target_without_a_model_or_a_finite_rt() {
     missing.rt[7] = f32::NAN;
 
     // When: the RT of the decoys is predicted
-    let predict = |l: &Library| decoy_rt(&l.peptides(), &l.decoys().0, &l.rt).unwrap();
+    let predict =
+        |l: &Library| decoy_rt(&l.peptides(), &l.decoys().0, &l.rt, &small_network()).unwrap();
 
     // Then: the decoys have the RT of their target
     assert_eq!(predict(&small), small.rt);
@@ -200,15 +205,18 @@ fn test_decoys_keep_the_rt_of_the_target_without_a_model_or_a_finite_rt() {
 
 #[test]
 fn test_decoy_rt_of_a_decoy_that_is_its_target_is_the_rt_of_the_target() {
-    let library = synthetic(6_000, 4);
-    let rt = decoy_rt(&library.peptides(), &library.sequences, &library.rt).unwrap();
+    let (library, parameters) = (synthetic(6_000, 4), small_network());
+    let targets = library.peptides();
+    let rt = decoy_rt(&targets, &library.sequences, &library.rt, &parameters).unwrap();
     assert_eq!(rt, library.rt);
 }
 
 #[test]
 fn test_columns_of_different_lengths_are_an_error() {
     let library = synthetic(10, 4);
-    let targets = library.peptides();
-    assert!(decoy_rt(&targets, &library.sequences[WIDTH..], &library.rt).is_err());
-    assert!(decoy_rt(&targets, &library.sequences, &library.rt[1..]).is_err());
+    let is_error = |decoys: &[u8], rt: &[f32]| {
+        decoy_rt(&library.peptides(), decoys, rt, &small_network()).is_err()
+    };
+    assert!(is_error(&library.sequences[WIDTH..], &library.rt));
+    assert!(is_error(&library.sequences, &library.rt[1..]));
 }

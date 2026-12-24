@@ -7,7 +7,6 @@
 //! the library columns and do not copy them.
 
 use crate::calibration::CalibrationEstimator;
-use crate::decoy_rt::Peptides;
 use crate::isotope::MONOISOTOPIC;
 use crate::precursor::Precursor;
 use crate::utils::{dict_array, require_c_contiguous};
@@ -342,42 +341,6 @@ pub fn decoy_sequences<'py>(
         .into_pyarray(py)
         .reshape([num_targets, sequence_width])?;
     Ok((sequences, keep.into_pyarray(py)))
-}
-
-/// Predicts the retention time of the decoy of each target, with a model that is fit on the targets.
-///
-/// # Arguments
-/// * `sequence` and `decoy_sequence` - ASCII codes, one row per target
-/// * `naa` - The number of amino acids of each row
-/// * `num_oxidations`, `num_acetylations` - The number of these modifications of each target
-/// * `rt` - The library RT of each target, on any scale
-///
-/// # Returns
-/// The library RT of each decoy, see `decoy_rt`
-#[pyfunction]
-pub fn decoy_rt<'py>(
-    py: Python<'py>,
-    sequence: PyReadonlyArray2<'py, u8>,
-    decoy_sequence: PyReadonlyArray2<'py, u8>,
-    naa: PyReadonlyArray1<'py, u8>,
-    num_oxidations: PyReadonlyArray1<'py, u8>,
-    num_acetylations: PyReadonlyArray1<'py, u8>,
-    rt: PyReadonlyArray1<'py, f32>,
-) -> PyResult<Bound<'py, PyArray1<f32>>> {
-    require_c_contiguous(&*sequence, "sequence")?;
-    require_c_contiguous(&*decoy_sequence, "decoy_sequence")?;
-    let targets = Peptides {
-        sequences: sequence.as_slice()?,
-        sequence_width: sequence.shape()[1],
-        naa: naa.as_slice()?,
-        num_oxidations: num_oxidations.as_slice()?,
-        num_acetylations: num_acetylations.as_slice()?,
-    };
-    let (decoy_sequences, rt) = (decoy_sequence.as_slice()?, rt.as_slice()?);
-    let rt = py
-        .detach(|| crate::decoy_rt::decoy_rt(&targets, decoy_sequences, rt))
-        .map_err(PyValueError::new_err)?;
-    Ok(rt.into_pyarray(py))
 }
 
 /// Returns a copy of the column `name` of `dict`, see `dict_array`. A contiguous column is one memcpy.

@@ -7,7 +7,7 @@
 //! It is trained on the mean squared error with AdamW and the one-cycle learning rate, with the defaults of
 //! torch. The hidden layers and the output are a [`mlp::Network`].
 
-use super::{Peptide, NO_RESIDUE, RESIDUE_CODES};
+use super::algorithm::{Peptide, NO_RESIDUE, RESIDUE_CODES};
 use crate::mlp::{self, Adam, Loss, TrainWorkspace};
 use crate::simd::{get_backend, SimdBackend};
 use rand::rngs::StdRng;

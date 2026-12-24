@@ -3,12 +3,13 @@
 //! A library is built once from [`LibraryColumns`], which hold the library values. The columns do not
 //! change after that. A [`SpecLibFlat`] is a view of these columns that selects precursors. A view also
 //! holds the values that change for each raw file and calibration: the library RT scaled to the run,
-//! and the search RT and m/z. `for_run`, `subset` and `calibrated` return a new view. All views share
+//! and the search RT and m/z. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new view. All views share
 //! the library columns and do not copy them.
 
 use crate::calibration::CalibrationEstimator;
 use crate::isotope::MONOISOTOPIC;
 use crate::precursor::Precursor;
+use crate::rt_adaptation::{RtAdaptation, Sequences};
 use crate::utils::{dict_array, require_c_contiguous};
 use alphabase_core::peptide::fragment::FragmentType;
 use alphabase_core::peptide::mass_calc::{MassConstants, ModificationPatterns};
@@ -651,6 +652,38 @@ impl SpecLibFlat {
             mobility.as_deref(),
         )
         .map_err(PyValueError::new_err)
+    }
+
+    /// Returns a view with the library RT adapted to the run. The search values are the library values.
+    ///
+    /// The RT estimator calibrates the library RT of this view, and `adaptation` adapts it to the sequences.
+    /// `sequences` has one row per precursor of the whole library, in the order of `precursor_idx`, see
+    /// `RtAdaptation.fit`.
+    ///
+    /// Raises `ValueError` if the estimator is not fitted or the number of sequences is wrong.
+    fn with_adapted_rt(
+        &self,
+        rt: PyRef<'_, CalibrationEstimator>,
+        adaptation: PyRef<'_, RtAdaptation>,
+        sequences: PyReadonlyArray2<'_, u8>,
+    ) -> PyResult<Self> {
+        let sequences = Sequences::read(&sequences)?;
+        if sequences.len != self.data.precursor_idx.len() {
+            return Err(PyValueError::new_err(format!(
+                "the library has {} precursors, got {} sequences",
+                self.data.precursor_idx.len(),
+                sequences.len
+            )));
+        }
+        let mut view = self
+            .with_calibration(None, None, None, None)
+            .map_err(PyValueError::new_err)?;
+        let calibrated = rt
+            .predict_values(&self.precursor_rt_library)
+            .map_err(PyValueError::new_err)?;
+        view.precursor_rt_library = adaptation.adapt_rows(&sequences, &self.rows, &calibrated);
+        view.precursor_rt = view.precursor_rt_library.clone();
+        Ok(view)
     }
 
     /// Returns precursor columns of this view as a dict of numpy arrays, in the order of `precursor_idx`.

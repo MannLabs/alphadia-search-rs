@@ -1,7 +1,7 @@
 //! Mirrors `alphabase.spectral_library.decoy`, compared with alphabase 1.11.0, and adds the scheme of
 //! `empirical_decoy`.
 
-use super::empirical_decoy::empirical_decoy;
+use super::empirical_decoy::{inner_residue_counts, EmpiricalDecoys};
 use super::Targets;
 use crate::peptide::mass_calc::{MassConstants, ModificationPatterns};
 use crate::peptide::precursor::precursor_mz;
@@ -19,7 +19,7 @@ pub enum DecoyType {
     DiannKeepProline,
     /// `DIANNInnerDecoyGenerator`
     DiannInner,
-    /// Inner amino acids are replaced by draws from an amino acid composition, see `empirical_decoy`.
+    /// Inner amino acids are replaced by draws from the composition of the targets, see `empirical_decoy`.
     Empirical,
 }
 
@@ -36,11 +36,37 @@ impl DecoyType {
         }
     }
 
+    /// Whether a decoy that is a target up to I and L is removed. alphabase compares the sequences as they are.
+    fn equates_isoleucine_and_leucine(self) -> bool {
+        self == Self::Empirical
+    }
+}
+
+/// Makes the decoys of one library.
+pub struct DecoyGenerator {
+    decoy_type: DecoyType,
+    empirical: EmpiricalDecoys,
+}
+
+impl DecoyGenerator {
+    /// `targets` are all targets of the library, because empirical decoys depend on them.
+    pub fn new(targets: &Targets, decoy_type: DecoyType) -> Self {
+        // the other schemes do not use the counts
+        let counts = match decoy_type {
+            DecoyType::Empirical => inner_residue_counts(targets),
+            _ => [0; 256],
+        };
+        Self {
+            decoy_type,
+            empirical: EmpiricalDecoys::new(&counts),
+        }
+    }
+
     /// Returns the decoy of `sequence`, which has the same length.
     ///
     /// Returns `Err` if `sequence` has fewer than 4 amino acids, because some alphabase decoys of shorter
     /// sequences have another length, or if a DIA-NN scheme has no mutation for an amino acid.
-    pub fn decoy(self, sequence: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn decoy(&self, sequence: &[u8]) -> Result<Vec<u8>, String> {
         let n = sequence.len();
         if n < MIN_DECOY_LENGTH {
             return Err(format!(
@@ -49,11 +75,11 @@ impl DecoyType {
             ));
         }
         let mut decoy = sequence.to_vec();
-        match self {
-            Self::PseudoReverse => decoy[..n - 1].reverse(),
-            Self::Diann => diann_mutate(sequence, &mut decoy, 1, n - 2)?,
-            Self::DiannKeepProline => keep_proline(sequence, &mut decoy)?,
-            Self::DiannInner => {
+        match self.decoy_type {
+            DecoyType::PseudoReverse => decoy[..n - 1].reverse(),
+            DecoyType::Diann => diann_mutate(sequence, &mut decoy, 1, n - 2)?,
+            DecoyType::DiannKeepProline => keep_proline(sequence, &mut decoy)?,
+            DecoyType::DiannInner => {
                 if n < 7 {
                     keep_proline(sequence, &mut decoy)?;
                 } else {
@@ -67,14 +93,9 @@ impl DecoyType {
                     diann_mutate(sequence, &mut decoy, first, second)?;
                 }
             }
-            Self::Empirical => return Ok(empirical_decoy(sequence)),
+            DecoyType::Empirical => return Ok(self.empirical.decoy(sequence)),
         }
         Ok(decoy)
-    }
-
-    /// Whether a decoy that is a target up to I and L is removed. alphabase compares the sequences as they are.
-    fn equates_isoleucine_and_leucine(self) -> bool {
-        self == Self::Empirical
     }
 }
 
@@ -116,12 +137,13 @@ pub fn decoy_sequences(
     decoy_type: DecoyType,
 ) -> Result<(Vec<u8>, Vec<bool>), String> {
     let target_sequences = TargetSequences::new(targets, decoy_type);
+    let generator = DecoyGenerator::new(targets, decoy_type);
     let mut sequences = vec![0u8; targets.sequences.len()];
     let keep = sequences
         .par_chunks_mut(targets.sequence_width.max(1))
         .enumerate()
         .map(|(i, row)| {
-            let decoy = decoy_type.decoy(targets.sequence(i))?;
+            let decoy = generator.decoy(targets.sequence(i))?;
             row[..decoy.len()].copy_from_slice(&decoy);
             Ok(!target_sequences.contains(&decoy))
         })
@@ -134,7 +156,7 @@ fn isoleucine_as_leucine(sequence: &[u8]) -> Vec<u8> {
     sequence.iter().map(equate).collect()
 }
 
-/// The shortest sequence that `DecoyType::decoy` takes.
+/// The shortest sequence that `DecoyGenerator::decoy` takes.
 pub const MIN_DECOY_LENGTH: usize = 4;
 
 /// The amino acids that the DIA-NN decoys mutate, and the amino acids they become.
@@ -191,10 +213,11 @@ pub fn decoy_precursors(
     patterns.validate()?;
     targets.validate(patterns)?;
     let target_sequences = TargetSequences::new(targets, decoy_type);
+    let generator = DecoyGenerator::new(targets, decoy_type);
     let decoys: Vec<(bool, f64)> = (0..targets.len())
         .into_par_iter()
         .map(|i| {
-            let decoy = decoy_type.decoy(targets.sequence(i))?;
+            let decoy = generator.decoy(targets.sequence(i))?;
             let mz = precursor_mz(
                 &decoy,
                 targets.charge[i],

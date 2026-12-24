@@ -278,6 +278,45 @@ const REFERENCE_COUNTS: [(u8, u64); 15] = [
     (b'Y', 515_790),
 ];
 
+/// Targets of 7 to 30 amino acids, and their decoys that an alphabase branch made with `REFERENCE_COUNTS`. Every amino
+/// acid that can be replaced is replaced and drawn.
+const REFERENCE_DECOYS: [(&str, &str); 25] = [
+    ("LSQHCIR", "LSFHCIR"),
+    ("SFSAKSLK", "SFSAKTLK"),
+    ("IIDTPQFQR", "IIDTPQWQR"),
+    ("LGQEATGIVR", "LGQEATGAVR"),
+    ("WMPGSVPNHPK", "WMPLSVPEHPK"),
+    ("EDKTASCNQWSR", "EDKTASCNQYSR"),
+    ("LNESTFDTQITKK", "LNTSTFDTQIIKK"),
+    ("TRLQMVCVFVMNR", "TRMQMVCVFVINR"),
+    ("GHVCQVVICDQYRK", "GHQCQVVICDQNRK"),
+    ("ASPSTGQPPCHPVCR", "ASPSTGQPPCHPWCR"),
+    ("PGAAAIGSARGQSTGK", "PGAAAIGSARGQSDGK"),
+    ("PGPPEEPPRELESVPSK", "PGPPLEPPRELESDPSK"),
+    ("EGDTGSTSGTSSPPAPCR", "EGATGSTSGTSSPPGPCR"),
+    ("LVLVNAVYFRGNWDEQFDK", "LVLVNAVYFRGNWDEQSDK"),
+    ("AALVPLVAGLVICLVVCIQR", "AAAVPLVAGLVICLVVCSQR"),
+    ("IYWGTATTGKPHVAYFVPMSK", "IYLGTATTGKPHVAYFVPASK"),
+    ("RDLDPNEVWEIVGELGDGAFGK", "RDADPNEVWEIVGELGDGANGK"),
+    ("VNSTLTLECESWAVPPPTIRWYK", "VNVTLTLECESWAVPPPTIRLYK"),
+    ("FPEGLITGSLPASCQQALPPGSAR", "FPVGLITGSLPASCQQALPPGDAR"),
+    ("REQTVAIQALWAGGAESLQMTFLGR", "REWTVAIQALWAGGAESLQMTFYGR"),
+    ("GTITIQDTGIGMTQEELVSNLGTIAR", "GTETIQDTGIGMTQEELVSNLGTNAR"),
+    ("LVKAFQYVETHGEVCPANWTPDSPTIK", "LVKTFQYVETHGEVCPANWTPDSPGIK"),
+    (
+        "ASIFHQQELPDVTEEALNVFVVPGQGDR",
+        "ASVFHQQELPDVTEEALNVFVVPGQADR",
+    ),
+    (
+        "PEATEVSPNKGTLSVMEDSAQEIATCNSR",
+        "PESTEVSPNKGTLSVMEDSAQEIATCESR",
+    ),
+    (
+        "VAIFGGTHGNELTGVFLVKHWLENGAEIQR",
+        "VAMFGGTHGNELTGVFLVKHWLENGAEGQR",
+    ),
+];
+
 #[test]
 fn test_empirical_decoys_are_those_of_the_reference() {
     // Given: the composition of the library that was used to test the scheme
@@ -288,14 +327,10 @@ fn test_empirical_decoys_are_those_of_the_reference() {
     let decoys = EmpiricalDecoys::new(&counts);
 
     // When: the decoys of some of its targets are made
-    // Then: they are the decoys that an alphabase branch made
-    for line in include_str!("empirical_decoy_reference.tsv").lines() {
-        let (target, decoy) = line.split_once('\t').unwrap();
-        assert_eq!(
-            decoys.decoy(target.as_bytes()),
-            decoy.as_bytes(),
-            "{target}"
-        );
+    // Then: they are the decoys of the reference
+    for (target, expected) in REFERENCE_DECOYS {
+        let decoy = decoys.decoy(target.as_bytes());
+        assert_eq!(String::from_utf8(decoy).unwrap(), expected, "{target}");
     }
 }
 

@@ -2,7 +2,6 @@ use numpy::ndarray::{s, Array1, ArrayView1};
 
 const MIN_CYCLES: f32 = 10.0;
 
-#[derive(Clone)]
 pub struct RTIndex {
     pub rt: Array1<f32>,
     delta_t: f32,

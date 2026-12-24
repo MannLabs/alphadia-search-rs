@@ -1,6 +1,7 @@
-//! These tests cover the fit (known mixtures), the ions that count as one signal, and which candidates are kept.
+//! These tests cover the fit (known mixtures), the ions that count as one signal, and which candidates have most of their
+//! evidence for themselves.
 
-use super::algorithm::{has_own_signal, CandidatePeak};
+use super::algorithm::{self, CandidatePeak};
 use super::best_first;
 use super::fit::{MixedSpectrum, NoiseModel};
 use super::signal::LibraryIons;
@@ -31,6 +32,12 @@ const THREE_SHARED_IONS: [[f64; 2]; 9] = [
 fn own_evidence(observed: [f64; 9]) -> f64 {
     MixedSpectrum::new(observed.to_vec(), THREE_SHARED_IONS.concat(), 2)
         .own_evidence(&NoiseModel::new(1.0))
+}
+
+/// Whether more than half of the evidence for each candidate is its own.
+fn has_own_signal(run: &DIAData, peaks: &[CandidatePeak]) -> Vec<bool> {
+    let share = algorithm::own_evidence(run, peaks, TOLERANCE);
+    share.into_iter().map(|share| share > 0.5).collect()
 }
 
 /// A run with the windows `WINDOWS`. Each `(window, first cycle, ions)` elutes over `PEAK_CYCLES` cycles with
@@ -135,7 +142,7 @@ fn test_rider_is_removed_and_co_eluting_peptide_is_kept() {
     ];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then
     assert_eq!(kept, [true, false, true]);
@@ -150,7 +157,7 @@ fn test_only_a_better_candidate_competes() {
     let peaks = [candidate(500.7, 0, &rider), candidate(500.5, 0, &present)];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then: the rider explains only four of the ten ions of the present peptide
     assert_eq!(kept, [true, true]);
@@ -169,7 +176,7 @@ fn test_ions_compete_when_they_pick_up_the_same_raw_peak() {
     let peaks = [candidate(500.5, 0, &present), candidate(500.7, 0, &rider)];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then
     assert_eq!(kept, [true, false]);
@@ -187,7 +194,7 @@ fn test_no_competition_between_separate_peaks() {
     ];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then
     assert_eq!(kept, [true, true]);
@@ -202,7 +209,7 @@ fn test_competition_through_the_precursor_isotopes() {
     let peaks = [candidate(501.8, 0, &present), candidate(503.0, 0, &rider)];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then
     assert_eq!(kept, [true, false]);
@@ -217,7 +224,7 @@ fn test_no_competition_between_windows() {
     let peaks = [candidate(500.1, 0, &present), candidate(503.0, 0, &rider)];
 
     // when
-    let kept = has_own_signal(&data, &peaks, TOLERANCE);
+    let kept = has_own_signal(&data, &peaks);
 
     // then
     assert_eq!(kept, [true, true]);
@@ -225,7 +232,7 @@ fn test_no_competition_between_windows() {
 
 #[test]
 fn test_no_candidates() {
-    assert!(has_own_signal(&run(&[]), &[], TOLERANCE).is_empty());
+    assert!(has_own_signal(&run(&[]), &[]).is_empty());
 }
 
 #[test]

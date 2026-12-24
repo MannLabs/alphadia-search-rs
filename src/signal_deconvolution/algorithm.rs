@@ -1,4 +1,4 @@
-//! Decides which candidates have signal of their own. `DOCS.md` gives the model and an example.
+//! Finds how much of the signal of each candidate is its own. `DOCS.md` gives the model and an example.
 
 use std::collections::HashMap;
 
@@ -12,9 +12,6 @@ use crate::traits::{DIADataTrait, MobilityFilter};
 /// The quadrupole isolates the isotopes of a precursor too, so its fragments are also in the windows that hold its
 /// first isotopes.
 const LAST_ISOTOPE: IsotopeOffset = 2;
-/// A candidate keeps its signal if more than half of the evidence for it remains next to the better candidates: most of
-/// its evidence is its own.
-const MIN_OWN_EVIDENCE: f64 = 0.5;
 /// The detection limit is this percentile of the raw peaks that the candidates pick up. The faintest peaks of a run are
 /// at its detection limit, and the percentile does not depend on a single peak.
 const DETECTION_LIMIT_PERCENTILE: f64 = 0.05;
@@ -52,23 +49,11 @@ impl CandidatePeak {
     }
 }
 
-/// Gives for each candidate whether most of the evidence for it is its own.
+/// Gives for each candidate the share of its evidence that remains next to the better candidates.
 ///
-/// `peaks` has the best candidate first. Each candidate is tested against all better candidates, so the decisions do
-/// not depend on each other. A better candidate that is dropped itself has almost no abundance in the joint fit next to
-/// the candidates that explain its signal.
-pub fn has_own_signal<T: DIADataTrait + Sync>(
-    dia_data: &T,
-    peaks: &[CandidatePeak],
-    mass_tolerance: f32,
-) -> Vec<bool> {
-    own_evidence(dia_data, peaks, mass_tolerance)
-        .into_iter()
-        .map(|own_evidence| own_evidence > MIN_OWN_EVIDENCE)
-        .collect()
-}
-
-/// Gives for each candidate the share of its evidence that remains next to the better candidates, see `has_own_signal`.
+/// `peaks` has the best candidate first. Each candidate is tested against all better candidates, so the shares do not
+/// depend on each other. A better candidate that is dropped itself has almost no abundance in the joint fit next to the
+/// candidates that explain its signal.
 pub fn own_evidence<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],

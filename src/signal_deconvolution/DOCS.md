@@ -28,7 +28,7 @@ B. What tells them apart is what is left of the evidence for the candidate once 
 
 # Output
 
-A `bool` mask in the order of the PSMs. `false` means that better PSMs explain most of the evidence for this PSM.
+The share of the evidence for each PSM that remains next to the better PSMs, in the order of the PSMs.
 
 # Model
 
@@ -57,10 +57,10 @@ twice the log likelihood ratio of the two fits:
 evidence(c | others) = cost(best fit of the others) − cost(best fit of the others and c)
 ```
 
-A candidate is kept if more than half of its evidence is its own:
+The result is the share that is its own:
 
 ```text
-evidence(c | better candidates) > ½ evidence(c | nothing)
+evidence(c | better candidates) / evidence(c | nothing)
 ```
 
 - **Rider**: the better candidates already explain its ions. Adding it does not improve the fit. The share is about 0.
@@ -98,6 +98,6 @@ counts.
 - The PSMs are tested independently and against better ones only. The result for a PSM therefore does not change if worse
   PSMs are added or removed, or if the rows have a different order. `precursor_idx` and then `rank` break a tie.
 - Targets and decoys are treated the same; the method does not know which is which.
-- The mask only removes PSMs. The share of evidence is not a score: it describes how crowded the library is around a
-  candidate, which differs between targets and decoys, so it must not become a classifier feature.
+- The share of evidence must not become a classifier feature: it describes how crowded the library is around a
+  candidate, which differs between targets and decoys.
 - A PSM that is repeated, not in `candidates`, not in `lib` or without a charge is an error, as is a NaN `proba`.

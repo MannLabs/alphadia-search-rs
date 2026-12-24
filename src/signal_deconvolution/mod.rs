@@ -1,9 +1,8 @@
-//! Signal deconvolution. Decides which candidates have fragment signal of their own, when the signal of the better
-//! candidates around them is accounted for.
+//! Signal deconvolution. Finds how much of the evidence for a candidate is its own, when the signal of the better
+//! candidates around it is accounted for.
 
 mod algorithm;
 mod fit;
-mod residual;
 mod signal;
 #[cfg(test)]
 mod tests;
@@ -17,19 +16,14 @@ use rayon::prelude::*;
 
 use crate::any_dia_data::{with_dia_data, AnyDIAData};
 use crate::candidate::{Candidate, CandidateCollection};
-use crate::dia_data::DIAData;
 use crate::kernel::FWHM_PER_SIGMA;
 use crate::speclib_flat::ShortIons;
 use crate::traits::{DIADataTrait, DEFAULT_MOBILITY_TOLERANCE};
 use crate::SpecLibFlat;
-use algorithm::{detection_limit, has_own_signal, own_evidence, CandidatePeak};
-use residual::residual_run;
+use algorithm::{own_evidence, CandidatePeak};
 use signal::LibraryIons;
 
-/// Candidates in, mask out.
-///
-/// The description below comes from `src/signal_deconvolution/DOCS.md`. It gives the problem, the model and the
-/// decision.
+/// The description below comes from `src/signal_deconvolution/DOCS.md`. It gives the problem and the model.
 #[doc = include_str!("DOCS.md")]
 #[pyclass]
 pub struct SignalDeconvolution {
@@ -56,38 +50,13 @@ impl SignalDeconvolution {
         })
     }
 
-    /// Gives for each PSM whether its candidate has signal of its own next to the candidates of the better PSMs.
+    /// Gives for each PSM the share of its evidence that remains next to the candidates of the better PSMs, about 0 to 1.
     ///
     /// `precursor_idx[i]` and `rank[i]` identify the candidate of PSM `i` in `candidates`, and a lower `proba[i]` is
     /// better. `precursor_idx` and then `rank` break a tie, so the order of the PSMs has no effect.
     ///
     /// Raises `ValueError` if the arrays have different lengths, `proba` contains NaN, a PSM is repeated or not in
     /// `candidates`, or its precursor is not in `lib` or has no charge.
-    #[allow(clippy::too_many_arguments)]
-    fn has_own_signal<'py>(
-        &self,
-        py: Python<'py>,
-        dia_data: AnyDIAData<'_>,
-        lib: &SpecLibFlat,
-        candidates: &CandidateCollection,
-        precursor_idx: PyReadonlyArray1<'_, u64>,
-        rank: PyReadonlyArray1<'_, u64>,
-        proba: PyReadonlyArray1<'_, f64>,
-    ) -> PyResult<Bound<'py, PyArray1<bool>>> {
-        let order = best_first(
-            precursor_idx.as_slice()?,
-            rank.as_slice()?,
-            proba.as_slice()?,
-        )
-        .map_err(PyValueError::new_err)?;
-        let mask = with_dia_data!(dia_data, |data| self.mask(data, lib, candidates, &order))
-            .map_err(PyValueError::new_err)?;
-        Ok(mask.into_pyarray(py))
-    }
-
-    /// Gives for each PSM the share of its evidence that remains next to the candidates of the better PSMs, about 0 to 1.
-    ///
-    /// The arguments and errors are those of `has_own_signal`, which keeps a PSM if this share is above 1/2.
     #[allow(clippy::too_many_arguments)]
     fn own_evidence<'py>(
         &self,
@@ -114,42 +83,6 @@ impl SignalDeconvolution {
             in_order[row] = share;
         }
         Ok(in_order.into_pyarray(py))
-    }
-
-    /// Returns `dia_data` without the MS2 signal that the given candidates explain, see `residual_run`.
-    ///
-    /// `precursor_idx[i]` and `rank[i]` identify a candidate of `candidates`. `margin` scales the fitted intensity that
-    /// is taken away: 1 removes the fit, a larger value also removes what the error of the library can leave behind.
-    ///
-    /// Raises `ValueError` as `has_own_signal`.
-    #[allow(clippy::too_many_arguments)]
-    fn residual_run(
-        &self,
-        dia_data: &DIAData,
-        lib: &SpecLibFlat,
-        candidates: &CandidateCollection,
-        precursor_idx: PyReadonlyArray1<'_, u64>,
-        rank: PyReadonlyArray1<'_, u64>,
-        margin: f64,
-    ) -> PyResult<DIAData> {
-        let precursor_idx = precursor_idx.as_slice()?;
-        let order = best_first(
-            precursor_idx,
-            rank.as_slice()?,
-            &vec![0.0; precursor_idx.len()],
-        )
-        .map_err(PyValueError::new_err)?;
-        let peaks = self
-            .candidate_peaks(dia_data, lib, candidates, &order)
-            .map_err(PyValueError::new_err)?;
-        let limit = detection_limit(dia_data, &peaks, self.mass_tolerance);
-        Ok(residual_run(
-            dia_data,
-            &peaks,
-            self.mass_tolerance,
-            limit,
-            margin,
-        ))
     }
 }
 
@@ -184,23 +117,6 @@ fn best_first(precursor_idx: &[u64], rank: &[u64], proba: &[f64]) -> Result<Vec<
 }
 
 impl SignalDeconvolution {
-    /// The mask in the row order of the caller, for the PSMs `best_first`.
-    fn mask<T: DIADataTrait + Sync>(
-        &self,
-        dia_data: &T,
-        lib: &SpecLibFlat,
-        candidates: &CandidateCollection,
-        best_first: &[Psm],
-    ) -> Result<Vec<bool>, String> {
-        let peaks = self.candidate_peaks(dia_data, lib, candidates, best_first)?;
-        let mut mask = vec![true; best_first.len()];
-        let own_signal = has_own_signal(dia_data, &peaks, self.mass_tolerance);
-        for (&(row, _), own_signal) in best_first.iter().zip(own_signal) {
-            mask[row] = own_signal;
-        }
-        Ok(mask)
-    }
-
     /// The candidates of the PSMs `best_first`, in this order.
     fn candidate_peaks<T: DIADataTrait + Sync>(
         &self,

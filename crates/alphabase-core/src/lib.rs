@@ -6,7 +6,8 @@
 //! - The module paths follow the alphabase package: `alphabase/io/hdf.py` is in `io::hdf`,
 //!   `alphabase/peptide/fragment.py` is in `peptide::fragment`.
 //! - Each function copies one alphabase function. Its doc comment names that function and the
-//!   alphabase version it was compared with.
+//!   alphabase version it was compared with. Only `spectral_library::empirical_decoy` is not in
+//!   alphabase.
 //! - Chemistry data, for example amino acid and modification masses, is not stored here. The
 //!   caller gives the values that alphabase loaded.
 //! - Code that exists only to get results identical to numpy or numba goes in a `compat` module.

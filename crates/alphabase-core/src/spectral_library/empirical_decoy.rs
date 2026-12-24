@@ -148,7 +148,8 @@ impl EmpiricalDecoys {
     }
 }
 
-/// Four numbers in [0, 1) that depend on `sequence` only: a polynomial hash, mixed by splitmix64.
+/// Four numbers in [0, 1) that depend on `sequence` only: a polynomial hash, mixed by splitmix64. The first two
+/// are those of `draw_uniforms` in the alphabase PR #468 (near-mass decoys) with the seed 0.
 fn uniform_draws(sequence: &[u8]) -> [f64; 4] {
     const HASH_BASE: u64 = 0x0000_0100_0000_01B3;
     let (mut hash, mut power) = (0u64, 1u64);

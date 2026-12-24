@@ -83,7 +83,8 @@ pub(super) fn add_rt_log_prior(
 /// The log density of a Student-t prior with `scale` and `df` at `deviation`, shifted to zero at a deviation of zero.
 pub(super) fn student_t_log_prior(deviation: f32, scale: f32, df: f32) -> f32 {
     let deviation = deviation / scale;
-    -0.5 * (df + 1.0) * (1.0 + deviation * deviation / df).ln()
+    // `1 + x` rounds to 1 for the large `df` of nearly normal deviations, and `ln_1p` does not
+    -0.5 * (df + 1.0) * (deviation * deviation / df).ln_1p()
 }
 
 /// The selection score of every cycle in its best mobility window, and the window of each cycle.

@@ -2,7 +2,8 @@
 
 In a DIA spectrum, one fragment peak can come from several co-eluting peptides. The split divides such a peak between
 the peptides that can explain it. The input is the best candidate of each
-precursor with a first decoy probability. The output is a set of classifier features on the part of each peptide.
+precursor with a first decoy probability. The output is a set of classifier features on the part of each peptide, and
+the pairs of near-identical peptides ("twins").
 
 # Model
 
@@ -37,6 +38,17 @@ the cosine, the improvement of the fit, the remaining misfit, and the number of 
 
 The number of claimed ions and the similarity to a competitor are not features. They describe how crowded the library is
 around a peptide, which differs between targets and decoys.
+
+# Twins
+
+Two peptides with different sequences are twins if their apexes are less than 3 s apart and the ions they share hold
+at least half of the library intensity of both. Only the ions that they do not share can tell them apart. The own
+evidence `e` of a twin compares these ions with the prediction from all its ions, after the signal of the other
+competitors is taken away: 1 if they are as strong as predicted, 0 if there is no such ion, -1 if they are absent.
+
+- Both stay if both have `e ≥ 0.8`.
+- Otherwise the one with the higher `e` stays if the difference is at least 0.8.
+- Otherwise neither stays, since the signal does not tell which of them is there.
 
 # Contract
 

@@ -1,8 +1,8 @@
-//! These tests cover how shared signal is divided.
+//! These tests cover how shared signal is divided, and which twins and forms stay.
 
 use super::algorithm::CandidatePeak;
 use super::signal::LibraryIons;
-use super::split::{Split, FEATURE_NAMES};
+use super::split::{resolve, Split, FEATURE_NAMES};
 use crate::dia_data::DIAData;
 use crate::traits::MobilityFilter;
 
@@ -139,4 +139,45 @@ fn test_no_signal_gives_finite_features() {
     let peaks = vec![peptide(501.0, 10, &[OWN_A])];
     let split = Split::new(&run(0.0, 1.0, 1.0), peaks, &[true], FWHM_RT, TOLERANCE);
     assert_eq!(split.features(0), [0.0; FEATURE_NAMES.len()]);
+}
+
+/// Whether B, the best PSM, and A stay. All ions have the intensity 100, but the own ions of B `own_b`.
+fn stays(own_b: f32, sequence: [u64; 2], form: [u64; 2], apex_b: usize) -> Vec<bool> {
+    let split = split(&run(100.0, own_b, 100.0), 501.5, apex_b, [true, true]);
+    let twins = split.twins();
+    resolve(&twins, &split.into_apex(), &[1, 0], &sequence, &form)
+}
+
+#[test]
+fn test_twins_stay_by_their_own_evidence() {
+    // B without its own ions goes, although it has the better score
+    assert_eq!(stays(0.0, [0, 1], [0, 1], 10), [false, true]);
+    // both stay if both have their own ions
+    assert_eq!(stays(100.0, [0, 1], [0, 1], 10), [true, true]);
+    // another time or the same sequence: no twins
+    assert_eq!(stays(0.0, [0, 1], [0, 1], 14), [true, true]);
+    assert_eq!(stays(0.0, [0, 0], [0, 1], 10), [true, true]);
+}
+
+#[test]
+fn test_neither_twin_stays_if_the_signal_does_not_tell() {
+    // given: two peptides whose own ions are both absent
+    let split = split(&run(0.0, 0.0, 100.0), 501.5, 10, [true, true]);
+
+    // when / then
+    let twins = split.twins();
+    let apex = split.into_apex();
+    assert_eq!(
+        resolve(&twins, &apex, &[0, 1], &[0, 1], &[0, 1]),
+        [false, false]
+    );
+    // and a PSM whose twin is not among the PSMs stays
+    assert_eq!(resolve(&twins, &apex, &[1], &[1], &[1]), [true]);
+}
+
+#[test]
+fn test_the_best_of_one_form_stays_at_the_same_time() {
+    // the same form 0 and 14 - 10 = 4 s apart
+    assert_eq!(stays(100.0, [0, 0], [0, 0], 10), [true, false]);
+    assert_eq!(stays(100.0, [0, 0], [0, 0], 14), [true, true]);
 }

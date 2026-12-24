@@ -28,7 +28,7 @@ use crate::traits::{DIADataTrait, DEFAULT_MOBILITY_TOLERANCE};
 use crate::SpecLibFlat;
 use algorithm::{own_evidence, CandidatePeak};
 use signal::LibraryIons;
-use split::Split;
+use split::{Split, Twins};
 
 /// The description below comes from `src/signal_deconvolution/DOCS.md`. It gives the problem and the model.
 #[doc = include_str!("DOCS.md")]
@@ -138,6 +138,8 @@ impl SignalDeconvolution {
 #[pyclass]
 pub struct SignalSplit {
     features: Array2<f32>,
+    apex: Vec<f32>,
+    twins: Vec<Twins>,
 }
 
 #[pymethods]
@@ -153,6 +155,31 @@ impl SignalSplit {
     /// The classifier features, one row per PSM.
     fn features<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
         self.features.clone().into_pyarray(py)
+    }
+
+    /// Whether each of the PSMs `rows` stays. `rows` holds rows of `features`, the best PSM first.
+    ///
+    /// Of two PSMs with different `sequence` that share most of their ions, both stay only if both have signal on their
+    /// other ions. Of the PSMs with the same `form` (sequence, charge and modifications without the sites) at the same
+    /// time, the best one stays.
+    fn resolve<'py>(
+        &self,
+        py: Python<'py>,
+        rows: PyReadonlyArray1<'_, u64>,
+        sequence: PyReadonlyArray1<'_, u64>,
+        form: PyReadonlyArray1<'_, u64>,
+    ) -> PyResult<Bound<'py, PyArray1<bool>>> {
+        let rows: Vec<usize> = rows.as_slice()?.iter().map(|&row| row as usize).collect();
+        let (sequence, form) = (sequence.as_slice()?, form.as_slice()?);
+        if sequence.len() != rows.len() || form.len() != rows.len() {
+            return Err(PyValueError::new_err(
+                "rows, sequence and form must have the same length",
+            ));
+        }
+        if rows.iter().any(|&row| row >= self.apex.len()) {
+            return Err(PyValueError::new_err("a row is not a row of `features`"));
+        }
+        Ok(split::resolve(&self.twins, &self.apex, &rows, sequence, form).into_pyarray(py))
     }
 }
 
@@ -222,6 +249,8 @@ impl SignalDeconvolution {
                     _ => rows[c][k - 1],
                 },
             ),
+            twins: split.twins(),
+            apex: split.into_apex(),
         })
     }
 

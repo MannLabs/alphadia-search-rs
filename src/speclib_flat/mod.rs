@@ -328,16 +328,10 @@ pub fn decoy_sequences<'py>(
     let decoy_type = DecoyType::parse(decoy_type).map_err(PyValueError::new_err)?;
     require_c_contiguous(&*sequence, "sequence")?;
     let [num_targets, sequence_width] = [sequence.shape()[0], sequence.shape()[1]];
-    let naa = naa.as_slice()?;
-    if naa.len() != num_targets || naa.iter().any(|&n| n as usize > sequence_width) {
-        return Err(PyValueError::new_err(
-            "nAA must hold the number of amino acids of each row of sequence",
-        ));
-    }
     let targets = Targets {
         sequences: sequence.as_slice()?,
         sequence_width,
-        naa,
+        naa: naa.as_slice()?,
         charge: &[],
         modification: &[],
     };

@@ -6,9 +6,10 @@ use super::Targets;
 use crate::peptide::mass_calc::{MassConstants, ModificationPatterns};
 use crate::peptide::precursor::precursor_mz;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// A decoy scheme, with the names of the alphabase decoy registry.
+/// A decoy scheme. All but `Empirical` are in the decoy registry of alphabase, with the same names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecoyType {
     /// `PseudoReverseDecoyGenerator`: the sequence without its last amino acid is reversed.
@@ -24,7 +25,7 @@ pub enum DecoyType {
 }
 
 impl DecoyType {
-    /// Returns the decoy scheme with the name that alphabase registers, or `Err` for an unknown name.
+    /// Returns the decoy scheme with this name, or `Err` for an unknown name.
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.to_lowercase().as_str() {
             "pseudo_reverse" => Ok(Self::PseudoReverse),
@@ -36,9 +37,21 @@ impl DecoyType {
         }
     }
 
-    /// Whether a decoy that is a target up to I and L is removed. alphabase compares the sequences as they are.
-    fn equates_isoleucine_and_leucine(self) -> bool {
-        self == Self::Empirical
+    /// The sequence that is compared to find the decoys that are a target. For empirical decoys, I and L are the
+    /// same. alphabase compares the sequences as they are.
+    fn comparable(self, sequence: &[u8]) -> Cow<'_, [u8]> {
+        if self != Self::Empirical {
+            return Cow::Borrowed(sequence);
+        }
+        let equate = |&aa: &u8| if aa == b'I' { b'L' } else { aa };
+        sequence.iter().map(equate).collect()
+    }
+
+    /// The `comparable` sequences of the targets.
+    fn target_sequences<'a>(self, targets: &'a Targets) -> HashSet<Cow<'a, [u8]>> {
+        (0..targets.len())
+            .map(|i| self.comparable(targets.sequence(i)))
+            .collect()
     }
 }
 
@@ -99,44 +112,14 @@ impl DecoyGenerator {
     }
 }
 
-/// The sequences of the targets, to remove the decoys that are a target.
-struct TargetSequences {
-    sequences: HashSet<Vec<u8>>,
-    decoy_type: DecoyType,
-}
-
-impl TargetSequences {
-    fn new(targets: &Targets, decoy_type: DecoyType) -> Self {
-        let sequences = (0..targets.len())
-            .map(|i| Self::comparable(targets.sequence(i), decoy_type))
-            .collect();
-        Self {
-            sequences,
-            decoy_type,
-        }
-    }
-
-    fn contains(&self, decoy: &[u8]) -> bool {
-        self.sequences
-            .contains(&Self::comparable(decoy, self.decoy_type))
-    }
-
-    fn comparable(sequence: &[u8], decoy_type: DecoyType) -> Vec<u8> {
-        if decoy_type.equates_isoleucine_and_leucine() {
-            isoleucine_as_leucine(sequence)
-        } else {
-            sequence.to_vec()
-        }
-    }
-}
-
 /// The decoy sequence of each target, in rows as `Targets::sequences`, and whether the decoy is kept, see
-/// `decoy_precursors`.
+/// `decoy_precursors`. The charge and the modifications of the targets are not used.
 pub fn decoy_sequences(
     targets: &Targets,
     decoy_type: DecoyType,
 ) -> Result<(Vec<u8>, Vec<bool>), String> {
-    let target_sequences = TargetSequences::new(targets, decoy_type);
+    targets.validate_sequences()?;
+    let target_sequences = decoy_type.target_sequences(targets);
     let generator = DecoyGenerator::new(targets, decoy_type);
     let mut sequences = vec![0u8; targets.sequences.len()];
     let keep = sequences
@@ -145,15 +128,10 @@ pub fn decoy_sequences(
         .map(|(i, row)| {
             let decoy = generator.decoy(targets.sequence(i))?;
             row[..decoy.len()].copy_from_slice(&decoy);
-            Ok(!target_sequences.contains(&decoy))
+            Ok(!target_sequences.contains(&decoy_type.comparable(&decoy)))
         })
         .collect::<Result<_, String>>()?;
     Ok((sequences, keep))
-}
-
-fn isoleucine_as_leucine(sequence: &[u8]) -> Vec<u8> {
-    let equate = |&aa: &u8| if aa == b'I' { b'L' } else { aa };
-    sequence.iter().map(equate).collect()
 }
 
 /// The shortest sequence that `DecoyGenerator::decoy` takes.
@@ -212,7 +190,7 @@ pub fn decoy_precursors(
 ) -> Result<(Vec<bool>, Vec<f64>), String> {
     patterns.validate()?;
     targets.validate(patterns)?;
-    let target_sequences = TargetSequences::new(targets, decoy_type);
+    let target_sequences = decoy_type.target_sequences(targets);
     let generator = DecoyGenerator::new(targets, decoy_type);
     let decoys: Vec<(bool, f64)> = (0..targets.len())
         .into_par_iter()
@@ -225,7 +203,10 @@ pub fn decoy_precursors(
                 targets.modification[i] as usize,
                 constants,
             )?;
-            Ok((!target_sequences.contains(&decoy), mz))
+            Ok((
+                !target_sequences.contains(&decoy_type.comparable(&decoy)),
+                mz,
+            ))
         })
         .collect::<Result<_, String>>()?;
     Ok(decoys.into_iter().unzip())

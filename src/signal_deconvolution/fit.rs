@@ -27,7 +27,7 @@ impl NoiseModel {
 
     /// The inverse variance at the larger of both intensities. The cost of a row is thus at most `1 / LIBRARY_ERROR^2`,
     /// for foreign signal on an ion as well as for a predicted ion that is absent.
-    fn weight(&self, observed: f64, fitted: f64) -> f64 {
+    pub fn weight(&self, observed: f64, fitted: f64) -> f64 {
         let (limit, x) = (self.detection_limit, observed.max(fitted));
         1.0 / (limit * limit + limit * x + LIBRARY_ERROR * LIBRARY_ERROR * x * x)
     }
@@ -70,6 +70,13 @@ impl MixedSpectrum {
             return 1.0;
         }
         self.evidence(true, noise) / alone
+    }
+
+    /// The abundance of the candidate in the fit with all competitors.
+    pub fn abundance(&self, noise: &NoiseModel) -> f64 {
+        let mut abundance = self.median_abundances();
+        self.fit(&vec![true; self.num_columns], noise, &mut abundance);
+        abundance[0]
     }
 
     /// The evidence for the candidate: how much it improves the fit, in units of the noise variance (twice the log

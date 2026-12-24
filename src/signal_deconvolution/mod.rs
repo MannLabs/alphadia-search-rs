@@ -1,27 +1,34 @@
-//! Signal deconvolution. Finds how much of the evidence for a candidate is its own, when the signal of the better
-//! candidates around it is accounted for.
+//! Signal deconvolution. Divides fragment signal between the candidates that can explain it, and finds how much of the
+//! evidence for a candidate is its own.
 
 mod algorithm;
 mod fit;
 mod signal;
+mod split;
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::any_dia_data::{with_dia_data, AnyDIAData};
 use crate::candidate::{Candidate, CandidateCollection};
+use crate::isolation::{IsolatedPrecursor, OWN_WINDOW};
+use crate::isotope::{isotope_eligible_fragments, isotope_mz, MONOISOTOPIC, MPLUS1};
 use crate::kernel::FWHM_PER_SIGMA;
 use crate::speclib_flat::ShortIons;
 use crate::traits::{DIADataTrait, DEFAULT_MOBILITY_TOLERANCE};
 use crate::SpecLibFlat;
 use algorithm::{own_evidence, CandidatePeak};
 use signal::LibraryIons;
+use split::Split;
 
 /// The description below comes from `src/signal_deconvolution/DOCS.md`. It gives the problem and the model.
 #[doc = include_str!("DOCS.md")]
@@ -84,6 +91,69 @@ impl SignalDeconvolution {
         }
         Ok(in_order.into_pyarray(py))
     }
+
+    /// Divides the signal of shared ions between the PSMs that can explain it, see `SignalSplit`.
+    ///
+    /// The arrays have one row per PSM, at most one PSM per precursor. `proba[i]` is the decoy probability of PSM `i`.
+    /// Only the PSMs with `is_plausible[i]` claim signal of others.
+    ///
+    /// Raises `ValueError` as `own_evidence`.
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &self,
+        dia_data: AnyDIAData<'_>,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        precursor_idx: PyReadonlyArray1<'_, u64>,
+        rank: PyReadonlyArray1<'_, u64>,
+        proba: PyReadonlyArray1<'_, f64>,
+        is_plausible: PyReadonlyArray1<'_, bool>,
+    ) -> PyResult<SignalSplit> {
+        let (proba, is_plausible) = (proba.as_slice()?, is_plausible.as_slice()?);
+        if is_plausible.len() != proba.len() {
+            return Err(PyValueError::new_err(
+                "is_plausible and proba must have the same length",
+            ));
+        }
+        // in the row order of the caller
+        let mut psms = best_first(precursor_idx.as_slice()?, rank.as_slice()?, proba)
+            .map_err(PyValueError::new_err)?;
+        psms.sort_unstable();
+        with_dia_data!(dia_data, |data| self.signal_split(
+            data,
+            lib,
+            candidates,
+            &psms,
+            proba,
+            is_plausible
+        ))
+        .map_err(PyValueError::new_err)
+    }
+}
+
+/// The signal of the PSMs of a run, with the signal of shared ions divided between them.
+///
+/// The description below comes from `src/signal_deconvolution/SPLIT.md`.
+#[doc = include_str!("SPLIT.md")]
+#[pyclass]
+pub struct SignalSplit {
+    features: Array2<f32>,
+}
+
+#[pymethods]
+impl SignalSplit {
+    /// The names of the columns of `features`.
+    #[staticmethod]
+    fn feature_names() -> Vec<&'static str> {
+        let mut names = vec!["split_logit"];
+        names.extend(split::FEATURE_NAMES);
+        names
+    }
+
+    /// The classifier features, one row per PSM.
+    fn features<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
+        self.features.clone().into_pyarray(py)
+    }
 }
 
 /// A PSM: its row in the arrays of the caller and the (precursor index, rank) of its candidate.
@@ -117,6 +187,79 @@ fn best_first(precursor_idx: &[u64], rank: &[u64], proba: &[f64]) -> Result<Vec<
 }
 
 impl SignalDeconvolution {
+    fn signal_split<T: DIADataTrait + Sync>(
+        &self,
+        dia_data: &T,
+        lib: &SpecLibFlat,
+        candidates: &CandidateCollection,
+        psms: &[Psm],
+        proba: &[f64],
+        is_plausible: &[bool],
+    ) -> Result<SignalSplit, String> {
+        let mut peaks = self.candidate_peaks(dia_data, lib, candidates, psms)?;
+        peaks
+            .par_iter_mut()
+            .zip(psms)
+            .for_each(|(peak, (_, (idx, _)))| self.add_mplus1_ions(dia_data, lib, *idx, peak));
+        let split = Split::new(
+            dia_data,
+            peaks,
+            is_plausible,
+            self.fwhm_rt,
+            self.mass_tolerance,
+        );
+        // finite also where the probability is 0 or 1 in f64
+        let logit = |p: f64| (p.max(1e-300) / (1.0 - p).max(1e-16)).ln() as f32;
+        let rows: Vec<_> = (0..psms.len())
+            .into_par_iter()
+            .map(|c| split.features(c))
+            .collect();
+        Ok(SignalSplit {
+            features: Array2::from_shape_fn(
+                (rows.len(), 1 + split::FEATURE_NAMES.len()),
+                |(c, k)| match k {
+                    0 => logit(proba[c]),
+                    _ => rows[c][k - 1],
+                },
+            ),
+        })
+    }
+
+    /// Adds the M+1 peak of each eligible fragment to the ions of `peak`. The intensity of an ion becomes the signal
+    /// that the quadrupole window of the precursor lets through, see `crate::isolation`.
+    fn add_mplus1_ions<T: DIADataTrait>(
+        &self,
+        dia_data: &T,
+        lib: &SpecLibFlat,
+        precursor_idx: usize,
+        peak: &mut CandidatePeak,
+    ) {
+        let precursor = lib
+            .get_precursor_by_idx_filtered(precursor_idx, ShortIons::Keep, usize::MAX)
+            .expect("the candidate has a precursor");
+        let Some(isolated) =
+            IsolatedPrecursor::new(dia_data, precursor.mz, peak.precursor_charge, peak.mobility)
+        else {
+            return;
+        };
+        let group = lib.elution_group_members(precursor_idx);
+        let eligible = isotope_eligible_fragments(&precursor, group, self.mass_tolerance);
+        let mut ions: Vec<(f32, f32)> = Vec::with_capacity(2 * eligible.len());
+        for (f, &eligible) in eligible.iter().enumerate() {
+            let (mz, charge) = (precursor.fragment_mz[f], precursor.fragment_charge[f]);
+            for isotope in [MONOISOTOPIC, MPLUS1] {
+                let expected = isolated.expected(OWN_WINDOW, mz, charge, isotope) as f32;
+                if isotope == MONOISOTOPIC || (eligible && expected > 0.0) {
+                    let intensity = precursor.fragment_intensity[f] * expected;
+                    ions.push((isotope_mz(mz, charge, isotope), intensity));
+                }
+            }
+        }
+        ions.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mz, intensity) = ions.into_iter().unzip();
+        peak.ions = LibraryIons { mz, intensity };
+    }
+
     /// The candidates of the PSMs `best_first`, in this order.
     fn candidate_peaks<T: DIADataTrait + Sync>(
         &self,
@@ -172,6 +315,7 @@ impl SignalDeconvolution {
                 .ok_or_else(|| format!("precursor {idx} has no charge"))?,
             mobility: precursor.mobility_filter(DEFAULT_MOBILITY_TOLERANCE),
             first_cycle: candidate.cycle_start,
+            apex_cycle: candidate.cycle_center,
             elution: elution.iter().map(|weight| weight / total).collect(),
             ions: LibraryIons {
                 mz: precursor.fragment_mz,

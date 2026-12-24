@@ -76,6 +76,15 @@ impl<T: DIADataTrait> PeakWindow<'_, T> {
         sum
     }
 
+    /// The observed intensity of each of `ions`, weighted by the elution of the candidate.
+    pub fn intensities(&self, ions: &LibraryIons) -> Vec<f64> {
+        let mz_index = self.dia_data.mz_index();
+        ions.mz
+            .iter()
+            .map(|&mz| self.intensity(mz_index.tolerance_range(mz, self.mass_tolerance)))
+            .collect()
+    }
+
     /// Intensities of the raw peaks at `ions`.
     pub fn raw_intensities(&self, ions: &LibraryIons) -> Vec<f32> {
         let mut intensities = Vec::new();

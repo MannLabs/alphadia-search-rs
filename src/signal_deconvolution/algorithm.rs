@@ -23,6 +23,7 @@ pub struct CandidatePeak {
     pub precursor_mz: f32,
     pub precursor_charge: u8,
     pub mobility: MobilityFilter,
+    pub apex_cycle: usize,
     /// Weight of each cycle of the peak, from the first cycle on
     pub first_cycle: usize,
     pub elution: Vec<f64>,
@@ -34,7 +35,7 @@ impl CandidatePeak {
         self.first_cycle + self.elution.len()
     }
 
-    fn window<'a, T: DIADataTrait>(
+    pub fn window<'a, T: DIADataTrait>(
         &'a self,
         dia_data: &'a T,
         mass_tolerance: f32,
@@ -60,7 +61,7 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
     mass_tolerance: f32,
 ) -> Vec<f64> {
     let noise = NoiseModel::new(detection_limit(dia_data, peaks, mass_tolerance));
-    let index = CompetitorIndex::new(dia_data, peaks);
+    let index = CompetitorIndex::new(dia_data, peaks, LAST_ISOTOPE);
     (0..peaks.len())
         .into_par_iter()
         .map(|c| {
@@ -102,19 +103,23 @@ pub fn detection_limit<T: DIADataTrait + Sync>(
 }
 
 /// Finds the candidates whose fragments are in the same spectra.
-struct CompetitorIndex {
+pub struct CompetitorIndex {
     /// The candidates of each quadrupole observation as (first cycle, candidate), sorted. A candidate is in each
-    /// observation that isolates one of its first isotopes.
+    /// observation that isolates one of its isotopes up to the last one of the index.
     members: HashMap<usize, Vec<(usize, usize)>>,
     /// Largest number of cycles of a peak
     longest_peak: usize,
 }
 
 impl CompetitorIndex {
-    fn new<T: DIADataTrait>(dia_data: &T, peaks: &[CandidatePeak]) -> Self {
+    pub fn new<T: DIADataTrait>(
+        dia_data: &T,
+        peaks: &[CandidatePeak],
+        last_isotope: IsotopeOffset,
+    ) -> Self {
         let mut members: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         for (c, peak) in peaks.iter().enumerate() {
-            let mut observations: Vec<usize> = (0..=LAST_ISOTOPE)
+            let mut observations: Vec<usize> = (0..=last_isotope)
                 .map(|isotope| isotope_mz(peak.precursor_mz, peak.precursor_charge, isotope))
                 .flat_map(|mz| dia_data.select_observations(mz, peak.mobility))
                 .map(|(observation, _)| observation)
@@ -133,8 +138,8 @@ impl CompetitorIndex {
         }
     }
 
-    /// The candidates before `c` that can explain its signal: their fragments are in an observation that `c` is read
-    /// from, the peaks overlap in time, and an ion of each can pick up the same raw peak.
+    /// The candidates before `c` that can explain its signal: they overlap with it, and an ion of each can pick up the
+    /// same raw peak.
     fn better_competitors<T: DIADataTrait>(
         &self,
         dia_data: &T,
@@ -142,8 +147,23 @@ impl CompetitorIndex {
         c: usize,
         mass_tolerance: f32,
     ) -> Vec<usize> {
+        let mut competitors = self.overlapping(dia_data, peaks, c);
+        competitors.retain(|&other| {
+            other < c && share_an_ion(&peaks[c].ions.mz, &peaks[other].ions.mz, mass_tolerance)
+        });
+        competitors
+    }
+
+    /// The other candidates whose fragments are in an observation that `c` is read from and whose peaks overlap with
+    /// its peak in time, in ascending order.
+    pub fn overlapping<T: DIADataTrait>(
+        &self,
+        dia_data: &T,
+        peaks: &[CandidatePeak],
+        c: usize,
+    ) -> Vec<usize> {
         let peak = &peaks[c];
-        let mut competitors = Vec::new();
+        let mut others = Vec::new();
         for (observation, _) in dia_data.select_observations(peak.precursor_mz, peak.mobility) {
             let Some(candidates) = self.members.get(&observation) else {
                 continue;
@@ -151,16 +171,14 @@ impl CompetitorIndex {
             let start = candidates
                 .partition_point(|&(first, _)| first + self.longest_peak <= peak.first_cycle);
             let stop = candidates.partition_point(|&(first, _)| first < peak.cycle_stop());
-            let overlapping = candidates[start..stop].iter().map(|&(_, other)| other);
-            competitors.extend(overlapping.filter(|&other| {
-                other < c
-                    && peaks[other].cycle_stop() > peak.first_cycle
-                    && share_an_ion(&peak.ions.mz, &peaks[other].ions.mz, mass_tolerance)
-            }));
+            let in_time = candidates[start..stop].iter().map(|&(_, other)| other);
+            others.extend(
+                in_time.filter(|&other| other != c && peaks[other].cycle_stop() > peak.first_cycle),
+            );
         }
-        competitors.sort_unstable();
-        competitors.dedup();
-        competitors
+        others.sort_unstable();
+        others.dedup();
+        others
     }
 }
 

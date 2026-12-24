@@ -69,6 +69,7 @@ fn candidate(precursor_mz: f32, first_cycle: usize, ions: &[f32]) -> CandidatePe
         precursor_mz,
         precursor_charge: 2,
         mobility: MobilityFilter::Any,
+        apex_cycle: first_cycle + PEAK_CYCLES / 2,
         first_cycle,
         elution: vec![1.0 / PEAK_CYCLES as f64; PEAK_CYCLES],
         ions: LibraryIons {

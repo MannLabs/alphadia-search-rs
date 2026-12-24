@@ -27,7 +27,6 @@ const MAX_REMAINING_RESIDUAL: f64 = 0.95;
 
 /// An identification of the calibration
 pub struct Identification<'a> {
-    /// Sequence, padded with zeros
     pub sequence: &'a [u8],
     /// Calibrated RT
     pub rt: f64,
@@ -37,8 +36,6 @@ pub struct Identification<'a> {
 
 /// The features of `sequence` that are 1. An amino acid that occurs several times is given several times.
 fn features(sequence: &[u8]) -> impl Iterator<Item = usize> + Clone + '_ {
-    let length = sequence.iter().position(|&letter| letter == 0);
-    let sequence = &sequence[..length.unwrap_or(sequence.len())];
     let letters = sequence.iter().enumerate();
     letters
         .filter(|(_, letter)| letter.is_ascii_uppercase())
@@ -110,7 +107,20 @@ impl Gain {
     /// `corrections` are the out-of-fold corrections of the identifications.
     fn fit(identifications: &[&Identification], corrections: &[f64]) -> Self {
         let mut order: Vec<usize> = (0..identifications.len()).collect();
-        order.sort_by(|&a, &b| identifications[a].rt.total_cmp(&identifications[b].rt));
+        // the residual and the correction decide between identifications with the same RT, not their order
+        let key = |i: usize| {
+            (
+                identifications[i].rt,
+                identifications[i].residual,
+                corrections[i],
+            )
+        };
+        order.sort_by(|&a, &b| {
+            let (a, b) = (key(a), key(b));
+            a.0.total_cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+        });
         let bins = order.chunks(order.len().div_ceil(NUM_GAIN_BINS));
         let (rt, gain) = bins
             .map(|bin| {
@@ -175,7 +185,7 @@ impl Adaptation {
             .collect();
         let remaining = identifications.iter().zip(&shifts);
         let remaining = median_abs(remaining.map(|(i, shift)| i.residual - shift))?;
-        if remaining > MAX_REMAINING_RESIDUAL * median_residual {
+        if remaining >= MAX_REMAINING_RESIDUAL * median_residual {
             return None;
         }
         let adapted = identifications.iter().zip(&shifts);
@@ -190,11 +200,10 @@ impl Adaptation {
     }
 }
 
-/// The same peptide is always in the same fold, whatever the padding of its sequence.
+/// The same peptide is always in the same fold.
 fn fold_of(sequence: &[u8]) -> usize {
     let mut hasher = FxHasher::default();
-    let letters = sequence.iter().take_while(|&&letter| letter != 0);
-    letters.for_each(|&letter| hasher.write_u8(letter));
+    sequence.iter().for_each(|&letter| hasher.write_u8(letter));
     (hasher.finish() >> 32) as usize % NUM_FOLDS
 }
 

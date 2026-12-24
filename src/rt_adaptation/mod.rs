@@ -69,30 +69,6 @@ impl RtAdaptation {
     fn out_of_fold_rt<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f32>> {
         self.out_of_fold_rt.clone().into_pyarray(py)
     }
-
-    /// The adapted RT of peptides with the calibrated RT `rt`. `sequences` as in `fit`.
-    ///
-    /// Raises `ValueError` if the lengths differ.
-    fn predict<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: PyReadonlyArray2<'_, u8>,
-        rt: PyReadonlyArray1<'_, f32>,
-    ) -> PyResult<Bound<'py, PyArray1<f32>>> {
-        let sequences = Sequences::read(&sequences)?;
-        let rt = rt.as_slice()?;
-        if rt.len() != sequences.len {
-            return Err(PyValueError::new_err(format!(
-                "sequences and rt must have the same length, got {} and {}",
-                sequences.len,
-                rt.len()
-            )));
-        }
-        let rows: Vec<u32> = (0..rt.len() as u32).collect();
-        Ok(py
-            .detach(|| self.adapt_rows(&sequences, &rows, rt))
-            .into_pyarray(py))
-    }
 }
 
 impl RtAdaptation {
@@ -108,7 +84,7 @@ impl RtAdaptation {
     }
 }
 
-/// `len` sequences of equal width, padded with zeros
+/// `len` sequences, stored in rows of equal width that are padded with zeros
 pub struct Sequences<'a> {
     letters: &'a [u8],
     width: usize,
@@ -125,7 +101,10 @@ impl<'a> Sequences<'a> {
         })
     }
 
+    /// The sequence without its padding
     fn get(&self, row: usize) -> &'a [u8] {
-        &self.letters[row * self.width..(row + 1) * self.width]
+        let letters = &self.letters[row * self.width..(row + 1) * self.width];
+        let length = letters.iter().position(|&letter| letter == 0);
+        &letters[..length.unwrap_or(self.width)]
     }
 }

@@ -27,7 +27,8 @@ The adapted RT is `t + gain(t) · c(s)`.
 # Contract
 
 - There is no adaptation from fewer than 300 identifications, or if the out-of-fold corrections reduce the median
-  absolute residual by less than 5 %, for example for a library with measured RTs.
+  absolute residual by less than 5 %.
+- The caller must not adapt a library with measured RTs. The 5 % do not always prevent it.
 - `out_of_fold_rt` gives the adapted RT of the identifications from the out-of-fold corrections. The RT tolerance must
   come from these values, since the fit makes the residuals of its own identifications too small.
 - Targets and decoys get the same correction for the same sequence.

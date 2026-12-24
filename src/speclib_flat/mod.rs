@@ -3,8 +3,8 @@
 //! A library is built once from [`LibraryColumns`], which hold the library values. The columns do not
 //! change after that. A [`SpecLibFlat`] is a view of these columns that selects precursors. A view also
 //! holds the values that change for each raw file and calibration: the library RT scaled to the run,
-//! and the search RT and m/z. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new view. All views share
-//! the library columns and do not copy them.
+//! and the search RT and m/z. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new
+//! view. All views share the library columns and do not copy them.
 
 use crate::calibration::CalibrationEstimator;
 use crate::isotope::MONOISOTOPIC;
@@ -84,7 +84,7 @@ struct FragmentMz {
 
 /// A view of a flat spectral library: a selection of precursors and their search values.
 ///
-/// A view does not change. `for_run`, `subset` and `calibrated` return a new view.
+/// A view does not change. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new view.
 #[pyclass(frozen, skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct SpecLibFlat {
@@ -96,6 +96,7 @@ pub struct SpecLibFlat {
     rows: Vec<u32>,
 
     /// Library RT of the precursors in `rows`. For a view made by `for_run`, the RT is scaled to the run.
+    /// For a view made by `with_adapted_rt`, it is the calibrated RT adapted to the sequence.
     /// A calibration model learns `rt_observed` as a function of this value.
     precursor_rt_library: Vec<f32>,
 

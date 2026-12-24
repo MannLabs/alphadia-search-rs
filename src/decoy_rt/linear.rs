@@ -3,7 +3,7 @@
 //! Features: the number of each amino acid, of oxidations and of N-terminal acetylations, the amino acids at the
 //! first and the last three positions, and a constant.
 
-use super::algorithm::{Peptide, AMINO_ACIDS, NO_RESIDUE, RESIDUE_CODES};
+use super::peptide::{Peptide, AMINO_ACIDS, NO_RESIDUE, RESIDUE_CODES};
 use crate::numeric::linear_algebra::solve_positive_definite;
 use rayon::prelude::*;
 

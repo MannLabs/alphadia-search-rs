@@ -17,13 +17,14 @@
 mod algorithm;
 mod linear;
 mod network;
+mod peptide;
 #[cfg(test)]
 mod tests;
 
 use crate::utils::require_c_contiguous;
-use algorithm::Peptides;
 use network::NetworkParameters;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use peptide::Peptides;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

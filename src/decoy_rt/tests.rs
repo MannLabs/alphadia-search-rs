@@ -1,6 +1,7 @@
-use super::algorithm::*;
+use super::algorithm::{decoy_rt, SEED};
 use super::linear::LinearRt;
 use super::network::{Network, NetworkParameters};
+use super::peptide::{Peptide, Peptides, AMINO_ACIDS};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

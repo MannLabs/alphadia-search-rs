@@ -104,7 +104,7 @@ fn replacements(amino_acid: u8) -> Option<&'static Replacements> {
 /// The sites are the third and the third-to-last residue. A residue that cannot be replaced moves its site
 /// inwards. The second and the second-to-last residue are used only if there is no site between them. A
 /// single replacement is at the last site, where it shifts all y ions except the shortest two.
-pub fn composition_decoy(sequence: &[u8]) -> Vec<u8> {
+pub fn empirical_decoy(sequence: &[u8]) -> Vec<u8> {
     let n = sequence.len();
     let mut decoy = sequence.to_vec();
     let is_site = |&i: &usize| replacements(sequence[i]).is_some();

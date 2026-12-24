@@ -1,7 +1,7 @@
 //! Mirrors `alphabase.spectral_library.decoy`, compared with alphabase 1.11.0, and adds the scheme of
-//! `composition_decoy`.
+//! `empirical_decoy`.
 
-use super::composition_decoy::composition_decoy;
+use super::empirical_decoy::empirical_decoy;
 use super::Targets;
 use crate::peptide::mass_calc::{MassConstants, ModificationPatterns};
 use crate::peptide::precursor::precursor_mz;
@@ -19,8 +19,8 @@ pub enum DecoyType {
     DiannKeepProline,
     /// `DIANNInnerDecoyGenerator`
     DiannInner,
-    /// Inner amino acids are replaced by draws from an amino acid composition, see `composition_decoy`.
-    ProteomeInnerKeepKrhByLength,
+    /// Inner amino acids are replaced by draws from an amino acid composition, see `empirical_decoy`.
+    Empirical,
 }
 
 impl DecoyType {
@@ -31,7 +31,7 @@ impl DecoyType {
             "diann" => Ok(Self::Diann),
             "diann_keep_proline" => Ok(Self::DiannKeepProline),
             "diann_inner" => Ok(Self::DiannInner),
-            "proteome_inner_keep_krh_by_length" => Ok(Self::ProteomeInnerKeepKrhByLength),
+            "empirical" => Ok(Self::Empirical),
             _ => Err(format!("Unknown decoy type '{name}'")),
         }
     }
@@ -67,14 +67,14 @@ impl DecoyType {
                     diann_mutate(sequence, &mut decoy, first, second)?;
                 }
             }
-            Self::ProteomeInnerKeepKrhByLength => return Ok(composition_decoy(sequence)),
+            Self::Empirical => return Ok(empirical_decoy(sequence)),
         }
         Ok(decoy)
     }
 
     /// Whether a decoy that is a target up to I and L is removed. alphabase compares the sequences as they are.
     fn equates_isoleucine_and_leucine(self) -> bool {
-        self == Self::ProteomeInnerKeepKrhByLength
+        self == Self::Empirical
     }
 }
 

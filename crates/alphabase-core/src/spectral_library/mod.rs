@@ -2,8 +2,8 @@
 
 use crate::peptide::mass_calc::ModificationPatterns;
 
-mod composition_decoy;
 pub mod decoy;
+mod empirical_decoy;
 pub mod flat;
 
 #[cfg(test)]

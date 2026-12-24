@@ -221,8 +221,8 @@ fn sequence_rows(sequences: &[&str]) -> (Vec<u8>, usize, Vec<u8>) {
     )
 }
 
-/// The composition decoys of `sequences`, and whether each is kept.
-fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
+/// The empirical decoys of `sequences`, and whether each is kept.
+fn empirical_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
     let (rows, sequence_width, naa) = sequence_rows(sequences);
     let zeros = vec![0; sequences.len()];
     let charge = vec![2; sequences.len()];
@@ -233,7 +233,7 @@ fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
         charge: &charge,
         modification: &zeros,
     };
-    let decoy_type = DecoyType::parse("proteome_inner_keep_krh_by_length").unwrap();
+    let decoy_type = DecoyType::parse("empirical").unwrap();
     let (decoys, keep) = decoy_sequences(&t, decoy_type).unwrap();
     let decoys = decoys
         .chunks(sequence_width)
@@ -246,16 +246,16 @@ fn composition_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
 }
 
 #[test]
-fn test_composition_decoys_are_those_of_the_reference() {
+fn test_empirical_decoys_are_those_of_the_reference() {
     // Given: targets and decoys of the library that was used to test the scheme, made by an alphabase branch
-    let reference: Vec<Vec<&str>> = include_str!("composition_decoy_reference.tsv")
+    let reference: Vec<Vec<&str>> = include_str!("empirical_decoy_reference.tsv")
         .lines()
         .map(|line| line.split('\t').collect())
         .collect();
     let targets: Vec<&str> = reference.iter().map(|row| row[0]).collect();
 
     // When: the decoys are made
-    let (decoys, keep) = composition_decoys(&targets);
+    let (decoys, keep) = empirical_decoys(&targets);
 
     // Then: the sequences are the same, and no decoy is a target
     for (row, decoy) in reference.iter().zip(&decoys) {
@@ -265,40 +265,40 @@ fn test_composition_decoys_are_those_of_the_reference() {
 }
 
 #[test]
-fn test_composition_decoys_do_not_depend_on_the_other_targets() {
+fn test_empirical_decoys_do_not_depend_on_the_other_targets() {
     // Given: targets, and a part of them
     let targets = ["AEDFGHIK", "SVTLNGAEDWYIMQFSTAGR", "LLGDFFR", "TPEPTIDEPK"];
 
     // When: the decoys are made
-    let (all, _) = composition_decoys(&targets);
-    let (part, _) = composition_decoys(&targets[1..3]);
+    let (all, _) = empirical_decoys(&targets);
+    let (part, _) = empirical_decoys(&targets[1..3]);
 
     // Then: the part has the same decoys
     assert_eq!(part, all[1..3]);
 }
 
 #[test]
-fn test_composition_decoy_that_is_a_target_up_to_leucine_and_isoleucine_is_removed() {
+fn test_empirical_decoy_that_is_a_target_up_to_leucine_and_isoleucine_is_removed() {
     // Given: a target, and its decoy with I and L exchanged as another target
     let target = "LLGDFFR";
-    let decoy = composition_decoys(&[target]).0.remove(0);
+    let decoy = empirical_decoys(&[target]).0.remove(0);
     let exchanged = decoy.replace('L', "I");
     assert_ne!(exchanged, decoy);
 
     // When: the decoys are made
-    let (_, keep) = composition_decoys(&[target, &exchanged]);
+    let (_, keep) = empirical_decoys(&[target, &exchanged]);
 
     // Then: the decoy of the target is removed
     assert!(!keep[0]);
 }
 
 #[test]
-fn test_composition_decoys_replace_neither_basic_residues_nor_proline_nor_cysteine() {
+fn test_empirical_decoys_replace_neither_basic_residues_nor_proline_nor_cysteine() {
     // Given: a target without a residue that can be replaced, and others
     let targets = ["AKRHPCKR", "AEDFGHIK", "LLGDFFR"];
 
     // When: the decoys are made
-    let (decoys, keep) = composition_decoys(&targets);
+    let (decoys, keep) = empirical_decoys(&targets);
 
     // Then: it has no decoy, and the others have one replacement
     assert_eq!(decoys[0], targets[0]);

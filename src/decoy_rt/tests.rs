@@ -117,15 +117,17 @@ fn test_network_learns_what_the_linear_model_misses() {
 
     // When: both models are fit
     let linear = LinearRt::fit(fit, &y[..fit.len()]);
-    let network = Network::fit(fit, &y[..fit.len()], &linear, &small_network(), SEED);
+    let y_linear = linear.predict(&peptides);
+    let (linear_fit, linear_held_out) = y_linear.split_at(fit.len());
+    let network = Network::fit(fit, &y[..fit.len()], linear_fit, &small_network(), SEED);
 
     // Then: the network removes most of the error of the linear model for the other peptides
-    let missed: Vec<f32> = held_out
+    let missed: Vec<f32> = linear_held_out
         .iter()
         .zip(&y[fit.len()..])
-        .map(|(peptide, y)| (y - linear.predict(peptide)) as f32)
+        .map(|(linear, y)| (y - linear) as f32)
         .collect();
-    let error = root_mean_square_error(&network.predict(held_out, &linear), &missed);
+    let error = root_mean_square_error(&network.predict(held_out, linear_held_out), &missed);
     let error_linear = root_mean_square_error(&missed, &vec![0.0; missed.len()]);
     assert!(error < 0.5 * error_linear, "{error} and {error_linear}");
 }

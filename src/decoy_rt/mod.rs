@@ -162,7 +162,7 @@ impl RtModel {
             .unzip();
         let linear = LinearRt::fit(&peptides, &y);
         let network = (peptides.len() >= parameters.min_peptides)
-            .then(|| Network::fit(&peptides, &y, &linear, parameters, SEED));
+            .then(|| Network::fit(&peptides, &y, &linear.predict(&peptides), parameters, SEED));
         Some(Self {
             scale,
             linear,
@@ -172,14 +172,14 @@ impl RtModel {
 
     /// The predictions on the logit scale.
     fn predict(&self, peptides: &[Peptide]) -> Vec<f64> {
-        let linear = peptides.iter().map(|p| self.linear.predict(p));
-        match &self.network {
-            None => linear.collect(),
-            Some(network) => linear
-                .zip(network.predict(peptides, &self.linear))
-                .map(|(linear, rest)| linear + f64::from(rest))
-                .collect(),
+        let mut logits = self.linear.predict(peptides);
+        if let Some(network) = &self.network {
+            let missed = network.predict(peptides, &logits);
+            for (logit, missed) in logits.iter_mut().zip(missed) {
+                *logit += f64::from(missed);
+            }
         }
+        logits
     }
 }
 

@@ -7,6 +7,7 @@
 //! kernels are the portable kernels of [`scalar`]. The NEON, AVX2 and AVX-512 backends override
 //! them. The tests compare every backend with the naive loops in `reference`.
 
+mod adam;
 mod aligned;
 pub(crate) mod neon;
 mod network;
@@ -22,8 +23,9 @@ pub(crate) mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;
 
+pub(crate) use adam::Adam;
 pub(crate) use aligned::AlignedBuf;
-pub(crate) use network::{Network, TrainWorkspace, TRAIN_ROW_BLOCK};
+pub(crate) use network::{Loss, Network, TrainWorkspace, TRAIN_ROW_BLOCK};
 
 /// The minimum slice lengths of the layer kernels. The SIMD kernels index through raw pointers,
 /// so each public SIMD kernel checks its arguments with these functions first.

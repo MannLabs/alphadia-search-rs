@@ -283,7 +283,8 @@ fn chunk_gradients(
 ) -> Vec<f32> {
     let mut ws = TrainWorkspace::new(net);
     let mut grad = vec![0.25; net.params().len()];
-    net.train_chunk(kernels, x, y, 0.5, &mut ws, &mut grad);
+    let loss = Loss::BceWithLogits;
+    net.train_chunk(kernels, loss, x, y, 0.5, &mut ws, &mut grad, None);
     grad
 }
 

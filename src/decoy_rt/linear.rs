@@ -132,10 +132,13 @@ impl LinearRt {
         Self { weights }
     }
 
-    pub fn predict(&self, peptide: &Peptide) -> f64 {
-        let weights = &self.weights[length_range(peptide.sequence.len())];
-        let mut sum = 0.0;
-        for_each_feature(peptide, |i, value| sum += weights[i] * value);
-        sum
+    pub fn predict(&self, peptides: &[Peptide]) -> Vec<f64> {
+        let predict = |peptide: &Peptide| {
+            let weights = &self.weights[length_range(peptide.sequence.len())];
+            let mut sum = 0.0;
+            for_each_feature(peptide, |i, value| sum += weights[i] * value);
+            sum
+        };
+        peptides.par_iter().map(predict).collect()
     }
 }

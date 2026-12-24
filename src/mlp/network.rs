@@ -1,5 +1,5 @@
-//! A whole ReLU network with one output logit. It gives the gradients of a chunk of rows
-//! (forward, BCE-with-logits loss, backward and gradient accumulation) and fused prediction.
+//! A whole ReLU network with one output. It gives the gradients of a chunk of rows
+//! (forward, loss, backward and gradient accumulation) and fused prediction.
 //!
 //! Both run block by block. Thus activations and deltas stay in L1/L2 between the layers, and no
 //! buffer grows with the rows. Training carries [`TRAIN_ROW_BLOCK`] rows through every layer
@@ -11,6 +11,7 @@
 
 use super::AlignedBuf;
 use crate::simd::SimdBackend;
+use rand::{rngs::StdRng, Rng};
 use rayon::prelude::*;
 
 /// Rows of a training chunk that pass through the whole network together.
@@ -27,6 +28,15 @@ const PREDICT_BLOCK_FLOATS: usize = 8192;
 /// Rows that one rayon task predicts. The value is large, so the stack buffers of a task cost
 /// almost nothing.
 const PREDICT_CHUNK_ROWS: usize = 8192;
+
+/// The loss of a row with the network output `z` and the label or value `y`.
+#[derive(Clone, Copy)]
+pub enum Loss {
+    /// Binary cross-entropy of the logit `z`
+    BceWithLogits,
+    /// `(z - y)^2 / 2`
+    SquaredError,
+}
 
 /// A ReLU network with one output logit and its parameters on cache lines.
 ///
@@ -69,6 +79,17 @@ impl Network {
         dims.windows(2).map(|d| d[0] * d[1] + d[1]).sum()
     }
 
+    /// Random parameters for a network with `dims`, as torch nn.Linear:
+    /// U(-1/sqrt(fan_in), 1/sqrt(fan_in)) for weights and biases.
+    pub fn init_params(dims: &[usize], rng: &mut StdRng) -> Vec<f32> {
+        let mut params = Vec::with_capacity(Self::param_count(dims));
+        for d in dims.windows(2) {
+            let bound = 1.0 / (d[0] as f32).sqrt();
+            params.extend((0..d[0] * d[1] + d[1]).map(|_| rng.random_range(-bound..bound)));
+        }
+        params
+    }
+
     pub fn dims(&self) -> &[usize] {
         &self.dims
     }
@@ -83,18 +104,21 @@ impl Network {
         self.untranspose();
     }
 
-    /// The gradients of one training pass over the rows of `x [rows x inputs]` with binary labels
-    /// `y [rows]`: forward, BCE-with-logits loss scaled by `loss_scale`, backward. Adds the
-    /// parameter gradients to `grad`, which has the layout of the parameters.
+    /// The gradients of one training pass over the rows of `x [rows x inputs]` with the labels or
+    /// values `y [rows]`: forward, `loss` scaled by `loss_scale`, backward. Adds the parameter
+    /// gradients to `grad`, which has the layout of the parameters. Writes the gradient at the
+    /// input to `dx [rows x inputs]`, with 0 where `x` is not positive: `x` is the output of a ReLU.
     #[allow(clippy::too_many_arguments)]
     pub fn train_chunk(
         &self,
         kernels: &dyn SimdBackend,
+        loss: Loss,
         x: &[f32],
         y: &[f32],
         loss_scale: f32,
         ws: &mut TrainWorkspace,
         grad: &mut [f32],
+        mut dx: Option<&mut [f32]>,
     ) {
         let dims = &self.dims[..];
         let (rows, inputs, depth) = (y.len(), dims[0], self.depth());
@@ -117,7 +141,12 @@ impl Network {
             {
                 let (head, tail) = grad.split_at_mut(self.bias_offset(depth));
                 let (_, dz) = forward_pair(&mut ws.deltas, dims, depth - 1, m);
-                kernels.mlp_output_layer_train(
+                let output_layer_train = match loss {
+                    Loss::BceWithLogits => SimdBackend::mlp_output_layer_train,
+                    Loss::SquaredError => squared_error_output_layer_train,
+                };
+                output_layer_train(
+                    kernels,
                     layer(&ws.activations, dims, depth - 1, m),
                     m,
                     dims[depth],
@@ -151,6 +180,9 @@ impl Network {
                     let (d_prev, dz) = backward_pair(&mut ws.deltas, dims, l, m);
                     let a_prev = layer(&ws.activations, dims, l - 1, m);
                     kernels.mlp_dense_backward_input(dz, m, n, self.w(l), k, a_prev, d_prev);
+                } else if let Some(dx) = &mut dx {
+                    let (dz, dx) = (layer(&ws.deltas, dims, 0, m), &mut dx[r0 * k..][..m * k]);
+                    kernels.mlp_dense_backward_input(dz, m, n, self.w(0), k, x, dx);
                 }
             }
         }
@@ -211,6 +243,33 @@ impl Network {
                     w[j * k + p] = v;
                 }
             }
+        }
+    }
+}
+
+/// `SimdBackend::mlp_output_layer_train` for [`Loss::SquaredError`]. Only the output is computed by a kernel.
+#[allow(clippy::too_many_arguments)]
+fn squared_error_output_layer_train(
+    kernels: &dyn SimdBackend,
+    a: &[f32],
+    rows: usize,
+    k: usize,
+    w: &[f32],
+    b: f32,
+    y: &[f32],
+    loss_scale: f32,
+    dz_prev: &mut [f32],
+    grad_w: &mut [f32],
+    grad_b: &mut f32,
+) {
+    let mut out = [0.0; TRAIN_ROW_BLOCK];
+    kernels.mlp_output_layer_logits(a, rows, k, w, b, &mut out);
+    for (((a_row, dz_row), z), y) in a.chunks(k).zip(dz_prev.chunks_mut(k)).zip(out).zip(y) {
+        let d = (z - y) * loss_scale;
+        *grad_b += d;
+        for (((g, dz), &a), &w) in grad_w.iter_mut().zip(dz_row).zip(a_row).zip(w) {
+            *g += d * a;
+            *dz = if a > 0.0 { d * w } else { 0.0 };
         }
     }
 }

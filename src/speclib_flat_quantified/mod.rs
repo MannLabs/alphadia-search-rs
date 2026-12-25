@@ -6,6 +6,7 @@
 //! Precursors are being quntified as part of DIA search following the identification of candidates.
 //! Therefore, additional columns are needed on top of the regular SpecLibFlat and some columns are used differently.
 //!
+//! `precursor_ms1` is the MS1 signal of the precursor, if the quantification reads it (`Ms1Quantity`).
 //! `fragment_intensity` is the intensity of the fragment ion observed in the experimental data.
 //! `fragment_intensity_library` is the intensity of the fragment ion in the spectral library.
 //! `fragment_mz_observed` is the m/z value of the fragment ion observed in the experimental data.
@@ -15,6 +16,8 @@
 //!
 
 use crate::isotope::IsotopeOffset;
+use crate::peak_group_quantification::Ms1Quantity;
+use crate::peak_group_scoring::feature_block::FeatureBlock;
 use crate::precursor_quantified::PrecursorQuantified;
 use pyo3::prelude::*;
 
@@ -53,6 +56,8 @@ pub struct SpecLibFlatQuantified {
     precursor_cycle_center: Vec<usize>,
     /// Last cycle of the candidate peak group, sorted according to precursor_idx order
     precursor_cycle_stop: Vec<usize>,
+    /// MS1 signal, sorted according to precursor_idx order. Empty if it is not quantified
+    precursor_ms1: Vec<Ms1Quantity>,
     /// Start indices into fragment arrays for each precursor, sorted according to precursor_idx order
     flat_frag_start_idx: Vec<usize>,
     /// Stop indices into fragment arrays for each precursor, sorted according to precursor_idx order
@@ -113,6 +118,7 @@ impl SpecLibFlatQuantified {
             precursor_cycle_start: Vec::new(),
             precursor_cycle_center: Vec::new(),
             precursor_cycle_stop: Vec::new(),
+            precursor_ms1: Vec::new(),
             flat_frag_start_idx: Vec::new(),
             flat_frag_stop_idx: Vec::new(),
             fragment_mz_library: Vec::new(),
@@ -182,6 +188,13 @@ impl SpecLibFlatQuantified {
             "cycle_stop",
             self.precursor_cycle_stop.clone().into_pyarray(py),
         )?;
+        if !self.precursor_ms1.is_empty() {
+            let values: Vec<Vec<f32>> = self.precursor_ms1.iter().map(|ms1| ms1.values()).collect();
+            for (k, &name) in Ms1Quantity::NAMES.iter().enumerate() {
+                let column: Vec<f32> = values.iter().map(|values| values[k]).collect();
+                precursor_dict.set_item(name, column.into_pyarray(py))?;
+            }
+        }
         precursor_dict.set_item(
             "flat_frag_start_idx",
             self.flat_frag_start_idx.clone().into_pyarray(py),
@@ -249,6 +262,11 @@ impl SpecLibFlatQuantified {
 }
 
 impl SpecLibFlatQuantified {
+    #[cfg(test)]
+    pub fn ms1_quantities(&self) -> &[Ms1Quantity] {
+        &self.precursor_ms1
+    }
+
     pub fn from_precursor_quantified_vec(precursors: Vec<PrecursorQuantified>) -> Self {
         if precursors.is_empty() {
             return Self::new();
@@ -266,6 +284,7 @@ impl SpecLibFlatQuantified {
         let mut precursor_cycle_start = Vec::new();
         let mut precursor_cycle_center = Vec::new();
         let mut precursor_cycle_stop = Vec::new();
+        let mut precursor_ms1 = Vec::new();
         let mut flat_frag_start_idx = Vec::new();
         let mut flat_frag_stop_idx = Vec::new();
         let mut fragment_mz_library = Vec::new();
@@ -300,6 +319,7 @@ impl SpecLibFlatQuantified {
             precursor_cycle_start.push(precursor.cycle_start);
             precursor_cycle_center.push(precursor.cycle_center);
             precursor_cycle_stop.push(precursor.cycle_stop);
+            precursor_ms1.push(precursor.ms1);
 
             let start_idx = current_fragment_idx;
             current_fragment_idx += precursor.fragment_mz.len();
@@ -358,6 +378,8 @@ impl SpecLibFlatQuantified {
             indices.iter().map(|&i| precursor_cycle_center[i]).collect();
         let sorted_precursor_cycle_stop: Vec<usize> =
             indices.iter().map(|&i| precursor_cycle_stop[i]).collect();
+        let sorted_precursor_ms1: Vec<Ms1Quantity> =
+            indices.iter().filter_map(|&i| precursor_ms1[i]).collect();
         let sorted_flat_frag_start_idx: Vec<usize> =
             indices.iter().map(|&i| flat_frag_start_idx[i]).collect();
         let sorted_flat_frag_stop_idx: Vec<usize> =
@@ -376,6 +398,7 @@ impl SpecLibFlatQuantified {
             precursor_cycle_start: sorted_precursor_cycle_start,
             precursor_cycle_center: sorted_precursor_cycle_center,
             precursor_cycle_stop: sorted_precursor_cycle_stop,
+            precursor_ms1: sorted_precursor_ms1,
             flat_frag_start_idx: sorted_flat_frag_start_idx,
             flat_frag_stop_idx: sorted_flat_frag_stop_idx,
             fragment_mz_library,

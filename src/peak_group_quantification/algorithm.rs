@@ -5,6 +5,7 @@ use numpy::ndarray::Axis;
 use rayon::prelude::*;
 use std::time::Instant;
 
+use super::ms1::quantify_ms1;
 use super::QuantificationParameters;
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::isolation::IsolatedPrecursor;
@@ -86,17 +87,13 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
     if cycle_stop == cycle_start || cycle_center < cycle_start || cycle_center >= cycle_stop {
         return None;
     }
-    let isolation = IsolatedPrecursor::new(
+    let mobility = candidate.centred_mobility_filter(
         dia_data,
-        precursor.mz,
-        precursor.charge,
-        candidate.centred_mobility_filter(
-            dia_data,
-            precursor,
-            precursor.mobility_filter(params.mobility_tolerance),
-            params.tolerance_ppm,
-        ),
-    )?;
+        precursor,
+        precursor.mobility_filter(params.mobility_tolerance),
+        params.tolerance_ppm,
+    );
+    let isolation = IsolatedPrecursor::new(dia_data, precursor.mz, precursor.charge, mobility)?;
     let rows = isolation.fragment_rows(precursor, isotope_eligible, MIN_EXPECTED_SIGNAL);
     let (xic, mz) = isolation.extract(
         dia_data,
@@ -117,6 +114,9 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
         median_axis_0(&filter_non_zero(&normalized.select(Axis(0), &monoisotopic)));
     let correlation = correlation_axis_0(&median_profile, &normalized);
     let intensity = xic.sum_axis(Axis(1));
+    let ms1 = params
+        .ms1
+        .then(|| quantify_ms1(dia_data, precursor, candidate, mobility, &median_profile));
 
     let of_fragment =
         |values: &[u8]| -> Vec<u8> { rows.iter().map(|row| values[row.fragment]).collect() };
@@ -133,6 +133,7 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
         cycle_start,
         cycle_center,
         cycle_stop,
+        ms1,
         fragment_mz_library: rows
             .iter()
             .map(|row| {

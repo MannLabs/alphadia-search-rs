@@ -11,9 +11,11 @@ use crate::candidate::CandidateCollection;
 use crate::{SpecLibFlat, SpecLibFlatQuantified};
 
 mod algorithm;
+mod ms1;
 pub mod parameters;
 #[cfg(test)]
 mod tests;
+pub use ms1::Ms1Quantity;
 pub use parameters::QuantificationParameters;
 
 #[pyclass]

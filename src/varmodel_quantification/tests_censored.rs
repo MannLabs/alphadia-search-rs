@@ -10,7 +10,7 @@ fn uniform(seed: usize) -> f64 {
     ((hashed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
 }
 
-fn gaussian(seed: usize) -> f64 {
+pub(super) fn gaussian(seed: usize) -> f64 {
     let u1 = uniform(2 * seed);
     let u2 = uniform(2 * seed + 1);
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
@@ -19,19 +19,19 @@ fn gaussian(seed: usize) -> f64 {
 /// Run-major linear intensities, library intensities, precursor index and correlations of a
 /// simulated experiment: every precursor has `n_ions` fragments with decreasing library
 /// intensity, a random library offset per fragment and Gaussian noise.
-struct Simulation {
-    intensity: Vec<f32>,
-    intensity_library: Vec<f32>,
-    precursor: Vec<usize>,
-    correlation: Vec<f32>,
-    n_runs: usize,
-    n_precursors: usize,
+pub(super) struct Simulation {
+    pub intensity: Vec<f32>,
+    pub intensity_library: Vec<f32>,
+    pub precursor: Vec<usize>,
+    pub correlation: Vec<f32>,
+    pub n_runs: usize,
+    pub n_precursors: usize,
 }
 
-const N_IONS: usize = 8;
+pub(super) const N_IONS: usize = 8;
 
 /// `log2_intensity(precursor, ion, run)` gives the log2 fragment intensity, NaN for missing.
-fn simulate(
+pub(super) fn simulate(
     n_precursors: usize,
     n_runs: usize,
     log2_intensity: impl Fn(usize, usize, usize, f64) -> f64,
@@ -71,6 +71,7 @@ fn run(simulation: &Simulation, fragment_censoring_correction: bool, gamma: f64)
         &simulation.intensity_library,
         &simulation.precursor,
         &simulation.correlation,
+        None,
         simulation.n_runs,
         simulation.n_precursors,
         &FitConfig {

@@ -75,6 +75,7 @@ a library intensity (0 or not finite) are ignored.
 | `intensity_library` | `(n_ions,)` | library intensity of every fragment                |
 | `precursor` | `(n_ions,)`        | precursor (group) index of every fragment, `< n_precursors` |
 | `correlation` | `(n_runs, n_ions)` | XIC correlation of every fragment measurement, in [0, 1] |
+| `ms1` | `(n_runs, n_precursors, 6)` | optional MS1 signal of every precursor, see "MS1 rows" |
 
 The arrays are run-major and C-contiguous like those of the intensity drift correction. The
 fragments of a precursor need not be adjacent.
@@ -175,3 +176,38 @@ The variance of measurement `(f, r)` is multiplied by `exp(gamma * (1 - sqrt(C[f
 the XIC correlation of the fragment in that run, so that a value with a poor correlation in one
 run (interference, background) counts less in that run only, instead of dropping the fragment in
 every run.
+
+# MS1 rows
+
+With `ms1`, the M0 and the M+1 peak of a precursor in the MS1 scans are two more rows of the model.
+They measure the same abundance and are disturbed by other peptides than the fragments, so they
+help most where few fragments are clean. `ms1` holds three values per peak, which the peak group
+quantification gives (`Ms1Quantity`):
+
+- the intensity, summed over the cycles of the fragments,
+- the correlation `C` of the elution profile with the median fragment profile,
+- the flank `F`: the intensity that the level 2 to 5 cycles next to the peak group gives over its
+  cycles, relative to the intensity.
+
+An MS1 value has no library share. Its scale is the median `log2(MS1 / 2 ** q)` of the run, over the
+fifth of its values with the best elution profiles, `q` being the initial estimate from the fragments.
+
+Many precursors share their MS1 peak with others, and counting all MS1 values alike makes the
+quantities worse. The variance of an MS1 value is therefore not `v(mu)` but
+
+```text
+0.05 + exp(-1.085 + 2.189 * (1 - C) + 0.253 * log2(0.05 + F) + 1.051 * excess)
+```
+
+with `F` at most 5 and `excess` the log2 intensity above the one expected from `q`, within 0 to 6. The
+numbers are a gamma regression of the squared log2 error of MS1 signals whose own part is known:
+strong precursors, diluted in silico onto the real background 25 s away. A foreign signal thus loses
+most of its weight if its profile differs from the fragments or if it is much stronger than the
+precursor. One of 2 to 4 times the precursor that elutes with it is only partly recognised: in
+simulations of faint precursors it shifts the quantity of that run by about 0.5 log2, and by up to 1 log2
+if the MS1/MS2 ratio of the precursor is below the median of the run, since this hides the excess.
+
+The MS1 rows take no part in the noise model and the dropout curves, a missing one is not censored,
+and they do not count for `min_ions`. A value without signal (intensity 0) is left out, so runs without
+MS1 scans rest on the fragments. With a single run, there are no residuals to estimate the
+fragment noise from, and MS1 has practically no weight.

@@ -1,6 +1,7 @@
 use rayon::prelude::*;
 
 use super::dropout::{Dropout, CURVE_ROUNDS};
+use super::ms1::add_ms1_rows;
 use super::noise::{FitParameters, NoiseModel, VarianceCurve};
 
 const DEFAULT_MAX_SWEEPS: usize = 60;
@@ -68,17 +69,20 @@ pub fn validate_correlation(correlation: &[f32]) -> Result<(), String> {
     }
 }
 
-/// `correlation` is run-major like `intensity`; it may be empty without quality weights.
+/// `correlation` is run-major like `intensity`; it may be empty without quality weights. `ms1` is the MS1 signal of the
+/// precursors, see `add_ms1_rows`.
+#[allow(clippy::too_many_arguments)]
 pub fn fit(
     intensity: &[f32],
     intensity_library: &[f32],
     precursor: &[usize],
     correlation: &[f32],
+    ms1: Option<&[f32]>,
     n_runs: usize,
     n_precursors: usize,
     config: &FitConfig,
 ) -> FitResult {
-    let groups = build_groups(
+    let mut groups = build_groups(
         intensity,
         intensity_library,
         precursor,
@@ -87,13 +91,16 @@ pub fn fit(
     );
     let initial: Vec<Vec<f64>> = groups.par_iter().map(initial_quantities).collect();
     let noise = NoiseModel::estimate(&groups, &initial, config);
-    let variances: Vec<Vec<f64>> = groups
+    let mut variances: Vec<Vec<f64>> = groups
         .par_iter()
         .zip(&initial)
         .map(|(group, quantity)| {
             measurement_variances(group, quantity, &noise.variance, correlation, config)
         })
         .collect();
+    if let Some(ms1) = ms1 {
+        add_ms1_rows(&mut groups, &mut variances, &initial, ms1);
+    }
     let fit = Fit {
         groups: &groups,
         initial: &initial,
@@ -125,7 +132,8 @@ pub fn fit(
 /// library shares and their measurements as `log2(I / s)`, ion-major, NaN where missing.
 pub struct Group {
     ions: Vec<usize>,
-    values: Vec<f64>,
+    /// The rows of the fragments, then the MS1 rows, if any
+    pub values: Vec<f64>,
     pub share: Vec<f64>,
     pub log_share: Vec<f64>,
     pub n_ions: usize,
@@ -134,6 +142,11 @@ pub struct Group {
 }
 
 impl Group {
+    /// Number of fragments and MS1 rows.
+    fn n_rows(&self) -> usize {
+        self.values.len() / self.n_runs
+    }
+
     pub fn index(&self, ion: usize, run: usize) -> usize {
         ion * self.n_runs + run
     }
@@ -295,12 +308,12 @@ impl Fit<'_> {
             loss: (sigma / tau).powi(2),
             // lambda counts observations of variance sigma ** 2
             prior_weight: lambda / (sigma * sigma),
-            weights: vec![0.0; group.n_ions * group.n_runs],
-            values: vec![0.0; group.n_ions * group.n_runs],
+            weights: vec![0.0; group.values.len()],
+            values: vec![0.0; group.values.len()],
         };
         let mut state = State {
             quantity: self.initial[index].clone(),
-            offset: vec![0.0; group.n_ions],
+            offset: vec![0.0; group.n_rows()],
         };
         for _ in 0..self.config.max_sweeps {
             if sweep.run(&mut state) < self.config.tolerance {
@@ -347,11 +360,11 @@ impl Sweep<'_> {
     }
 
     /// Observed measurements get their inverse variance, downweighted by the Cauchy loss of
-    /// their residual; missing ones of a quantified run a censored pseudo-observation of the
+    /// their residual; missing fragments of a quantified run a censored pseudo-observation of the
     /// run's dropout curve, if any.
     fn update_weights(&mut self, state: &State) {
         let group = self.group;
-        for ion in 0..group.n_ions {
+        for ion in 0..group.n_rows() {
             for run in 0..group.n_runs {
                 let index = group.index(ion, run);
                 let q = state.quantity[run];
@@ -364,7 +377,7 @@ impl Sweep<'_> {
                         .dropout
                         .and_then(|dropout| dropout.curves[run].as_ref())
                     {
-                        Some(curve) if q.is_finite() => {
+                        Some(curve) if q.is_finite() && ion < group.n_ions => {
                             let log_share = group.log_share[ion];
                             curve.pseudo_observation(q + state.offset[ion] + log_share, log_share)
                         }
@@ -377,7 +390,7 @@ impl Sweep<'_> {
 
     fn update_offsets(&self, state: &mut State) {
         let group = self.group;
-        for ion in 0..group.n_ions {
+        for ion in 0..group.n_rows() {
             let mut numerator = 0.0;
             let mut denominator = 0.0;
             for run in 0..group.n_runs {
@@ -401,7 +414,7 @@ impl Sweep<'_> {
             }
             let mut numerator = 0.0;
             let mut denominator = 0.0;
-            for ion in 0..group.n_ions {
+            for ion in 0..group.n_rows() {
                 let index = group.index(ion, run);
                 let w = self.weights[index];
                 if w > 0.0 {

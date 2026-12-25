@@ -4,6 +4,7 @@
 //! precursor ions with their associated fragment data and quantification results.
 
 use crate::isotope::IsotopeOffset;
+use crate::peak_group_quantification::Ms1Quantity;
 
 pub struct PrecursorQuantified {
     pub precursor_idx: usize,
@@ -22,6 +23,8 @@ pub struct PrecursorQuantified {
     pub cycle_center: usize,
     /// Last cycle of the candidate peak group
     pub cycle_stop: usize,
+    /// None if the MS1 signal is not quantified
+    pub ms1: Option<Ms1Quantity>,
     pub fragment_mz_library: Vec<f32>,
     pub fragment_mz: Vec<f32>,
     /// Observed fragment intensity
@@ -106,6 +109,7 @@ impl PrecursorQuantified {
             cycle_start: self.cycle_start,
             cycle_center: self.cycle_center,
             cycle_stop: self.cycle_stop,
+            ms1: self.ms1,
             fragment_mz_library,
             fragment_mz,
             fragment_intensity,

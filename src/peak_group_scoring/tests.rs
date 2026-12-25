@@ -2526,14 +2526,14 @@ pub(crate) mod feature_sets {
 
     /// Like `dia_data`, with an MS1 survey scan after the MS2 window of every cycle, in which the precursor's
     /// isotopes M0..M2 elute with the fragments. The MS1 scan follows the start of its cycle, so it belongs to it.
-    fn dia_data_with_ms1() -> DIAData {
+    pub(crate) fn dia_data_with_ms1() -> DIAData {
         dia_data_from_scans(&[
             (400.0, 600.0, &FRAGMENTS, 100.0),
             (-1.0, -1.0, &isotope_peaks(), 1000.0),
         ])
     }
 
-    fn library_with_isotopes() -> SpecLibFlat {
+    pub(crate) fn library_with_isotopes() -> SpecLibFlat {
         let isotopes: Vec<Vec<f32>> = ISOTOPE_ABUNDANCE.iter().map(|&a| vec![a]).collect();
         let columns = LibraryColumns {
             precursor_charge: vec![PRECURSOR_CHARGE],

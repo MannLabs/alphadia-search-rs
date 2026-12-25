@@ -21,6 +21,10 @@ pub struct QuantificationParameters {
     /// Whether each isotope-eligible fragment gets an extra row for its M+1 peak
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
+
+    /// Whether to quantify the M0 and the M+1 peak of the precursor in the MS1 scans, see `Ms1Quantity`
+    #[pyo3(get, set)]
+    pub ms1: bool,
 }
 
 #[pymethods]
@@ -35,6 +39,7 @@ impl QuantificationParameters {
             // very large number to capture them all by default
             top_k_fragments: 10000,
             fragment_isotopes: true,
+            ms1: false,
         }
     }
 
@@ -51,6 +56,9 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("fragment_isotopes")? {
             self.fragment_isotopes = value.extract::<bool>()?;
+        }
+        if let Some(value) = config.get_item("ms1")? {
+            self.ms1 = value.extract::<bool>()?;
         }
         Ok(())
     }

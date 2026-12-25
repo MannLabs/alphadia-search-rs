@@ -1,15 +1,22 @@
 mod algorithm;
 mod dropout;
+mod ms1;
 mod noise;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_censored;
+#[cfg(test)]
+mod tests_ms1;
 
+use crate::peak_group_quantification::Ms1Quantity;
+use crate::peak_group_scoring::feature_block::FeatureBlock;
 use crate::utils::require_c_contiguous;
 use algorithm::{fit, validate_correlation, validate_shapes, FitConfig};
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyDictMethods};
@@ -30,6 +37,12 @@ impl VarModelQuantification {
         Self
     }
 
+    /// The names of the MS1 values of a precursor that `fit` takes, in their order. The quantification gives them.
+    #[staticmethod]
+    fn ms1_columns() -> Vec<&'static str> {
+        Ms1Quantity::NAMES.to_vec()
+    }
+
     /// Gives a dict with the `(n_runs, n_precursors)` log2 `quantity` matrix and the scalars
     /// `residual_scale`, `loss_scale` and `offset_shrinkage` of the fit; with
     /// `fragment_censoring_correction` also the per-run dropout curves `detection_limit`,
@@ -37,6 +50,9 @@ impl VarModelQuantification {
     ///
     /// `correlation` has the shape of `intensity` and values in [0, 1]; it is required with, and
     /// only used by, `fragment_censoring_correction`.
+    ///
+    /// `ms1` has the shape `(n_runs, n_precursors, 6)` with the values of `ms1_columns`. An intensity of 0 marks a
+    /// missing value.
     ///
     /// This method borrows the arrays and does not copy them. The arrays must therefore be
     /// C-contiguous.
@@ -52,6 +68,7 @@ impl VarModelQuantification {
         correlation=None,
         *,
         fragment_censoring_correction=false,
+        ms1=None,
     ))]
     fn fit(
         &self,
@@ -62,6 +79,7 @@ impl VarModelQuantification {
         n_precursors: usize,
         correlation: Option<PyReadonlyArray2<'_, f32>>,
         fragment_censoring_correction: bool,
+        ms1: Option<PyReadonlyArray3<'_, f32>>,
     ) -> PyResult<Py<PyAny>> {
         let shape = intensity.shape();
         let n_runs = shape[0];
@@ -96,11 +114,23 @@ impl VarModelQuantification {
             None => &[],
         };
         validate_correlation(correlation).map_err(PyValueError::new_err)?;
+        if let Some(ms1) = &ms1 {
+            if ms1.shape() != [n_runs, n_precursors, ms1::N_VALUES] {
+                return Err(PyValueError::new_err(format!(
+                    "ms1 has shape {:?}, expected {:?}",
+                    ms1.shape(),
+                    [n_runs, n_precursors, ms1::N_VALUES]
+                )));
+            }
+            require_c_contiguous(&**ms1, "ms1")?;
+        }
+        let ms1 = ms1.as_ref().map(|ms1| ms1.as_slice()).transpose()?;
         let result = fit(
             intensity,
             intensity_library,
             precursor,
             correlation,
+            ms1,
             n_runs,
             n_precursors,
             &FitConfig {

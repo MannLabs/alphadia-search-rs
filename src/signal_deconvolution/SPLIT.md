@@ -18,8 +18,9 @@ Gaussian at the apex of `c`.
 - its precursor is in the window that `c` is read from, and the peak windows of both overlap in time,
 - an ion of `q` is within the mass tolerance.
 
-Its expected share of an ion in the window of `c` follows the elution overlap `o(c, q)`: the Gaussian of `q` in the
-window of `c`, relative to that in its own window.
+Its expected share of an ion in the window of `c` follows the overlap `o(c, q)`: the elution Gaussian of `q` in the
+window of `c`, relative to that in its own window. With ion mobility, the same ratio of its mobility peak is a factor of
+`o(c, q)`, so a peptide at another mobility claims nothing.
 
 **2. Fit the abundances.** The abundance `a(c)` comes from the non-negative least squares fit of `DOCS.md`: all ions of `c`
 together with those of the competitors that claim one of them.

@@ -25,6 +25,7 @@ B. What tells them apart is what is left of the evidence for the candidate once 
 | `proba` | the score of each PSM. A **lower** value is better |
 | `mass_tolerance` | the calibrated MS2 tolerance of the search in ppm |
 | `fwhm_rt` | the calibrated FWHM of the elution peaks in seconds |
+| `fwhm_mobility` | the calibrated FWHM of the mobility peaks, for data with ion mobility |
 
 # Output
 
@@ -80,11 +81,15 @@ peak. There is no RT tolerance and no minimum number of shared ions:
 
 - the quadrupole isolated M0, M+1 or M+2 of the competitor in a window that the candidate is read from,
 - the peak windows of both overlap in time,
+- with ion mobility, at least 1 % of the mobility peak of the competitor is in the mobility window of the candidate,
 - an ion of each can pick up the same raw peak.
 
-A competitor that contributes nothing gets the abundance 0 in the fit, so including too many does no harm.
+A competitor whose ions have no signal in this peak gets the abundance 0 in the fit. A peptide at another mobility must
+not be a competitor: its ions can match the signal of the candidate by chance, and the fit would explain that signal
+twice.
 
-**3. Read the mixed spectrum** in the peak window of the candidate. The intensity of an ion is the sum over the cycles,
+**3. Read the mixed spectrum** in the peak window of the candidate, and with ion mobility in the mobility window that
+scoring reads (`Candidate::centred_mobility_filter`). The intensity of an ion is the sum over the cycles,
 weighted by a Gaussian with the FWHM of the run at the apex of the candidate. A peptide at the edge of the window
 therefore counts little. Two ions are one row of the fit only if they pick up the same raw peak. An ion without a peak is
 a row with the intensity 0, which counts against each spectrum that predicts it.

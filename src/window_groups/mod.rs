@@ -1,6 +1,8 @@
 //! One rule for "which isolation window is this precursor in", shared by the window-share features and fragment
 //! competition.
 //!
+//! Fragment competition also asks which windows hold any m/z of a precursor's isotopes, see `windows_holding`.
+//!
 //! A precursor's **window group** is the set of isolation windows `[lower, upper)` that contain its m/z. These are
 //! the quadrupole observations its XICs are read from. Every m/z has exactly one group. Without overlap, a group is
 //! one isolation window; an overlap is a group of its own, and a nested window splits its outer window into three
@@ -27,12 +29,17 @@ pub struct WindowGroups {
     limits: Vec<f32>,
     /// window group of each range between two neighbouring limits, and of the two ranges outside them
     range_groups: Vec<u32>,
+    /// the windows that can contain something, with their index in the windows given to `new`
+    windows: Vec<(usize, [f32; 2])>,
+    /// the number of windows given to `new`, valid or not
+    num_windows: usize,
 }
 
 impl WindowGroups {
     /// `windows[i]` is isolation window `i`. A window with `lower >= upper` or a NaN limit (an MS1 scan) contains
     /// nothing.
     pub fn new(windows: &[[f32; 2]]) -> Self {
+        let num_windows = windows.len();
         let windows: Vec<(usize, [f32; 2])> = windows
             .iter()
             .copied()
@@ -63,6 +70,8 @@ impl WindowGroups {
         Self {
             limits,
             range_groups,
+            windows,
+            num_windows,
         }
     }
 
@@ -78,5 +87,20 @@ impl WindowGroups {
     /// The window group of `mz`; NO_WINDOW_GROUP outside all windows and for NaN.
     pub fn group_of(&self, mz: f32) -> u32 {
         self.range_groups[self.limits.partition_point(|&limit| limit <= mz)]
+    }
+
+    /// The indexes of the windows that hold any m/z from `lower_mz` to `upper_mz`, both included. Empty outside all
+    /// windows.
+    pub fn windows_holding(&self, lower_mz: f32, upper_mz: f32) -> Vec<usize> {
+        self.windows
+            .iter()
+            .filter(|(_, [lower, upper])| *lower <= upper_mz && lower_mz < *upper)
+            .map(|&(idx, _)| idx)
+            .collect()
+    }
+
+    /// The number of windows given to `new`, valid or not. Each window index is less than this.
+    pub fn num_windows(&self) -> usize {
+        self.num_windows
     }
 }

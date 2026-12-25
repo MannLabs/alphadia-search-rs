@@ -3,6 +3,7 @@
 use crate::peptide::mass_calc::ModificationPatterns;
 
 pub mod decoy;
+mod empirical_decoy;
 pub mod flat;
 
 #[cfg(test)]
@@ -39,12 +40,8 @@ impl Targets<'_> {
         &self.sequences[start..start + self.naa[i] as usize]
     }
 
-    pub(crate) fn validate(&self, patterns: &ModificationPatterns) -> Result<(), String> {
-        let n = self.len();
-        if self.charge.len() != n || self.modification.len() != n {
-            return Err("The target columns have different lengths".to_string());
-        }
-        if self.sequences.len() != n * self.sequence_width {
+    pub(crate) fn validate_sequences(&self) -> Result<(), String> {
+        if self.sequences.len() != self.len() * self.sequence_width {
             return Err("The sequences do not have one row per target".to_string());
         }
         if self
@@ -54,6 +51,15 @@ impl Targets<'_> {
         {
             return Err("A sequence is longer than the sequence rows".to_string());
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, patterns: &ModificationPatterns) -> Result<(), String> {
+        let n = self.len();
+        if self.charge.len() != n || self.modification.len() != n {
+            return Err("The target columns have different lengths".to_string());
+        }
+        self.validate_sequences()?;
         if self
             .modification
             .iter()

@@ -6,7 +6,7 @@
 //! The output is GFLOP/s per kernel and shape, and ns per row for the network (best of several
 //! repeats). Change the three constants below to benchmark other shapes.
 
-use super::{Network, TrainWorkspace};
+use super::{Loss, Network, TrainWorkspace};
 use crate::simd::SimdBackend;
 use std::hint::black_box;
 use std::time::Instant;
@@ -134,7 +134,8 @@ fn network(kn: &dyn SimdBackend) {
     let per_row = 4 * products.iter().sum::<usize>() + 2 * products[1..].iter().sum::<usize>();
     let flops = (per_row * TRAIN_ROWS) as f64;
     let s = time(flops, || {
-        net.train_chunk(kn, black_box(&x), &y, 1e-3, &mut ws, &mut grad)
+        let loss = Loss::BceWithLogits;
+        net.train_chunk(kn, loss, black_box(&x), &y, 1e-3, &mut ws, &mut grad, None)
     });
     println!(
         "{:<28} {:>8.1} GFLOP/s  {:>8.1} ns/row",

@@ -1,0 +1,146 @@
+//! The fit of the RT model on the targets, and the RT of the decoys.
+
+use super::linear::LinearRt;
+use super::network::{Network, NetworkParameters};
+use super::peptide::{Peptide, Peptides};
+use crate::numeric::functions::{logit, quantile};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use rayon::prelude::*;
+
+/// More peptides improve the model little. A random part of a larger library is used, to limit the run time.
+const MAX_PEPTIDES: usize = 4_000_000;
+pub const SEED: u64 = 0;
+/// Precursors that one thread predicts together.
+const PREDICT_CHUNK_ROWS: usize = 4096;
+
+/// The logit of the share of the library RT range, because predicted RTs accumulate at both ends of the range.
+#[derive(Clone, Copy, Debug)]
+struct RtScale {
+    lower: f64,
+    upper: f64,
+}
+
+/// Shares are clipped to `[LOGIT_EDGE, 1 - LOGIT_EDGE]`.
+const LOGIT_EDGE: f64 = 0.005;
+
+impl RtScale {
+    /// The range is from 0, or the 0.1 % quantile if it is negative, to the 99.9 % quantile of the RT.
+    /// Returns `None` if all RTs are the same, or if this range is empty.
+    fn fit(rt: impl Iterator<Item = f32>) -> Option<Self> {
+        let mut rt: Vec<f64> = rt.map(f64::from).collect();
+        if rt.iter().all(|&r| r == rt[0]) {
+            return None;
+        }
+        let scale = Self {
+            lower: quantile(&mut rt, 0.001).min(0.0),
+            upper: quantile(&mut rt, 0.999),
+        };
+        (scale.upper > scale.lower).then_some(scale)
+    }
+
+    fn logit(&self, rt: f32) -> f64 {
+        let share = (f64::from(rt) - self.lower) / (self.upper - self.lower);
+        logit(share.clamp(LOGIT_EDGE, 1.0 - LOGIT_EDGE))
+    }
+
+    fn rt(&self, logit: f64) -> f64 {
+        self.lower + (self.upper - self.lower) / (1.0 + (-logit).exp())
+    }
+
+    /// Moves `rt` by `shift` on the logit scale. An RT that `logit` clips keeps its distance to the clipped value.
+    fn shifted(&self, rt: f32, shift: f64) -> f32 {
+        let start = self.logit(rt);
+        (f64::from(rt) + self.rt(start + shift) - self.rt(start)) as f32
+    }
+}
+
+struct RtModel {
+    scale: RtScale,
+    linear: LinearRt,
+    network: Option<Network>,
+}
+
+impl RtModel {
+    /// Fits the model on the targets with a finite RT, or returns `None` if they do not have different RTs.
+    fn fit(targets: &Peptides, rt: &[f32], parameters: &NetworkParameters) -> Option<Self> {
+        let mut fit: Vec<(Peptide, f32)> = (0..targets.len())
+            .into_par_iter()
+            .filter(|&i| rt[i].is_finite())
+            .map(|i| (targets.get(i), rt[i]))
+            .collect();
+        // The precursors of a peptide with the same RT are one row. The sort makes the fit independent of their order.
+        fit.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        fit.dedup();
+        let scale = RtScale::fit(fit.iter().map(|&(_, rt)| rt))?;
+        fit.shuffle(&mut StdRng::seed_from_u64(SEED));
+        fit.truncate(MAX_PEPTIDES);
+
+        let (peptides, y): (Vec<Peptide>, Vec<f64>) = fit
+            .into_iter()
+            .map(|(peptide, rt)| (peptide, scale.logit(rt)))
+            .unzip();
+        let linear = LinearRt::fit(&peptides, &y);
+        let network = (peptides.len() >= parameters.min_peptides)
+            .then(|| Network::fit(&peptides, &y, &linear.predict(&peptides), parameters, SEED));
+        Some(Self {
+            scale,
+            linear,
+            network,
+        })
+    }
+
+    /// The predictions on the logit scale.
+    fn predict(&self, peptides: &[Peptide]) -> Vec<f64> {
+        let mut logits = self.linear.predict(peptides);
+        if let Some(network) = &self.network {
+            let missed = network.predict(peptides, &logits);
+            for (logit, missed) in logits.iter_mut().zip(missed) {
+                *logit += f64::from(missed);
+            }
+        }
+        logits
+    }
+}
+
+/// The RT of the decoy of each target. Row i of `decoy_sequences` is the decoy of target i, and has its length
+/// and its modifications.
+///
+/// A decoy keeps the RT of its target if this is not finite, or if all targets have the same RT.
+pub fn decoy_rt(
+    targets: &Peptides,
+    decoy_sequences: &[u8],
+    target_rt: &[f32],
+    parameters: &NetworkParameters,
+) -> Result<Vec<f32>, String> {
+    targets.validate()?;
+    if decoy_sequences.len() != targets.sequences.len() || target_rt.len() != targets.len() {
+        return Err("The decoys and the RT must have one row per target".to_string());
+    }
+    let mut rt = target_rt.to_vec();
+    let Some(model) = RtModel::fit(targets, target_rt, parameters) else {
+        return Ok(rt);
+    };
+    let decoys = Peptides {
+        sequences: decoy_sequences,
+        ..*targets
+    };
+    rt.par_chunks_mut(PREDICT_CHUNK_ROWS)
+        .enumerate()
+        .for_each(|(chunk, rt)| {
+            let rows = chunk * PREDICT_CHUNK_ROWS..chunk * PREDICT_CHUNK_ROWS + rt.len();
+            let predict = |peptides: &Peptides| {
+                let peptides: Vec<Peptide> = rows.clone().map(|i| peptides.get(i)).collect();
+                model.predict(&peptides)
+            };
+            let shifts = predict(&decoys)
+                .into_iter()
+                .zip(predict(targets))
+                .map(|(decoy, target)| decoy - target);
+            for (rt, shift) in rt.iter_mut().zip(shifts).filter(|(rt, _)| rt.is_finite()) {
+                *rt = model.scale.shifted(*rt, shift);
+            }
+        });
+    Ok(rt)
+}

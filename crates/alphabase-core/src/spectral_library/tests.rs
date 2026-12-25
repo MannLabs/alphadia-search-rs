@@ -1,7 +1,22 @@
-use super::decoy::{decoy_precursors, DecoyType};
+use super::decoy::{decoy_precursors, decoy_sequences, DecoyGenerator, DecoyType};
+use super::empirical_decoy::EmpiricalDecoys;
 use super::flat::{flatten, DenseFragments, FlatPrecursors, FlattenParameters};
+use super::Targets;
 use crate::peptide::fragment::fragment_mz;
 use crate::test_fixtures::{b_z1, constants, no_modifications, targets, y_z1, G, K, L, V};
+
+/// The decoy of `sequence`, which is the only target.
+fn decoy_of(decoy_type: DecoyType, sequence: &[u8]) -> Result<Vec<u8>, String> {
+    let naa = [sequence.len() as u8];
+    let t = Targets {
+        sequences: sequence,
+        sequence_width: sequence.len(),
+        naa: &naa,
+        charge: &[2],
+        modification: &[0],
+    };
+    DecoyGenerator::new(&t, decoy_type).decoy(sequence)
+}
 
 #[test]
 fn test_diann_decoy_mutates_the_second_and_the_second_to_last_amino_acid() {
@@ -9,7 +24,7 @@ fn test_diann_decoy_mutates_the_second_and_the_second_to_last_amino_acid() {
     let sequence = b"GAKLK";
 
     // When: the DIA-NN decoy is made
-    let decoy = DecoyType::Diann.decoy(sequence).unwrap();
+    let decoy = decoy_of(DecoyType::Diann, sequence).unwrap();
 
     // Then: A becomes L and L becomes V
     assert_eq!(decoy, b"GLKVK");
@@ -23,8 +38,8 @@ fn test_diann_keep_proline_decoy_keeps_a_proline_before_the_c_terminus() {
 
     // When: the decoys are made
     let decoys = [
-        DecoyType::DiannKeepProline.decoy(with_proline).unwrap(),
-        DecoyType::DiannKeepProline.decoy(without_proline).unwrap(),
+        decoy_of(DecoyType::DiannKeepProline, with_proline).unwrap(),
+        decoy_of(DecoyType::DiannKeepProline, without_proline).unwrap(),
     ];
 
     // Then: the proline stays, and the amino acid before it is mutated
@@ -40,8 +55,8 @@ fn test_diann_inner_decoy_mutates_the_third_and_the_third_to_last_amino_acid() {
 
     // When: the decoys are made
     let decoys = [
-        DecoyType::DiannInner.decoy(without_proline).unwrap(),
-        DecoyType::DiannInner.decoy(with_proline).unwrap(),
+        decoy_of(DecoyType::DiannInner, without_proline).unwrap(),
+        decoy_of(DecoyType::DiannInner, with_proline).unwrap(),
     ];
 
     // Then: a proline moves the mutation to the inside of the sequence
@@ -55,7 +70,7 @@ fn test_pseudo_reverse_decoy_reverses_all_but_the_last_amino_acid() {
     let sequence = b"GAKLK";
 
     // When: the pseudo-reverse decoy is made
-    let decoy = DecoyType::PseudoReverse.decoy(sequence).unwrap();
+    let decoy = decoy_of(DecoyType::PseudoReverse, sequence).unwrap();
 
     // Then: the sequence without the C-terminal amino acid is reversed
     assert_eq!(decoy, b"LKAGK");
@@ -68,8 +83,8 @@ fn test_decoy_of_a_short_sequence_or_an_unknown_amino_acid_is_an_error() {
     let unknown_amino_acid = b"G!KLK";
 
     // When: the decoys are made and the decoy type is parsed
-    let short = DecoyType::Diann.decoy(short_sequence);
-    let unknown = DecoyType::Diann.decoy(unknown_amino_acid);
+    let short = decoy_of(DecoyType::Diann, short_sequence);
+    let unknown = decoy_of(DecoyType::Diann, unknown_amino_acid);
     let unknown_type = DecoyType::parse("unknown");
 
     // Then: each is an error
@@ -204,4 +219,195 @@ fn test_flatten_of_unsorted_elution_groups_is_an_error() {
 
     // Then: the order of the elution groups is an error
     assert!(result.is_err());
+}
+
+/// The sequences as the rows of `Targets::sequences`, their width and their lengths.
+fn sequence_rows(sequences: &[&str]) -> (Vec<u8>, usize, Vec<u8>) {
+    let width = sequences.iter().map(|s| s.len()).max().unwrap();
+    let mut rows = vec![0; sequences.len() * width];
+    for (row, sequence) in rows.chunks_mut(width).zip(sequences) {
+        row[..sequence.len()].copy_from_slice(sequence.as_bytes());
+    }
+    (
+        rows,
+        width,
+        sequences.iter().map(|s| s.len() as u8).collect(),
+    )
+}
+
+/// The empirical decoys of `sequences`, and whether each is kept.
+fn empirical_decoys(sequences: &[&str]) -> (Vec<String>, Vec<bool>) {
+    let (rows, sequence_width, naa) = sequence_rows(sequences);
+    let zeros = vec![0; sequences.len()];
+    let charge = vec![2; sequences.len()];
+    let t = Targets {
+        sequences: &rows,
+        sequence_width,
+        naa: &naa,
+        charge: &charge,
+        modification: &zeros,
+    };
+    let decoy_type = DecoyType::parse("empirical").unwrap();
+    let (decoys, keep) = decoy_sequences(&t, decoy_type).unwrap();
+    let decoys = decoys
+        .chunks(sequence_width)
+        .map(|row| String::from_utf8(row.iter().copied().filter(|&aa| aa > 0).collect()).unwrap())
+        .collect();
+    let (keep_precursor, _) =
+        decoy_precursors(&t, &no_modifications(), &constants(), decoy_type).unwrap();
+    assert_eq!(keep, keep_precursor);
+    (decoys, keep)
+}
+
+/// Counts of each amino acid that is replaced, at the inner positions of the library of the reference decoys.
+const REFERENCE_COUNTS: [(u8, u64); 15] = [
+    (b'A', 1_357_303),
+    (b'D', 945_253),
+    (b'E', 1_448_939),
+    (b'F', 715_985),
+    (b'G', 1_265_531),
+    (b'I', 850_907),
+    (b'L', 1_983_422),
+    (b'M', 381_292),
+    (b'N', 710_784),
+    (b'Q', 957_927),
+    (b'S', 1_623_282),
+    (b'T', 1_023_470),
+    (b'V', 1_166_795),
+    (b'W', 246_259),
+    (b'Y', 515_790),
+];
+
+/// Targets of 7 to 30 amino acids and their decoys with `REFERENCE_COUNTS`. Every amino acid that can be replaced is
+/// replaced and drawn.
+///
+/// The values are fixed because the scheme was tested in searches with these decoys, so they must not change. They are
+/// from the prototype in Python, `proteome_inner_keep_krh_by_length` of a local alphabase branch (commit 42796b0).
+const REFERENCE_DECOYS: [(&str, &str); 25] = [
+    ("LSQHCIR", "LSFHCIR"),
+    ("SFSAKSLK", "SFSAKTLK"),
+    ("IIDTPQFQR", "IIDTPQWQR"),
+    ("LGQEATGIVR", "LGQEATGAVR"),
+    ("WMPGSVPNHPK", "WMPLSVPEHPK"),
+    ("EDKTASCNQWSR", "EDKTASCNQYSR"),
+    ("LNESTFDTQITKK", "LNTSTFDTQIIKK"),
+    ("TRLQMVCVFVMNR", "TRMQMVCVFVINR"),
+    ("GHVCQVVICDQYRK", "GHQCQVVICDQNRK"),
+    ("ASPSTGQPPCHPVCR", "ASPSTGQPPCHPWCR"),
+    ("PGAAAIGSARGQSTGK", "PGAAAIGSARGQSDGK"),
+    ("PGPPEEPPRELESVPSK", "PGPPLEPPRELESDPSK"),
+    ("EGDTGSTSGTSSPPAPCR", "EGATGSTSGTSSPPGPCR"),
+    ("LVLVNAVYFRGNWDEQFDK", "LVLVNAVYFRGNWDEQSDK"),
+    ("AALVPLVAGLVICLVVCIQR", "AAAVPLVAGLVICLVVCSQR"),
+    ("IYWGTATTGKPHVAYFVPMSK", "IYLGTATTGKPHVAYFVPASK"),
+    ("RDLDPNEVWEIVGELGDGAFGK", "RDADPNEVWEIVGELGDGANGK"),
+    ("VNSTLTLECESWAVPPPTIRWYK", "VNVTLTLECESWAVPPPTIRLYK"),
+    ("FPEGLITGSLPASCQQALPPGSAR", "FPVGLITGSLPASCQQALPPGDAR"),
+    ("REQTVAIQALWAGGAESLQMTFLGR", "REWTVAIQALWAGGAESLQMTFYGR"),
+    ("GTITIQDTGIGMTQEELVSNLGTIAR", "GTETIQDTGIGMTQEELVSNLGTNAR"),
+    ("LVKAFQYVETHGEVCPANWTPDSPTIK", "LVKTFQYVETHGEVCPANWTPDSPGIK"),
+    (
+        "ASIFHQQELPDVTEEALNVFVVPGQGDR",
+        "ASVFHQQELPDVTEEALNVFVVPGQADR",
+    ),
+    (
+        "PEATEVSPNKGTLSVMEDSAQEIATCNSR",
+        "PESTEVSPNKGTLSVMEDSAQEIATCESR",
+    ),
+    (
+        "VAIFGGTHGNELTGVFLVKHWLENGAEIQR",
+        "VAMFGGTHGNELTGVFLVKHWLENGAEGQR",
+    ),
+];
+
+#[test]
+fn test_empirical_decoys_are_those_of_the_reference() {
+    // Given: the composition of the library that was used to test the scheme
+    let mut counts = [0; 256];
+    for (amino_acid, count) in REFERENCE_COUNTS {
+        counts[amino_acid as usize] = count;
+    }
+    let decoys = EmpiricalDecoys::new(&counts);
+
+    // When: the decoys of some of its targets are made
+    // Then: they are the decoys of the reference
+    for (target, expected) in REFERENCE_DECOYS {
+        let decoy = decoys.decoy(target.as_bytes());
+        assert_eq!(String::from_utf8(decoy).unwrap(), expected, "{target}");
+    }
+}
+
+#[test]
+fn test_empirical_decoys_are_drawn_from_the_inner_residues_of_the_targets() {
+    // Given: targets with S and T at the inner positions, and other amino acids at the ends
+    let targets = ["ASTSTSTK", "WTTSSTSR", "GSSTTSTK"];
+
+    // When: the decoys are made
+    let (decoys, _) = empirical_decoys(&targets);
+
+    // Then: S and T, which are the only ones to draw, replace each other
+    for (target, decoy) in targets.iter().zip(&decoys) {
+        assert_ne!(decoy, target);
+        assert!(decoy[1..7].bytes().all(|aa| aa == b'S' || aa == b'T'));
+    }
+}
+
+#[test]
+fn test_empirical_decoys_do_not_depend_on_the_order_and_the_number_of_the_precursors() {
+    // Given: targets, and the same sequences in another order with one of them twice
+    let targets = ["AEDFGHIK", "SVTLNGAEDWYIMQFSTAGR", "LLGDFFR"];
+    let precursors = [targets[1], targets[0], targets[2], targets[1]];
+
+    // When: the decoys are made
+    let (decoys, _) = empirical_decoys(&targets);
+    let (precursor_decoys, _) = empirical_decoys(&precursors);
+
+    // Then: each sequence has the same decoy
+    let expected = [&decoys[1], &decoys[0], &decoys[2], &decoys[1]];
+    assert!(precursor_decoys.iter().eq(expected));
+}
+
+#[test]
+fn test_empirical_decoy_without_a_possible_replacement_is_not_kept() {
+    // Given: I and L, which do not replace each other, as the only inner residues of the library
+    let targets = ["AILILILK"];
+
+    // When: the decoys are made
+    let (decoys, keep) = empirical_decoys(&targets);
+
+    // Then: the sequence stays, and is removed as a target
+    assert_eq!(decoys, targets);
+    assert_eq!(keep, [false]);
+}
+
+#[test]
+fn test_empirical_decoy_that_is_a_target_up_to_leucine_and_isoleucine_is_removed() {
+    // Given: S and T are the only residues that can be drawn, and the second target has I for the first L
+    let targets = ["LPPPPSPK", "IPPPPTPK"];
+
+    // When: the decoys are made
+    let (decoys, keep) = empirical_decoys(&targets);
+
+    // Then: the decoy of the first target is removed
+    assert_eq!(decoys[0], "LPPPPTPK");
+    assert!(!keep[0]);
+}
+
+#[test]
+fn test_empirical_decoys_replace_neither_basic_residues_nor_proline_nor_cysteine() {
+    // Given: a target without a residue that can be replaced, and others
+    let targets = ["AKRHPCKR", "AEDFGHIK", "LLGDFFR"];
+
+    // When: the decoys are made
+    let (decoys, keep) = empirical_decoys(&targets);
+
+    // Then: it has no decoy, and the others have one replacement
+    assert_eq!(decoys[0], targets[0]);
+    assert_eq!(keep, [false, true, true]);
+    for (target, decoy) in targets.iter().zip(&decoys).skip(1) {
+        let changed: Vec<usize> = (0..target.len())
+            .filter(|&i| target.as_bytes()[i] != decoy.as_bytes()[i])
+            .collect();
+        assert_eq!(changed.len(), 1);
+    }
 }

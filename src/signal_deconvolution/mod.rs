@@ -36,15 +36,25 @@ use split::{Split, Twins};
 pub struct SignalDeconvolution {
     mass_tolerance: f32,
     fwhm_rt: f32,
+    fwhm_mobility: Option<f32>,
 }
 
 #[pymethods]
 impl SignalDeconvolution {
     /// * `mass_tolerance` - the mass tolerance of the search in ppm.
     /// * `fwhm_rt` - the full width at half maximum of the elution peaks in seconds.
+    /// * `fwhm_mobility` - the full width at half maximum of the mobility peaks. `None` for data without ion mobility. For
+    ///   data with ion mobility, all peptides in a quadrupole window then compete, also those at another mobility.
     #[new]
-    fn new(mass_tolerance: f32, fwhm_rt: f32) -> PyResult<Self> {
-        for (name, value) in [("mass_tolerance", mass_tolerance), ("fwhm_rt", fwhm_rt)] {
+    #[pyo3(signature = (mass_tolerance, fwhm_rt, fwhm_mobility = None))]
+    fn new(mass_tolerance: f32, fwhm_rt: f32, fwhm_mobility: Option<f32>) -> PyResult<Self> {
+        let widths = [
+            ("mass_tolerance", Some(mass_tolerance)),
+            ("fwhm_rt", Some(fwhm_rt)),
+            ("fwhm_mobility", fwhm_mobility),
+        ];
+        for (name, value) in widths {
+            let Some(value) = value else { continue };
             if !(value.is_finite() && value > 0.0) {
                 return Err(PyValueError::new_err(format!(
                     "{name} must be a positive number, got {value}"
@@ -54,6 +64,7 @@ impl SignalDeconvolution {
         Ok(Self {
             mass_tolerance,
             fwhm_rt,
+            fwhm_mobility,
         })
     }
 
@@ -83,7 +94,7 @@ impl SignalDeconvolution {
         .map_err(PyValueError::new_err)?;
         let share = with_dia_data!(dia_data, |data| self
             .candidate_peaks(data, lib, candidates, &order)
-            .map(|peaks| own_evidence(data, &peaks, self.mass_tolerance)))
+            .map(|peaks| own_evidence(data, &peaks, self.mass_tolerance, self.fwhm_mobility)))
         .map_err(PyValueError::new_err)?;
         let mut in_order = vec![1.0; order.len()];
         for (&(row, _), share) in order.iter().zip(share) {
@@ -233,6 +244,7 @@ impl SignalDeconvolution {
             peaks,
             is_plausible,
             self.fwhm_rt,
+            self.fwhm_mobility,
             self.mass_tolerance,
         );
         // finite also where the probability is 0 or 1 in f64
@@ -338,11 +350,14 @@ impl SignalDeconvolution {
             .collect();
         let total: f64 = elution.iter().sum();
         let precursor_charge = lib.precursor_charge(idx).filter(|&charge| charge > 0);
+        let search = precursor.mobility_filter(DEFAULT_MOBILITY_TOLERANCE);
+        let mobility =
+            candidate.centred_mobility_filter(dia_data, &precursor, search, self.mass_tolerance);
         Ok(CandidatePeak {
             precursor_mz: precursor.mz,
             precursor_charge: precursor_charge
                 .ok_or_else(|| format!("precursor {idx} has no charge"))?,
-            mobility: precursor.mobility_filter(DEFAULT_MOBILITY_TOLERANCE),
+            mobility,
             first_cycle: candidate.cycle_start,
             apex_cycle: candidate.cycle_center,
             elution: elution.iter().map(|weight| weight / total).collect(),

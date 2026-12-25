@@ -36,7 +36,7 @@ fn own_evidence(observed: [f64; 9]) -> f64 {
 
 /// Whether more than half of the evidence for each candidate is its own.
 fn has_own_signal(run: &DIAData, peaks: &[CandidatePeak]) -> Vec<bool> {
-    let share = algorithm::own_evidence(run, peaks, TOLERANCE);
+    let share = algorithm::own_evidence(run, peaks, TOLERANCE, None);
     share.into_iter().map(|share| share > 0.5).collect()
 }
 
@@ -249,4 +249,30 @@ fn test_best_first_breaks_ties_by_the_candidate() {
 fn test_best_first_checks_its_input() {
     assert!(best_first(&[1, 2], &[0], &[0.1, 0.2]).is_err());
     assert!(best_first(&[1], &[0], &[f64::NAN]).is_err());
+}
+
+#[test]
+fn test_a_candidate_at_another_mobility_is_no_competitor() {
+    // given: two candidates with the same ions at the same time, and mobility windows that touch or not
+    let shared = ions(300.0, 6);
+    let run = run(&[(0, 2, &shared)]);
+    let peaks_at = |mobilities: [f32; 2]| {
+        mobilities.map(|mobility| CandidatePeak {
+            mobility: MobilityFilter::Window {
+                mobility,
+                tolerance: 0.01,
+            },
+            ..candidate(501.0, 2, &shared)
+        })
+    };
+
+    // when / then: only at the same mobility, the better candidate explains the signal of the other one
+    let own = |mobilities| {
+        algorithm::own_evidence(&run, &peaks_at(mobilities), TOLERANCE, Some(0.02))
+            .into_iter()
+            .map(|share| share > 0.5)
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(own([1.0, 1.0]), [true, false]);
+    assert_eq!(own([1.0, 1.1]), [true, true]);
 }

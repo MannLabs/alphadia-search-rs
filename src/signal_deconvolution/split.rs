@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use super::algorithm::{detection_limit, CandidatePeak, CompetitorIndex};
+use super::algorithm::{detection_limit, mobility_overlap, CandidatePeak, CompetitorIndex};
 use super::fit::NoiseModel;
 use super::signal::LibraryIons;
 use crate::kernel::FWHM_PER_SIGMA;
@@ -75,9 +75,10 @@ impl Split {
         peaks: Vec<CandidatePeak>,
         is_plausible: &[bool],
         fwhm_rt: f32,
+        fwhm_mobility: Option<f32>,
         mass_tolerance: f32,
     ) -> Self {
-        let index = CompetitorIndex::new(dia_data, &peaks, 0);
+        let index = CompetitorIndex::new(dia_data, &peaks, 0, fwhm_mobility);
         let rt = &dia_data.rt_index().rt;
         let apex: Vec<f32> = peaks.iter().map(|peak| rt[peak.apex_cycle]).collect();
         // the elution profile of peptide `of` in the peak window of peptide `window`: a Gaussian at its apex
@@ -99,7 +100,8 @@ impl Split {
                 let neighbours = index.overlapping(dia_data, &peaks, c);
                 let mut claims = Vec::new();
                 for &by in neighbours.iter().filter(|&&by| is_plausible[by]) {
-                    let overlap = (elution(c, by) / own_elution[by]).min(1.0);
+                    let overlap = (elution(c, by) / own_elution[by]).min(1.0)
+                        * mobility_overlap(peaks[c].mobility, peaks[by].mobility, fwhm_mobility);
                     if overlap < MIN_OVERLAP {
                         continue;
                     }

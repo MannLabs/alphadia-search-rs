@@ -52,7 +52,7 @@ fn split(run: &DIAData, mz_b: f32, apex_b: usize, is_plausible: [bool; 2]) -> Sp
         peptide(501.0, 10, &[OWN_A, SHARED]),
         peptide(mz_b, apex_b, &[OWN_B, SHARED]),
     ];
-    Split::new(run, peaks, &is_plausible, FWHM_RT, TOLERANCE)
+    Split::new(run, peaks, &is_plausible, FWHM_RT, None, TOLERANCE)
 }
 
 /// A and B in the proportion 3 : 1
@@ -137,7 +137,14 @@ fn test_the_features_describe_the_own_part() {
 #[test]
 fn test_no_signal_gives_finite_features() {
     let peaks = vec![peptide(501.0, 10, &[OWN_A])];
-    let split = Split::new(&run(0.0, 1.0, 1.0), peaks, &[true], FWHM_RT, TOLERANCE);
+    let split = Split::new(
+        &run(0.0, 1.0, 1.0),
+        peaks,
+        &[true],
+        FWHM_RT,
+        None,
+        TOLERANCE,
+    );
     assert_eq!(split.features(0), [0.0; FEATURE_NAMES.len()]);
 }
 
@@ -180,4 +187,29 @@ fn test_the_best_of_one_form_stays_at_the_same_time() {
     // the same form 0 and 14 - 10 = 4 s apart
     assert_eq!(stays(100.0, [0, 0], [0, 0], 10), [true, false]);
     assert_eq!(stays(100.0, [0, 0], [0, 0], 14), [true, true]);
+}
+
+#[test]
+fn test_only_the_signal_at_the_same_mobility_is_divided() {
+    // given: A and B in the proportion 3 : 1, with mobility peaks of a full width at half maximum of 0.02
+    let run = mixture();
+    let shares_with_b_at = |mobility_b: f32| {
+        let at = |mobility: f32| MobilityFilter::Window {
+            mobility,
+            tolerance: 0.02,
+        };
+        let mut a = peptide(501.0, 10, &[OWN_A, SHARED]);
+        let mut b = peptide(501.5, 10, &[OWN_B, SHARED]);
+        (a.mobility, b.mobility) = (at(1.0), at(mobility_b));
+        Split::new(&run, vec![a, b], &[true; 2], FWHM_RT, Some(0.02), TOLERANCE).own_share(0)
+    };
+
+    // when: B is at the mobility of A, at the edge of its window and at another mobility
+    let [same, edge, other] = [1.0, 1.02, 1.1].map(shares_with_b_at);
+
+    // then: B claims its full part, about half of it, and nothing
+    let expected = |overlap: f64| 3.0 / (3.0 + overlap);
+    assert!((same[2] - expected(1.0)).abs() < 1e-3, "{same:?}");
+    assert!((edge[2] - expected(0.51)).abs() < 1e-2, "{edge:?}");
+    assert_eq!(other, [1.0; 4]);
 }

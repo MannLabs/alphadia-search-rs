@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use super::fit::NoiseModel;
 use super::signal::{LibraryIons, PeakWindow};
 use crate::isotope::{isotope_mz, IsotopeOffset};
+use crate::kernel::FWHM_PER_SIGMA;
 use crate::traits::{DIADataTrait, MobilityFilter};
 
 /// The quadrupole isolates the isotopes of a precursor too, so its fragments are also in the windows that hold its
@@ -15,6 +16,8 @@ const LAST_ISOTOPE: IsotopeOffset = 2;
 /// The detection limit is this percentile of the raw peaks that the candidates pick up. The faintest peaks of a run are
 /// at its detection limit, and the percentile does not depend on a single peak.
 const DETECTION_LIMIT_PERCENTILE: f64 = 0.05;
+/// A competitor has at least this share of its signal in the mobility window of the candidate.
+const MIN_MOBILITY_OVERLAP: f64 = 0.01;
 const PPM: f32 = 1e-6;
 
 /// One candidate: its precursor, the cycles of its peak and its library ions.
@@ -59,9 +62,10 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],
     mass_tolerance: f32,
+    fwhm_mobility: Option<f32>,
 ) -> Vec<f64> {
     let noise = NoiseModel::new(detection_limit(dia_data, peaks, mass_tolerance));
-    let index = CompetitorIndex::new(dia_data, peaks, LAST_ISOTOPE);
+    let index = CompetitorIndex::new(dia_data, peaks, LAST_ISOTOPE, fwhm_mobility);
     (0..peaks.len())
         .into_par_iter()
         .map(|c| {
@@ -109,6 +113,7 @@ pub struct CompetitorIndex {
     members: HashMap<usize, Vec<(usize, usize)>>,
     /// Largest number of cycles of a peak
     longest_peak: usize,
+    fwhm_mobility: Option<f32>,
 }
 
 impl CompetitorIndex {
@@ -116,6 +121,7 @@ impl CompetitorIndex {
         dia_data: &T,
         peaks: &[CandidatePeak],
         last_isotope: IsotopeOffset,
+        fwhm_mobility: Option<f32>,
     ) -> Self {
         let mut members: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         for (c, peak) in peaks.iter().enumerate() {
@@ -135,6 +141,7 @@ impl CompetitorIndex {
         Self {
             members,
             longest_peak: peaks.iter().map(|p| p.elution.len()).max().unwrap_or(0),
+            fwhm_mobility,
         }
     }
 
@@ -172,14 +179,46 @@ impl CompetitorIndex {
                 .partition_point(|&(first, _)| first + self.longest_peak <= peak.first_cycle);
             let stop = candidates.partition_point(|&(first, _)| first < peak.cycle_stop());
             let in_time = candidates[start..stop].iter().map(|&(_, other)| other);
-            others.extend(
-                in_time.filter(|&other| other != c && peaks[other].cycle_stop() > peak.first_cycle),
-            );
+            others.extend(in_time.filter(|&other| {
+                other != c
+                    && peaks[other].cycle_stop() > peak.first_cycle
+                    && mobility_overlap(peak.mobility, peaks[other].mobility, self.fwhm_mobility)
+                        >= MIN_MOBILITY_OVERLAP
+            }));
         }
         others.sort_unstable();
         others.dedup();
         others
     }
+}
+
+/// The signal of a peptide with the mobility window `of` in the mobility window `window`, relative to that in its own
+/// window. Its mobility peak is a Gaussian at the centre of its window. 1 without ion mobility or `fwhm_mobility`.
+pub fn mobility_overlap(
+    window: MobilityFilter,
+    of: MobilityFilter,
+    fwhm_mobility: Option<f32>,
+) -> f64 {
+    let (
+        MobilityFilter::Window {
+            mobility,
+            tolerance,
+        },
+        MobilityFilter::Window {
+            mobility: centre,
+            tolerance: own_tolerance,
+        },
+        Some(fwhm),
+    ) = (window, of, fwhm_mobility)
+    else {
+        return 1.0;
+    };
+    let sigma = f64::from(fwhm / FWHM_PER_SIGMA);
+    let distance = f64::from(mobility - centre);
+    let below = |x: f64| 0.5 * (1.0 + libm::erf(x / (sigma * std::f64::consts::SQRT_2)));
+    let share =
+        |centre: f64, half_width: f64| below(centre + half_width) - below(centre - half_width);
+    (share(distance, f64::from(tolerance)) / share(0.0, f64::from(own_tolerance))).min(1.0)
 }
 
 /// Whether the tolerance ranges of an ion of each list overlap, so that both ions can pick up the same raw peak. Both

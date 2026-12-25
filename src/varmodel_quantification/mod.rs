@@ -56,6 +56,7 @@ impl VarModelQuantification {
         *,
         fragment_censoring_correction=false,
         reliability_asymmetry=0.0,
+        reliability_prior=6.0,
     ))]
     fn fit(
         &self,
@@ -67,6 +68,7 @@ impl VarModelQuantification {
         correlation: Option<PyReadonlyArray2<'_, f32>>,
         fragment_censoring_correction: bool,
         reliability_asymmetry: f64,
+        reliability_prior: f64,
     ) -> PyResult<Py<PyAny>> {
         let shape = intensity.shape();
         let n_runs = shape[0];
@@ -111,6 +113,7 @@ impl VarModelQuantification {
             &FitConfig {
                 fragment_censoring_correction,
                 reliability_asymmetry,
+                reliability_prior,
                 quality_exponent: if fragment_censoring_correction {
                     QUALITY_EXPONENT
                 } else {

@@ -20,6 +20,8 @@ pub struct FitConfig {
     pub quality_exponent: f64,
     /// Weight of the residuals above the fit in the reliability of a fragment, see `scale_by_reliability`; 0 turns it off.
     pub reliability_asymmetry: f64,
+    /// Weight of a reliability of 1, in runs.
+    pub reliability_prior: f64,
 }
 
 impl FitConfig {
@@ -32,6 +34,7 @@ impl FitConfig {
         fragment_censoring_correction: false,
         quality_exponent: 0.0,
         reliability_asymmetry: 0.0,
+        reliability_prior: 6.0,
     };
 }
 
@@ -129,6 +132,7 @@ pub fn fit(
                     &states[index],
                     &variances[index],
                     config.reliability_asymmetry,
+                    config.reliability_prior,
                 )
             })
             .collect();
@@ -294,17 +298,18 @@ fn measurement_variances(
     variance
 }
 
-/// Prior weight of a reliability factor of 1, in runs.
-const RELIABILITY_PRIOR: f64 = 6.0;
+/// A fragment needs this number of measurements for a reliability factor.
+const RELIABILITY_MIN_RUNS: i32 = 3;
 
 /// The variances times one reliability factor per fragment: its mean squared residual relative to the variances, shrunken
-/// towards 1. Interference only adds signal, so a residual above the fit counts `asymmetry` times and one below it
+/// towards 1 by `prior` runs. Interference only adds signal, so a residual above the fit counts `asymmetry` times and one below it
 /// `2 - asymmetry` times.
 fn scale_by_reliability(
     group: &Group,
     state: &State,
     variances: &[f64],
     asymmetry: f64,
+    prior: f64,
 ) -> Vec<f64> {
     let mut scaled = variances.to_vec();
     for ion in 0..group.n_ions {
@@ -318,9 +323,8 @@ fn scale_by_reliability(
                 n_observed += 1;
             }
         }
-        if n_observed >= 2 {
-            let factor =
-                (RELIABILITY_PRIOR + sum) / (RELIABILITY_PRIOR + f64::from(n_observed - 1));
+        if n_observed >= RELIABILITY_MIN_RUNS {
+            let factor = (prior + sum) / (prior + f64::from(n_observed - 1));
             for run in 0..group.n_runs {
                 scaled[group.index(ion, run)] *= factor;
             }

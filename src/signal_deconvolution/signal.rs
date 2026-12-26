@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::fit::MixedSpectrum;
+use crate::mz_index::MZIndex;
 use crate::traits::{DIADataTrait, QuadrupoleObservationTrait, ScanFilterOf};
 
 /// The library ions of one candidate, ordered by m/z.
@@ -12,6 +13,24 @@ pub struct LibraryIons {
     pub mz: Vec<f32>,
     /// Library intensity
     pub intensity: Vec<f32>,
+    /// The m/z indices within the mass tolerance of each ion. An ion is read in the windows of all peptides that it
+    /// competes with, and the search for its indices takes longer than to read its few peaks.
+    mz_indices: Vec<Range<usize>>,
+}
+
+impl LibraryIons {
+    /// `mass_tolerance` is the mass tolerance of the search in ppm.
+    pub fn new(mz: Vec<f32>, intensity: Vec<f32>, mz_index: &MZIndex, mass_tolerance: f32) -> Self {
+        let mz_indices = (mz
+            .iter()
+            .map(|&mz| mz_index.tolerance_range(mz, mass_tolerance)))
+        .collect();
+        Self {
+            mz,
+            intensity,
+            mz_indices,
+        }
+    }
 }
 
 /// The raw signal that a candidate was extracted from.
@@ -22,8 +41,6 @@ pub struct PeakWindow<'a, T: DIADataTrait> {
     pub first_cycle: usize,
     /// Weight of each cycle from `first_cycle` on
     pub elution: &'a [f64],
-    /// Mass tolerance of the search in ppm
-    pub mass_tolerance: f32,
 }
 
 impl<T: DIADataTrait> PeakWindow<'_, T> {
@@ -32,39 +49,31 @@ impl<T: DIADataTrait> PeakWindow<'_, T> {
     /// Two ions are one row only if they pick up the same raw peak: then the spectra compete for its intensity. An ion
     /// without a peak is a row with intensity 0, which counts against each spectrum that predicts it.
     pub fn mixed_spectrum(&self, columns: &[&LibraryIons]) -> MixedSpectrum {
-        let mut ions: Vec<(f32, f32, usize)> = columns
+        let mut ions: Vec<(f32, usize, usize)> = columns
             .iter()
             .enumerate()
-            .flat_map(|(k, ions)| {
-                let mz_and_intensity = ions.mz.iter().zip(&ions.intensity);
-                mz_and_intensity.map(move |(&mz, &intensity)| (mz, intensity, k))
-            })
+            .flat_map(|(k, ions)| (ions.mz.iter().enumerate()).map(move |(i, &mz)| (mz, k, i)))
             .collect();
         ions.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let num_columns = columns.len();
         let mut observed: Vec<f64> = Vec::with_capacity(ions.len());
-        let mut library: Vec<f64> = Vec::with_capacity(ions.len() * num_columns);
+        let mut library: Vec<(usize, usize, f64)> = Vec::with_capacity(ions.len());
         // The m/z indices below this one belong to the rows before. The tolerance ranges of the sorted ions are sorted
         // too, so an ion can only share peaks with the last row.
         let mut read_until = 0;
-        for (mz, intensity, k) in ions {
-            let range = self
-                .dia_data
-                .mz_index()
-                .tolerance_range(mz, self.mass_tolerance);
+        for (_, k, i) in ions {
+            let range = &columns[k].mz_indices[i];
             let common = range.start..read_until.clamp(range.start, range.end);
             let is_shared = !observed.is_empty() && self.intensity(common.clone()) > 0.0;
             if !is_shared {
                 observed.push(0.0);
-                library.resize(library.len() + num_columns, 0.0);
             }
             let row = observed.len() - 1;
             observed[row] += self.intensity(common.end..range.end);
-            library[row * num_columns + k] += f64::from(intensity);
+            library.push((row, k, f64::from(columns[k].intensity[i])));
             read_until = read_until.max(range.end);
         }
-        MixedSpectrum::new(observed, library, num_columns)
+        MixedSpectrum::new(observed, &library, columns.len())
     }
 
     /// Intensity of the raw peaks of the m/z indices `mz_indices`, weighted by the elution of the candidate.
@@ -76,24 +85,20 @@ impl<T: DIADataTrait> PeakWindow<'_, T> {
         sum
     }
 
-    /// The observed intensity of each of `ions`, weighted by the elution of the candidate.
-    pub fn intensities(&self, ions: &LibraryIons) -> Vec<f64> {
-        let mz_index = self.dia_data.mz_index();
-        ions.mz
-            .iter()
-            .map(|&mz| self.intensity(mz_index.tolerance_range(mz, self.mass_tolerance)))
-            .collect()
-    }
-
-    /// Intensities of the raw peaks at `ions`.
-    pub fn raw_intensities(&self, ions: &LibraryIons) -> Vec<f32> {
-        let mut intensities = Vec::new();
-        for &mz in &ions.mz {
-            let mz_index = self.dia_data.mz_index();
-            let mz_indices = mz_index.tolerance_range(mz, self.mass_tolerance);
-            self.for_each_peak(mz_indices, |_, intensity| intensities.push(intensity));
-        }
-        intensities
+    /// The observed intensity of each of `ions`, weighted by the elution of the candidate, and the intensities of their
+    /// raw peaks.
+    pub fn intensities(&self, ions: &LibraryIons) -> (Vec<f64>, Vec<f32>) {
+        let mut raw = Vec::new();
+        let mut intensity_of = |mz_indices: &Range<usize>| {
+            let mut sum = 0.0;
+            self.for_each_peak(mz_indices.clone(), |cycle, intensity| {
+                sum += self.elution[cycle] * f64::from(intensity);
+                raw.push(intensity);
+            });
+            sum
+        };
+        let weighted = ions.mz_indices.iter().map(&mut intensity_of).collect();
+        (weighted, raw)
     }
 
     fn for_each_peak(&self, mz_indices: Range<usize>, mut add_peak: impl FnMut(usize, f32)) {

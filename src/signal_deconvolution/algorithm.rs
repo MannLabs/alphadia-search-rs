@@ -1,12 +1,11 @@
 //! Finds how much of the signal of each candidate is its own. `DOCS.md` gives the model and an example.
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
 
 use super::fit::NoiseModel;
+use super::ion_index::IonIndex;
 use super::signal::{LibraryIons, PeakWindow};
-use crate::isotope::{isotope_mz, IsotopeOffset};
+use crate::isotope::IsotopeOffset;
 use crate::kernel::FWHM_PER_SIGMA;
 use crate::traits::{DIADataTrait, MobilityFilter};
 
@@ -16,9 +15,8 @@ const LAST_ISOTOPE: IsotopeOffset = 2;
 /// The detection limit is this percentile of the raw peaks that the candidates pick up. The faintest peaks of a run are
 /// at its detection limit, and the percentile does not depend on a single peak.
 const DETECTION_LIMIT_PERCENTILE: f64 = 0.05;
-/// A competitor has at least this share of its signal in the mobility window of the candidate.
-const MIN_MOBILITY_OVERLAP: f64 = 0.01;
-const PPM: f32 = 1e-6;
+/// First bits of an intensity that give its bin in the search for the percentile
+const BIN_BITS: u32 = 16;
 
 /// One candidate: its precursor, the cycles of its peak and its library ions.
 #[derive(Debug, Clone)]
@@ -38,17 +36,12 @@ impl CandidatePeak {
         self.first_cycle + self.elution.len()
     }
 
-    pub fn window<'a, T: DIADataTrait>(
-        &'a self,
-        dia_data: &'a T,
-        mass_tolerance: f32,
-    ) -> PeakWindow<'a, T> {
+    pub fn window<'a, T: DIADataTrait>(&'a self, dia_data: &'a T) -> PeakWindow<'a, T> {
         PeakWindow {
             dia_data,
             observations: dia_data.select_observations(self.precursor_mz, self.mobility),
             first_cycle: self.first_cycle,
             elution: &self.elution,
-            mass_tolerance,
         }
     }
 }
@@ -64,12 +57,20 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
     mass_tolerance: f32,
     fwhm_mobility: Option<f32>,
 ) -> Vec<f64> {
-    let noise = NoiseModel::new(detection_limit(dia_data, peaks, mass_tolerance));
-    let index = CompetitorIndex::new(dia_data, peaks, LAST_ISOTOPE, fwhm_mobility);
+    let noise = NoiseModel::new(observed_ions(dia_data, peaks).1);
+    let index = IonIndex::new(dia_data, peaks, LAST_ISOTOPE, fwhm_mobility, |c| {
+        0..peaks[c].ions.mz.len()
+    });
     (0..peaks.len())
         .into_par_iter()
         .map(|c| {
-            let competitors = index.better_competitors(dia_data, peaks, c, mass_tolerance);
+            // the tolerance ranges of both ions overlap, so both can pick up the same raw peak
+            let matches = index.matches(dia_data, peaks, c, 2.0 * mass_tolerance);
+            let mut competitors: Vec<usize> = (matches.iter())
+                .map(|found| found.other)
+                .filter(|&other| other < c)
+                .collect();
+            competitors.dedup();
             if competitors.is_empty() {
                 return 1.0;
             }
@@ -78,118 +79,58 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
                 .map(|k| &peaks[k].ions)
                 .collect();
             peaks[c]
-                .window(dia_data, mass_tolerance)
+                .window(dia_data)
                 .mixed_spectrum(&columns)
                 .own_evidence(&noise)
         })
         .collect()
 }
 
-/// Intensity below which an ion is not observed, from the raw peaks at the library ions of the candidates.
-pub fn detection_limit<T: DIADataTrait + Sync>(
+/// The observed intensity of each ion of each candidate, and the intensity below which an ion is not observed.
+pub fn observed_ions<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],
-    mass_tolerance: f32,
-) -> f64 {
-    let mut intensities: Vec<f32> = peaks
+) -> (Vec<Vec<f64>>, f64) {
+    let (observed, raw): (Vec<Vec<f64>>, Vec<Vec<f32>>) = peaks
         .par_iter()
-        .flat_map_iter(|peak| {
-            peak.window(dia_data, mass_tolerance)
-                .raw_intensities(&peak.ions)
-        })
-        .collect();
-    if intensities.is_empty() {
+        .map(|peak| peak.window(dia_data).intensities(&peak.ions))
+        .unzip();
+    (observed, detection_limit(&raw))
+}
+
+/// The percentile `DETECTION_LIMIT_PERCENTILE` of all intensities, 0 without any.
+pub fn detection_limit(raw: &[Vec<f32>]) -> f64 {
+    // The bits of positive floats have the order of the floats, so the first bits give the bin with the percentile.
+    let bin = |intensity: f32| (intensity.to_bits() >> (u32::BITS - BIN_BITS)) as usize;
+    let sizes = raw
+        .par_iter()
+        .with_min_len(raw.len() / rayon::current_num_threads() + 1)
+        .fold(
+            || vec![0usize; 1 << BIN_BITS],
+            |mut sizes, intensities| {
+                intensities.iter().for_each(|&x| sizes[bin(x)] += 1);
+                sizes
+            },
+        )
+        .reduce_with(|a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
+        .unwrap_or_default();
+    let count: usize = sizes.iter().sum();
+    if count == 0 {
         return 0.0;
     }
-    let rank = ((intensities.len() - 1) as f64 * DETECTION_LIMIT_PERCENTILE) as usize;
-    let (_, limit, _) = intensities.select_nth_unstable_by(rank, f32::total_cmp);
+    let mut rank = ((count - 1) as f64 * DETECTION_LIMIT_PERCENTILE) as usize;
+    let mut limit_bin = 0;
+    while rank >= sizes[limit_bin] {
+        rank -= sizes[limit_bin];
+        limit_bin += 1;
+    }
+    let mut in_bin: Vec<f32> = raw
+        .par_iter()
+        .flat_map_iter(|intensities| intensities.iter().copied())
+        .filter(|&intensity| bin(intensity) == limit_bin)
+        .collect();
+    let (_, limit, _) = in_bin.select_nth_unstable_by(rank, f32::total_cmp);
     f64::from(*limit)
-}
-
-/// Finds the candidates whose fragments are in the same spectra.
-pub struct CompetitorIndex {
-    /// The candidates of each quadrupole observation as (first cycle, candidate), sorted. A candidate is in each
-    /// observation that isolates one of its isotopes up to the last one of the index.
-    members: HashMap<usize, Vec<(usize, usize)>>,
-    /// Largest number of cycles of a peak
-    longest_peak: usize,
-    fwhm_mobility: Option<f32>,
-}
-
-impl CompetitorIndex {
-    pub fn new<T: DIADataTrait>(
-        dia_data: &T,
-        peaks: &[CandidatePeak],
-        last_isotope: IsotopeOffset,
-        fwhm_mobility: Option<f32>,
-    ) -> Self {
-        let mut members: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        for (c, peak) in peaks.iter().enumerate() {
-            let mut observations: Vec<usize> = (0..=last_isotope)
-                .map(|isotope| isotope_mz(peak.precursor_mz, peak.precursor_charge, isotope))
-                .flat_map(|mz| dia_data.select_observations(mz, peak.mobility))
-                .map(|(observation, _)| observation)
-                .collect();
-            observations.sort_unstable();
-            observations.dedup();
-            for observation in observations {
-                let candidates = members.entry(observation).or_default();
-                candidates.push((peak.first_cycle, c));
-            }
-        }
-        members.values_mut().for_each(|m| m.sort_unstable());
-        Self {
-            members,
-            longest_peak: peaks.iter().map(|p| p.elution.len()).max().unwrap_or(0),
-            fwhm_mobility,
-        }
-    }
-
-    /// The candidates before `c` that can explain its signal: they overlap with it, and an ion of each can pick up the
-    /// same raw peak.
-    fn better_competitors<T: DIADataTrait>(
-        &self,
-        dia_data: &T,
-        peaks: &[CandidatePeak],
-        c: usize,
-        mass_tolerance: f32,
-    ) -> Vec<usize> {
-        let mut competitors = self.overlapping(dia_data, peaks, c);
-        competitors.retain(|&other| {
-            other < c && share_an_ion(&peaks[c].ions.mz, &peaks[other].ions.mz, mass_tolerance)
-        });
-        competitors
-    }
-
-    /// The other candidates whose fragments are in an observation that `c` is read from and whose peaks overlap with
-    /// its peak in time, in ascending order.
-    pub fn overlapping<T: DIADataTrait>(
-        &self,
-        dia_data: &T,
-        peaks: &[CandidatePeak],
-        c: usize,
-    ) -> Vec<usize> {
-        let peak = &peaks[c];
-        let mut others = Vec::new();
-        for (observation, _) in dia_data.select_observations(peak.precursor_mz, peak.mobility) {
-            let Some(candidates) = self.members.get(&observation) else {
-                continue;
-            };
-            let start = candidates
-                .partition_point(|&(first, _)| first + self.longest_peak <= peak.first_cycle);
-            let stop = candidates.partition_point(|&(first, _)| first < peak.cycle_stop());
-            let in_time = candidates[start..stop].iter().map(|&(_, other)| other);
-            others.extend(in_time.filter(|&other| {
-                other != c
-                    && peaks[other].cycle_stop() > peak.first_cycle
-                    && mobility_overlap(peak.mobility, peaks[other].mobility, self.fwhm_mobility)
-                        >= MIN_MOBILITY_OVERLAP
-            }));
-        }
-        others.sort_unstable();
-        others.dedup();
-        others
-    }
 }
 
 /// The signal of a peptide with the mobility window `of` in the mobility window `window`, relative to that in its own
@@ -219,22 +160,4 @@ pub fn mobility_overlap(
     let share =
         |centre: f64, half_width: f64| below(centre + half_width) - below(centre - half_width);
     (share(distance, f64::from(tolerance)) / share(0.0, f64::from(own_tolerance))).min(1.0)
-}
-
-/// Whether the tolerance ranges of an ion of each list overlap, so that both ions can pick up the same raw peak. Both
-/// lists are sorted.
-fn share_an_ion(a: &[f32], b: &[f32], mass_tolerance: f32) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let difference = a[i] - b[j];
-        if difference.abs() <= 2.0 * mass_tolerance * PPM * a[i].max(b[j]) {
-            return true;
-        }
-        if difference < 0.0 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    false
 }

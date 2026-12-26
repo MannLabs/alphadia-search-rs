@@ -3,6 +3,7 @@
 
 mod algorithm;
 mod fit;
+mod ion_index;
 mod signal;
 mod split;
 #[cfg(test)]
@@ -10,21 +11,21 @@ mod split_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::any_dia_data::{with_dia_data, AnyDIAData};
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::isolation::{IsolatedPrecursor, OWN_WINDOW};
 use crate::isotope::{isotope_eligible_fragments, isotope_mz, MONOISOTOPIC, MPLUS1};
 use crate::kernel::FWHM_PER_SIGMA;
+use crate::precursor::Precursor;
 use crate::speclib_flat::ShortIons;
-use crate::traits::{DIADataTrait, DEFAULT_MOBILITY_TOLERANCE};
+use crate::traits::{DIADataTrait, MobilityFilter, DEFAULT_MOBILITY_TOLERANCE};
 use crate::SpecLibFlat;
 use algorithm::{own_evidence, CandidatePeak};
 use signal::LibraryIons;
@@ -92,8 +93,9 @@ impl SignalDeconvolution {
             proba.as_slice()?,
         )
         .map_err(PyValueError::new_err)?;
+        let candidates = find_candidates(candidates, &order).map_err(PyValueError::new_err)?;
         let share = with_dia_data!(dia_data, |data| self
-            .candidate_peaks(data, lib, candidates, &order)
+            .candidate_peaks(data, lib, &candidates, false)
             .map(|peaks| own_evidence(data, &peaks, self.mass_tolerance, self.fwhm_mobility)))
         .map_err(PyValueError::new_err)?;
         let mut in_order = vec![1.0; order.len()];
@@ -126,10 +128,8 @@ impl SignalDeconvolution {
                 "is_plausible and proba must have the same length",
             ));
         }
-        // in the row order of the caller
-        let mut psms = best_first(precursor_idx.as_slice()?, rank.as_slice()?, proba)
+        let psms = best_first(precursor_idx.as_slice()?, rank.as_slice()?, proba)
             .map_err(PyValueError::new_err)?;
-        psms.sort_unstable();
         with_dia_data!(dia_data, |data| self.signal_split(
             data,
             lib,
@@ -233,6 +233,30 @@ fn best_first(precursor_idx: &[u64], rank: &[u64], proba: &[f64]) -> Result<Vec<
     Ok(psms)
 }
 
+/// The candidate of each of `psms`.
+fn find_candidates<'a>(
+    candidates: &'a CandidateCollection,
+    psms: &[Psm],
+) -> Result<Vec<&'a Candidate>, String> {
+    let mut candidate_of: FxHashMap<(usize, usize), Option<&Candidate>> =
+        psms.iter().map(|&(_, key)| (key, None)).collect();
+    if candidate_of.len() < psms.len() {
+        return Err("a candidate is given more than once".to_string());
+    }
+    for candidate in candidates.iter() {
+        if let Some(slot) = candidate_of.get_mut(&(candidate.precursor_idx, candidate.rank)) {
+            *slot = Some(candidate);
+        }
+    }
+    (psms.iter())
+        .map(|(_, key)| {
+            candidate_of[key].ok_or_else(|| {
+                format!("precursor {} with rank {} is not a candidate", key.0, key.1)
+            })
+        })
+        .collect()
+}
+
 impl SignalDeconvolution {
     fn signal_split<T: DIADataTrait + Sync>(
         &self,
@@ -243,57 +267,73 @@ impl SignalDeconvolution {
         proba: &[f64],
         is_plausible: &[bool],
     ) -> Result<SignalSplit, String> {
-        let mut peaks = self.candidate_peaks(dia_data, lib, candidates, psms)?;
-        peaks
-            .par_iter_mut()
-            .zip(psms)
-            .for_each(|(peak, (_, (idx, _)))| self.add_mplus1_ions(dia_data, lib, *idx, peak));
+        // Neighbours in time compete for the same raw peaks. If they follow each other, these peaks are still in the
+        // cache of the processor.
+        let mut in_window_order: Vec<_> = (psms.iter().map(|(row, _)| *row))
+            .zip(find_candidates(candidates, psms)?)
+            .collect();
+        in_window_order.par_sort_by_cached_key(|(_, candidate)| {
+            let window = lib
+                .precursor_mz(candidate.precursor_idx)
+                .map(|mz| dia_data.select_observations(mz, MobilityFilter::Any))
+                .and_then(|observations| Some(observations.first()?.0));
+            (
+                window,
+                candidate.cycle_start,
+                candidate.precursor_idx,
+                candidate.rank,
+            )
+        });
+        let (rows, candidates): (Vec<usize>, Vec<&Candidate>) = in_window_order.into_iter().unzip();
+        let peaks = self.candidate_peaks(dia_data, lib, &candidates, true)?;
+        let is_plausible: Vec<bool> = rows.iter().map(|&row| is_plausible[row]).collect();
         let split = Split::new(
             dia_data,
             peaks,
-            is_plausible,
+            &is_plausible,
             self.fwhm_rt,
             self.fwhm_mobility,
             self.mass_tolerance,
         );
         // finite also where the probability is 0 or 1 in f64
         let logit = |p: f64| (p.max(1e-300) / (1.0 - p).max(1e-16)).ln() as f32;
-        let rows: Vec<_> = (0..psms.len())
+        let split_features: Vec<_> = (0..rows.len())
             .into_par_iter()
             .map(|c| split.features(c))
             .collect();
+        let mut twins = split.twins();
+        (twins.iter_mut()).for_each(|twins| twins.pair = twins.pair.map(|c| rows[c]));
+        let mut features = Array2::zeros((rows.len(), 1 + split::FEATURE_NAMES.len()));
+        let mut apex = vec![0.0; rows.len()];
+        for ((&row, split_features), time) in rows.iter().zip(split_features).zip(split.into_apex())
+        {
+            features[[row, 0]] = logit(proba[row]);
+            for (k, value) in split_features.into_iter().enumerate() {
+                features[[row, k + 1]] = value;
+            }
+            apex[row] = time;
+        }
         Ok(SignalSplit {
-            features: Array2::from_shape_fn(
-                (rows.len(), 1 + split::FEATURE_NAMES.len()),
-                |(c, k)| match k {
-                    0 => logit(proba[c]),
-                    _ => rows[c][k - 1],
-                },
-            ),
-            twins: split.twins(),
-            apex: split.into_apex(),
+            features,
+            twins,
+            apex,
         })
     }
 
-    /// Adds the M+1 peak of each eligible fragment to the ions of `peak`. The intensity of an ion becomes the signal
-    /// that the quadrupole window of the precursor lets through, see `crate::isolation`.
-    fn add_mplus1_ions<T: DIADataTrait>(
+    /// The m/z and intensity of the M0 and M+1 peaks of the fragments, of the M+1 peaks only the eligible ones. The
+    /// intensity is the signal that the quadrupole window of the precursor lets through, see `crate::isolation`. None
+    /// if no window isolates the precursor.
+    fn isotope_ions<T: DIADataTrait>(
         &self,
         dia_data: &T,
         lib: &SpecLibFlat,
-        precursor_idx: usize,
-        peak: &mut CandidatePeak,
-    ) {
-        let precursor = lib
-            .get_precursor_by_idx_filtered(precursor_idx, ShortIons::Keep, usize::MAX)
-            .expect("the candidate has a precursor");
-        let Some(isolated) =
-            IsolatedPrecursor::new(dia_data, precursor.mz, peak.precursor_charge, peak.mobility)
-        else {
-            return;
-        };
-        let group = lib.elution_group_members(precursor_idx);
-        let eligible = isotope_eligible_fragments(&precursor, group, self.mass_tolerance);
+        precursor: &Precursor,
+        charge: u8,
+        mobility: MobilityFilter,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let isolated = IsolatedPrecursor::new(dia_data, precursor.mz, charge, mobility)?;
+        let group = lib.elution_group_members(precursor.precursor_idx);
+        let eligible = isotope_eligible_fragments(precursor, group, self.mass_tolerance);
         let mut ions: Vec<(f32, f32)> = Vec::with_capacity(2 * eligible.len());
         for (f, &eligible) in eligible.iter().enumerate() {
             let (mz, charge) = (precursor.fragment_mz[f], precursor.fragment_charge[f]);
@@ -306,36 +346,20 @@ impl SignalDeconvolution {
             }
         }
         ions.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mz, intensity) = ions.into_iter().unzip();
-        peak.ions = LibraryIons { mz, intensity };
+        Some(ions.into_iter().unzip())
     }
 
-    /// The candidates of the PSMs `best_first`, in this order.
+    /// The peaks of `candidates`. With `with_mplus1`, their ions are `isotope_ions`.
     fn candidate_peaks<T: DIADataTrait + Sync>(
         &self,
         dia_data: &T,
         lib: &SpecLibFlat,
-        candidates: &CandidateCollection,
-        best_first: &[Psm],
+        candidates: &[&Candidate],
+        with_mplus1: bool,
     ) -> Result<Vec<CandidatePeak>, String> {
-        let mut candidate_of: HashMap<(usize, usize), Option<&Candidate>> =
-            best_first.iter().map(|&(_, key)| (key, None)).collect();
-        if candidate_of.len() < best_first.len() {
-            return Err("a candidate is given more than once".to_string());
-        }
-        for candidate in candidates.iter() {
-            if let Some(slot) = candidate_of.get_mut(&(candidate.precursor_idx, candidate.rank)) {
-                *slot = Some(candidate);
-            }
-        }
-        best_first
+        candidates
             .par_iter()
-            .map(|(_, key)| {
-                let candidate = candidate_of[key].ok_or_else(|| {
-                    format!("precursor {} with rank {} is not a candidate", key.0, key.1)
-                })?;
-                self.candidate_peak(dia_data, lib, candidate)
-            })
+            .map(|candidate| self.candidate_peak(dia_data, lib, candidate, with_mplus1))
             .collect()
     }
 
@@ -344,6 +368,7 @@ impl SignalDeconvolution {
         dia_data: &T,
         lib: &SpecLibFlat,
         candidate: &Candidate,
+        with_mplus1: bool,
     ) -> Result<CandidatePeak, String> {
         let idx = candidate.precursor_idx;
         let precursor = lib
@@ -358,22 +383,26 @@ impl SignalDeconvolution {
             })
             .collect();
         let total: f64 = elution.iter().sum();
-        let precursor_charge = lib.precursor_charge(idx).filter(|&charge| charge > 0);
+        let precursor_charge = lib
+            .precursor_charge(idx)
+            .filter(|&charge| charge > 0)
+            .ok_or_else(|| format!("precursor {idx} has no charge"))?;
         let search = precursor.mobility_filter(DEFAULT_MOBILITY_TOLERANCE);
         let mobility =
             candidate.centred_mobility_filter(dia_data, &precursor, search, self.mass_tolerance);
+        let isotope_ions = with_mplus1
+            .then(|| self.isotope_ions(dia_data, lib, &precursor, precursor_charge, mobility))
+            .flatten();
+        let (mz, intensity) =
+            isotope_ions.unwrap_or((precursor.fragment_mz, precursor.fragment_intensity));
         Ok(CandidatePeak {
             precursor_mz: precursor.mz,
-            precursor_charge: precursor_charge
-                .ok_or_else(|| format!("precursor {idx} has no charge"))?,
+            precursor_charge,
             mobility,
             first_cycle: candidate.cycle_start,
             apex_cycle: candidate.cycle_center,
             elution: elution.iter().map(|weight| weight / total).collect(),
-            ions: LibraryIons {
-                mz: precursor.fragment_mz,
-                intensity: precursor.fragment_intensity,
-            },
+            ions: LibraryIons::new(mz, intensity, dia_data.mz_index(), self.mass_tolerance),
         })
     }
 }

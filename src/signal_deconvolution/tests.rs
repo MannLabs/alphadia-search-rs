@@ -4,9 +4,13 @@
 use super::algorithm::{self, CandidatePeak};
 use super::best_first;
 use super::fit::{MixedSpectrum, NoiseModel};
+use super::ion_index::{IonIndex, Match};
 use super::signal::LibraryIons;
 use crate::dia_data::DIAData;
+use crate::mz_index::MZIndex;
 use crate::traits::MobilityFilter;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 const TOLERANCE: f32 = 7.0;
 const WINDOWS: [[f32; 2]; 2] = [[500.0, 502.0], [502.0, 504.0]];
@@ -30,8 +34,10 @@ const THREE_SHARED_IONS: [[f64; 2]; 9] = [
 ];
 
 fn own_evidence(observed: [f64; 9]) -> f64 {
-    MixedSpectrum::new(observed.to_vec(), THREE_SHARED_IONS.concat(), 2)
-        .own_evidence(&NoiseModel::new(1.0))
+    let ions: Vec<_> = (THREE_SHARED_IONS.iter().enumerate())
+        .flat_map(|(row, library)| [(row, 0, library[0]), (row, 1, library[1])])
+        .collect();
+    MixedSpectrum::new(observed.to_vec(), &ions, 2).own_evidence(&NoiseModel::new(1.0))
 }
 
 /// Whether more than half of the evidence for each candidate is its own.
@@ -72,10 +78,12 @@ fn candidate(precursor_mz: f32, first_cycle: usize, ions: &[f32]) -> CandidatePe
         apex_cycle: first_cycle + PEAK_CYCLES / 2,
         first_cycle,
         elution: vec![1.0 / PEAK_CYCLES as f64; PEAK_CYCLES],
-        ions: LibraryIons {
-            mz: ions.to_vec(),
-            intensity: vec![1.0; ions.len()],
-        },
+        ions: LibraryIons::new(
+            ions.to_vec(),
+            vec![1.0; ions.len()],
+            MZIndex::global(),
+            TOLERANCE,
+        ),
     }
 }
 
@@ -275,4 +283,83 @@ fn test_a_candidate_at_another_mobility_is_no_competitor() {
     };
     assert_eq!(own([1.0, 1.0]), [true, false]);
     assert_eq!(own([1.0, 1.1]), [true, true]);
+}
+
+#[test]
+fn test_the_ion_index_finds_the_pairs_of_a_full_comparison() {
+    // given: candidates in both windows, at all times and with peaks of different lengths, with ions close to each other
+    let mut rng = StdRng::seed_from_u64(0);
+    let data = run(&[]);
+    let peaks: Vec<CandidatePeak> = (0..60)
+        .map(|_| {
+            let mut mz: Vec<f32> = (0..20).map(|_| rng.random_range(400.0..400.2)).collect();
+            mz.sort_by(f32::total_cmp);
+            let window = WINDOWS[rng.random_range(0..WINDOWS.len())];
+            let length = rng.random_range(1..=PEAK_CYCLES);
+            let mut peak = candidate(
+                window[0] + 0.5,
+                rng.random_range(0..NUM_CYCLES - length),
+                &mz,
+            );
+            peak.elution.truncate(length);
+            peak
+        })
+        .collect();
+    let is_strong = |ion: usize| ion.is_multiple_of(3);
+
+    // when
+    let index = IonIndex::new(&data, &peaks, 0, None, |c| {
+        (0..peaks[c].ions.mz.len()).filter(|&ion| is_strong(ion))
+    });
+
+    // then
+    let mut num_matches = 0;
+    for (c, peak) in peaks.iter().enumerate() {
+        let mut expected = Vec::new();
+        for (other, other_peak) in peaks.iter().enumerate() {
+            let overlap = other != c
+                && other_peak.precursor_mz == peak.precursor_mz
+                && other_peak.first_cycle < peak.cycle_stop()
+                && peak.first_cycle < other_peak.cycle_stop();
+            for (ion, mz) in peak.ions.mz.iter().enumerate().filter(|_| overlap) {
+                let tolerance = TOLERANCE * 1e-6 * mz;
+                expected.extend(
+                    (other_peak.ions.mz.iter().enumerate())
+                        .filter(|&(i, m)| {
+                            is_strong(i) && (mz - tolerance..=mz + tolerance).contains(m)
+                        })
+                        .map(|(other_ion, _)| Match {
+                            other,
+                            ion,
+                            other_ion,
+                        }),
+                );
+            }
+        }
+        num_matches += expected.len();
+        assert_eq!(index.matches(&data, &peaks, c, TOLERANCE), expected);
+    }
+    assert!(num_matches > 1000, "{num_matches}");
+}
+
+#[test]
+fn test_the_detection_limit_is_the_percentile_of_all_intensities() {
+    // given: intensities over several orders of magnitude, also equal ones and candidates without any
+    let mut rng = StdRng::seed_from_u64(0);
+    let raw: Vec<Vec<f32>> = (0..200)
+        .map(|n| {
+            (0..n % 7)
+                .map(|_| 10f32.powf(rng.random_range(0.0..6.0)).round())
+                .collect()
+        })
+        .collect();
+
+    // when
+    let limit = algorithm::detection_limit(&raw);
+
+    // then
+    let mut sorted = raw.concat();
+    sorted.sort_by(f32::total_cmp);
+    assert_eq!(limit, f64::from(sorted[(sorted.len() - 1) / 20]));
+    assert_eq!(algorithm::detection_limit(&[Vec::new()]), 0.0);
 }

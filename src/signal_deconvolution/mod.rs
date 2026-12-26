@@ -168,18 +168,23 @@ impl SignalSplit {
         self.features.clone().into_pyarray(py)
     }
 
-    /// Whether each of the PSMs `rows` stays. `rows` holds rows of `features`, the best PSM first.
+    /// Whether each of the PSMs `rows` stays, and whether it can explain signal of other PSMs. `rows` holds rows of
+    /// `features`, the best PSM first.
     ///
     /// Of two PSMs with different `sequence` that share most of their ions, both stay only if both have signal on their
     /// other ions. Of the PSMs with the same `form` (sequence, charge and modifications without the sites) at the same
     /// time, the best one stays.
+    ///
+    /// If the signal does not tell two PSMs apart, neither stays, but one of them is there. Both can thus explain signal
+    /// of others, and belong to the PSMs that `SignalDeconvolution.own_evidence` gets.
+    #[allow(clippy::type_complexity)]
     fn resolve<'py>(
         &self,
         py: Python<'py>,
         rows: PyReadonlyArray1<'_, u64>,
         sequence: PyReadonlyArray1<'_, u64>,
         form: PyReadonlyArray1<'_, u64>,
-    ) -> PyResult<Bound<'py, PyArray1<bool>>> {
+    ) -> PyResult<(Bound<'py, PyArray1<bool>>, Bound<'py, PyArray1<bool>>)> {
         let rows: Vec<usize> = rows.as_slice()?.iter().map(|&row| row as usize).collect();
         let (sequence, form) = (sequence.as_slice()?, form.as_slice()?);
         if sequence.len() != rows.len() || form.len() != rows.len() {
@@ -190,7 +195,11 @@ impl SignalSplit {
         if rows.iter().any(|&row| row >= self.apex.len()) {
             return Err(PyValueError::new_err("a row is not a row of `features`"));
         }
-        Ok(split::resolve(&self.twins, &self.apex, &rows, sequence, form).into_pyarray(py))
+        let resolved = split::resolve(&self.twins, &self.apex, &rows, sequence, form);
+        Ok((
+            resolved.stays.into_pyarray(py),
+            resolved.explains.into_pyarray(py),
+        ))
     }
 }
 

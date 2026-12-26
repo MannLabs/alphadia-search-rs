@@ -275,8 +275,17 @@ impl Split {
     }
 }
 
-/// Which of the peptides `best_first` stay, in the same order. `sequence` and `form` hold their peptide sequence, and
-/// their sequence, charge and modifications without the sites, as numbers. `apex` has all peptides of the split.
+/// What `resolve` decides about each peptide, in the order of its input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resolved {
+    /// The peptides that stay
+    pub stays: Vec<bool>,
+    /// The peptides whose signal can be there: those that stay, and the twins that the signal does not tell apart.
+    pub explains: Vec<bool>,
+}
+
+/// Which of the peptides `best_first` stay. `sequence` and `form` hold their peptide sequence, and their sequence,
+/// charge and modifications without the sites, as numbers. `apex` has all peptides of the split.
 ///
 /// - Of two twins with different sequences, both stay if both have own evidence. Otherwise the one with the clearly
 ///   higher own evidence stays, or none.
@@ -287,31 +296,38 @@ pub fn resolve(
     best_first: &[usize],
     sequence: &[u64],
     form: &[u64],
-) -> Vec<bool> {
+) -> Resolved {
     let mut position = vec![None; apex.len()];
     for (i, &c) in best_first.iter().enumerate() {
         position[c] = Some(i);
     }
     let mut stays = vec![true; best_first.len()];
+    let mut explains = stays.clone();
     for twins in twins {
         let [Some(a), Some(b)] = twins.pair.map(|c| position[c]) else {
             continue;
         };
         let [own_a, own_b] = twins.evidence;
         if sequence[a] != sequence[b] && own_a.min(own_b) < TWIN_BOTH {
-            stays[a] &= own_a - own_b >= TWIN_MARGIN;
-            stays[b] &= own_b - own_a >= TWIN_MARGIN;
+            let a_wins = own_a - own_b >= TWIN_MARGIN;
+            let b_wins = own_b - own_a >= TWIN_MARGIN;
+            stays[a] &= a_wins;
+            stays[b] &= b_wins;
+            explains[a] &= !b_wins;
+            explains[b] &= !a_wins;
         }
     }
     let mut kept: HashMap<u64, Vec<f32>> = HashMap::new();
     for (i, &c) in best_first.iter().enumerate() {
         let times = kept.entry(form[i]).or_default();
-        stays[i] &= times.iter().all(|time| (time - apex[c]).abs() >= SAME_TIME);
+        let is_best = times.iter().all(|time| (time - apex[c]).abs() >= SAME_TIME);
+        stays[i] &= is_best;
+        explains[i] &= is_best;
         if stays[i] {
             times.push(apex[c]);
         }
     }
-    stays
+    Resolved { stays, explains }
 }
 
 /// The library intensities with sum 1.

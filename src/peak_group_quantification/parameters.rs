@@ -26,6 +26,11 @@ pub struct QuantificationParameters {
     /// of the candidates can explain is divided between them. None quantifies each candidate on its own.
     #[pyo3(get, set)]
     pub split_fwhm_rt: Option<f32>,
+
+    /// Full width at half maximum of the mobility peaks, for `split_fwhm_rt`: only candidates at the same mobility share
+    /// signal. None for data without ion mobility.
+    #[pyo3(get, set)]
+    pub split_fwhm_mobility: Option<f32>,
 }
 
 #[pymethods]
@@ -41,6 +46,7 @@ impl QuantificationParameters {
             top_k_fragments: 10000,
             fragment_isotopes: true,
             split_fwhm_rt: None,
+            split_fwhm_mobility: None,
         }
     }
 
@@ -60,6 +66,9 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("split_fwhm_rt")? {
             self.split_fwhm_rt = value.extract::<Option<f32>>()?;
+        }
+        if let Some(value) = config.get_item("split_fwhm_mobility")? {
+            self.split_fwhm_mobility = value.extract::<Option<f32>>()?;
         }
         Ok(())
     }

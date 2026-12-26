@@ -115,10 +115,17 @@ fn quantify(
     };
     let apex =
         crate::candidate::Candidate::new(0, 0, 1.0, APEX_CYCLE - 3, APEX_CYCLE, APEX_CYCLE + 3);
-    super::algorithm::quantify_precursor(&params, run, &precursor, &eligible, &apex)
-        .unwrap()
-        .filter_fragments_by_intensity(0.0)
-        .unwrap()
+    super::algorithm::quantify_precursor(
+        &params,
+        run,
+        &precursor,
+        &eligible,
+        &apex,
+        crate::traits::MobilityFilter::Any,
+    )
+    .unwrap()
+    .filter_fragments_by_intensity(0.0)
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -254,6 +261,7 @@ mod shared_signal {
     use super::quantify;
     use crate::peak_group_scoring::tests::feature_sets::{dia_data, library, FRAGMENTS};
     use crate::signal_deconvolution::split_quantified;
+    use crate::traits::MobilityFilter::{Any, Window};
 
     #[test]
     fn test_two_precursors_with_the_same_fragments_get_half_of_the_signal_each() {
@@ -263,8 +271,8 @@ mod shared_signal {
         let mut once = [quantify(&run, false)];
 
         // When: the shared signal is split
-        split_quantified(&run, &library(), &mut twice, 3.0, 7.0);
-        split_quantified(&run, &library(), &mut once, 3.0, 7.0);
+        split_quantified(&run, &library(), &mut twice, &[Any, Any], 3.0, None, 7.0);
+        split_quantified(&run, &library(), &mut once, &[Any], 3.0, None, 7.0);
 
         // Then: a precursor without a competitor keeps its signal, and two equal ones get half of it each
         let alone = quantify(&run, false).fragment_intensity;
@@ -274,6 +282,34 @@ mod shared_signal {
             for (half, all) in precursor.fragment_intensity.iter().zip(&alone) {
                 assert!((half / all - 0.5).abs() < 1e-3, "{half} of {all}");
             }
+        }
+    }
+
+    #[test]
+    fn test_precursors_at_different_mobilities_do_not_share_signal() {
+        // Given: the same precursor quantified at two mobilities
+        let run = dia_data();
+        let mut twice = [quantify(&run, false), quantify(&run, false)];
+        let window = |mobility| Window {
+            mobility,
+            tolerance: 0.02,
+        };
+
+        // When
+        split_quantified(
+            &run,
+            &library(),
+            &mut twice,
+            &[window(0.8), window(1.1)],
+            3.0,
+            Some(0.02),
+            7.0,
+        );
+
+        // Then
+        let alone = quantify(&run, false).fragment_intensity;
+        for precursor in &twice {
+            assert_eq!(precursor.fragment_intensity, alone);
         }
     }
 }

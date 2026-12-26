@@ -16,7 +16,7 @@ use crate::precursor::Precursor;
 use crate::precursor_quantified::PrecursorQuantified;
 use crate::signal_deconvolution::split_quantified;
 use crate::speclib_flat::ShortIons;
-use crate::traits::DIADataTrait;
+use crate::traits::{DIADataTrait, MobilityFilter};
 use crate::utils::calculate_fragment_mz_and_errors;
 use crate::{SpecLibFlat, SpecLibFlatQuantified};
 
@@ -35,32 +35,49 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
 ) -> SpecLibFlatQuantified {
     let start_time = Instant::now();
 
-    let mut quantified_precursors: Vec<PrecursorQuantified> = candidates
-        .par_iter()
-        .filter_map(|candidate| {
-            let precursor = lib.get_precursor_by_idx_filtered(
-                candidate.precursor_idx,
-                ShortIons::Keep,
-                params.top_k_fragments,
-            )?;
-            let isotope_eligible = if params.fragment_isotopes {
-                isotope_eligible_fragments(
+    let (mut quantified_precursors, mobility): (Vec<PrecursorQuantified>, Vec<MobilityFilter>) =
+        candidates
+            .par_iter()
+            .filter_map(|candidate| {
+                let precursor = lib.get_precursor_by_idx_filtered(
+                    candidate.precursor_idx,
+                    ShortIons::Keep,
+                    params.top_k_fragments,
+                )?;
+                let isotope_eligible = if params.fragment_isotopes {
+                    isotope_eligible_fragments(
+                        &precursor,
+                        lib.elution_group_members(precursor.precursor_idx),
+                        params.tolerance_ppm,
+                    )
+                } else {
+                    vec![false; precursor.fragment_mz.len()]
+                };
+                let mobility = candidate.centred_mobility_filter(
+                    dia_data,
                     &precursor,
-                    lib.elution_group_members(precursor.precursor_idx),
+                    precursor.mobility_filter(params.mobility_tolerance),
                     params.tolerance_ppm,
+                );
+                quantify_precursor(
+                    params,
+                    dia_data,
+                    &precursor,
+                    &isotope_eligible,
+                    candidate,
+                    mobility,
                 )
-            } else {
-                vec![false; precursor.fragment_mz.len()]
-            };
-            quantify_precursor(params, dia_data, &precursor, &isotope_eligible, candidate)
-        })
-        .collect();
+                .map(|quantified| (quantified, mobility))
+            })
+            .unzip();
     if let Some(fwhm_rt) = params.split_fwhm_rt {
         split_quantified(
             dia_data,
             lib,
             &mut quantified_precursors,
+            &mobility,
             fwhm_rt,
+            params.split_fwhm_mobility,
             params.tolerance_ppm,
         );
     }
@@ -79,7 +96,7 @@ pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     SpecLibFlatQuantified::from_precursor_quantified_vec(quantified_precursors)
 }
 
-/// Quantify one candidate. Each fragment gets an M0 row. Each fragment that `isotope_eligible` marks also gets an
+/// Quantify one candidate in its mobility window `mobility`. Each fragment gets an M0 row. Each fragment that `isotope_eligible` marks also gets an
 /// M+1 row if a window expects its signal.
 ///
 /// The XIC of a row is the sum over the own window and the other windows with an expected signal of at least
@@ -92,6 +109,7 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
     precursor: &Precursor,
     isotope_eligible: &[bool],
     candidate: &Candidate,
+    mobility: MobilityFilter,
 ) -> Option<PrecursorQuantified> {
     let (cycle_start, cycle_stop, cycle_center) = (
         candidate.cycle_start,
@@ -101,17 +119,7 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
     if cycle_stop == cycle_start || cycle_center < cycle_start || cycle_center >= cycle_stop {
         return None;
     }
-    let isolation = IsolatedPrecursor::new(
-        dia_data,
-        precursor.mz,
-        precursor.charge,
-        candidate.centred_mobility_filter(
-            dia_data,
-            precursor,
-            precursor.mobility_filter(params.mobility_tolerance),
-            params.tolerance_ppm,
-        ),
-    )?;
+    let isolation = IsolatedPrecursor::new(dia_data, precursor.mz, precursor.charge, mobility)?;
     let rows = isolation.fragment_rows(precursor, isotope_eligible, MIN_EXPECTED_SIGNAL);
     let (xic, mz) = isolation.extract(
         dia_data,

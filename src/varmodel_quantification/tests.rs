@@ -20,6 +20,7 @@ fn fit(
         intensity_library,
         precursor,
         &vec![1.0; intensity.len()],
+        None,
         n_runs,
         n_precursors,
         config,

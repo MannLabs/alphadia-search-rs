@@ -245,3 +245,65 @@ mod isolation_windows {
         assert!(both.fragment_intensity_library[0] > own.fragment_intensity_library[0]);
     }
 }
+
+#[cfg(test)]
+mod ms1 {
+    use crate::candidate::{Candidate, CandidateCollection};
+    use crate::dia_data::DIAData;
+    use crate::peak_group_quantification::{Ms1Quantity, QuantificationParameters};
+    use crate::peak_group_scoring::tests::feature_sets::{
+        dia_data, dia_data_with_ms1, library_with_isotopes, APEX_CYCLE,
+    };
+
+    /// The MS1 signal of the library precursor in the cycles `center - 3` to `center + 3`.
+    fn quantify(run: &DIAData, center: usize, ms1: bool) -> Option<Ms1Quantity> {
+        let mut params = QuantificationParameters::new();
+        params.ms1 = ms1;
+        let candidate = Candidate::new(0, 0, 1.0, center - 3, center, center + 4);
+        super::super::algorithm::quantify_generic(
+            &params,
+            run,
+            &library_with_isotopes(),
+            &CandidateCollection::from_vec(vec![candidate]),
+        )
+        .ms1_quantities()
+        .first()
+        .copied()
+    }
+
+    #[test]
+    fn test_ms1_peaks_that_elute_with_the_fragments() {
+        // Given: isotopes that elute as a triangle of the heights 1 to 5, as the fragments do
+        // When: the candidate covers the heights 2 to 5
+        let ms1 = quantify(&dia_data_with_ms1(), APEX_CYCLE, true).unwrap();
+
+        // Then: the sum over its cycles is quantified, and the profile is that of the fragments without signal in the flanks,
+        // which start two cycles next to it
+        let ratio = ms1.ms1_m0_intensity / (5.0 + 2.0 * (4.0 + 3.0 + 2.0));
+        assert!(ratio > 0.0);
+        assert!(ms1.ms1_m1_intensity > 0.0 && ms1.ms1_m1_intensity < ms1.ms1_m0_intensity);
+        assert!(ms1.ms1_m0_correlation > 0.999 && ms1.ms1_m1_correlation > 0.999);
+        assert_eq!((ms1.ms1_m0_flank, ms1.ms1_m1_flank), (0.0, 0.0));
+
+        // Then: off the apex, the flanks hold signal: the heights 5, 4, 3 and 2 after the peak, and none in the one cycle
+        // before it that the run has
+        let ms1 = quantify(&dia_data_with_ms1(), APEX_CYCLE - 5, true).unwrap();
+        let (flank, peak) = ((5.0 + 4.0 + 3.0 + 2.0) / 5.0 * 7.0, 1.0 + 2.0 + 3.0);
+        assert!((ms1.ms1_m0_intensity / ratio - peak).abs() < 1e-3);
+        assert!((ms1.ms1_m0_flank - flank / peak).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_a_run_without_ms1_scans_has_no_ms1_signal() {
+        assert_eq!(
+            quantify(&dia_data(), APEX_CYCLE, true),
+            Some(Ms1Quantity::default())
+        );
+    }
+
+    #[test]
+    fn test_ms1_is_not_quantified_by_default() {
+        assert!(!QuantificationParameters::new().ms1);
+        assert_eq!(quantify(&dia_data_with_ms1(), APEX_CYCLE, false), None);
+    }
+}

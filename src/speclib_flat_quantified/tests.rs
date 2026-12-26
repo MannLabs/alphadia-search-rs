@@ -15,6 +15,7 @@ fn test_precursor_quantified() -> PrecursorQuantified {
         cycle_start: 0,
         cycle_center: 0,
         cycle_stop: 0,
+        ms1: None,
         fragment_mz_library: vec![199.9, 299.8, 399.9],
         fragment_mz: vec![200.0, 300.0, 400.0],
         fragment_intensity: vec![10.0, 15.0, 20.0],

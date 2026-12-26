@@ -51,6 +51,13 @@ competitors is taken away: 1 if they are as strong as predicted, 0 if there is n
 - Otherwise the one with the higher `e` stays if the difference is at least 0.8.
 - Otherwise neither stays, since the signal does not tell which of them is there.
 
+One of two twins that both go is there, and its signal is too. Both therefore stay competitors in the test of the own
+evidence (`DOCS.md`). Without them, a rider on their ions would have this signal for itself. A twin that loses against a
+clearly better one does not explain anything.
+
+Peptides that differ only by isoleucine and leucine have the same ions. They are one peptide for this method: the caller
+gives only the best one of them at one time, and the same `sequence` and `form` for all of them.
+
 # Contract
 
 - Targets and decoys are treated the same; the method does not know which is which.

@@ -2,7 +2,7 @@
 
 use super::algorithm::CandidatePeak;
 use super::signal::LibraryIons;
-use super::split::{resolve, Split, FEATURE_NAMES};
+use super::split::{resolve, Resolved, Split, FEATURE_NAMES};
 use crate::dia_data::DIAData;
 use crate::traits::MobilityFilter;
 
@@ -148,11 +148,18 @@ fn test_no_signal_gives_finite_features() {
     assert_eq!(split.features(0), [0.0; FEATURE_NAMES.len()]);
 }
 
-/// Whether B, the best PSM, and A stay. All ions have the intensity 100, but the own ions of B `own_b`.
-fn stays(own_b: f32, sequence: [u64; 2], form: [u64; 2], apex_b: usize) -> Vec<bool> {
+/// What happens to B, the best PSM, and A. All ions have the intensity 100, but the own ions of B `own_b`.
+fn resolved(own_b: f32, sequence: [u64; 2], form: [u64; 2], apex_b: usize) -> Resolved {
     let split = split(&run(100.0, own_b, 100.0), 501.5, apex_b, [true, true]);
     let twins = split.twins();
     resolve(&twins, &split.into_apex(), &[1, 0], &sequence, &form)
+}
+
+/// Whether B and A stay. Only the PSMs that stay explain signal of others.
+fn stays(own_b: f32, sequence: [u64; 2], form: [u64; 2], apex_b: usize) -> Vec<bool> {
+    let resolved = resolved(own_b, sequence, form, apex_b);
+    assert_eq!(resolved.stays, resolved.explains);
+    resolved.stays
 }
 
 #[test]
@@ -174,12 +181,12 @@ fn test_neither_twin_stays_if_the_signal_does_not_tell() {
     // when / then
     let twins = split.twins();
     let apex = split.into_apex();
-    assert_eq!(
-        resolve(&twins, &apex, &[0, 1], &[0, 1], &[0, 1]),
-        [false, false]
-    );
+    let resolved = resolve(&twins, &apex, &[0, 1], &[0, 1], &[0, 1]);
+    assert_eq!(resolved.stays, [false, false]);
+    // but the signal is there, so both explain it
+    assert_eq!(resolved.explains, [true, true]);
     // and a PSM whose twin is not among the PSMs stays
-    assert_eq!(resolve(&twins, &apex, &[1], &[1], &[1]), [true]);
+    assert_eq!(resolve(&twins, &apex, &[1], &[1], &[1]).stays, [true]);
 }
 
 #[test]

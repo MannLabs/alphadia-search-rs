@@ -206,6 +206,10 @@ impl<T: DIADataTrait> IsolatedPrecursor<T> {
     }
 
     /// The XIC of each row, summed over its windows, and the intensity-weighted mean observed m/z, as rows × cycles.
+    ///
+    /// With `soft_tolerance`, the weight of a peak decreases with its mass error
+    /// (see `XicExtractor::fill_soft_rows_with_mz`).
+    #[allow(clippy::too_many_arguments)]
     pub fn extract(
         &self,
         dia_data: &T,
@@ -214,6 +218,7 @@ impl<T: DIADataTrait> IsolatedPrecursor<T> {
         cycle_start: usize,
         cycle_stop: usize,
         mass_tolerance: f32,
+        soft_tolerance: bool,
     ) -> (Array2<f32>, Array2<f32>) {
         let shape = (rows.len(), cycle_stop - cycle_start);
         let mut xic = Array2::zeros(shape);
@@ -228,14 +233,18 @@ impl<T: DIADataTrait> IsolatedPrecursor<T> {
             if window_rows.is_empty() {
                 continue;
             }
-            XicExtractor::for_observations(
+            let extractor = XicExtractor::for_observations(
                 dia_data,
                 window.observations.clone(),
                 cycle_start,
                 cycle_stop,
                 mass_tolerance,
-            )
-            .fill_rows_with_mz(&mut xic, &mut mz, window_rows);
+            );
+            if soft_tolerance {
+                extractor.fill_soft_rows_with_mz(&mut xic, &mut mz, window_rows);
+            } else {
+                extractor.fill_rows_with_mz(&mut xic, &mut mz, window_rows);
+            }
         }
         (xic, mz)
     }

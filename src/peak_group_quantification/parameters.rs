@@ -21,6 +21,10 @@ pub struct QuantificationParameters {
     /// Whether each isotope-eligible fragment gets an extra row for its M+1 peak
     #[pyo3(get, set)]
     pub fragment_isotopes: bool,
+
+    /// Whether the weight of a peak decreases with its mass error, instead of a hard limit at the mass tolerance
+    #[pyo3(get, set)]
+    pub soft_tolerance: bool,
 }
 
 #[pymethods]
@@ -35,6 +39,7 @@ impl QuantificationParameters {
             // very large number to capture them all by default
             top_k_fragments: 10000,
             fragment_isotopes: true,
+            soft_tolerance: false,
         }
     }
 
@@ -51,6 +56,9 @@ impl QuantificationParameters {
         }
         if let Some(value) = config.get_item("fragment_isotopes")? {
             self.fragment_isotopes = value.extract::<bool>()?;
+        }
+        if let Some(value) = config.get_item("soft_tolerance")? {
+            self.soft_tolerance = value.extract::<bool>()?;
         }
         Ok(())
     }

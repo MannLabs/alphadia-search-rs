@@ -551,3 +551,28 @@ mod scan_filter {
         assert!((obs.dense_mz[[0, 0]] - first_mz).abs() < 1e-3);
     }
 }
+
+#[test]
+fn test_soft_rows_weight_each_peak_by_its_mass_error() {
+    // Given: peaks 0, 1 and 3 tolerances from three fragments, and a tolerance of 10 ppm
+    let fragment_mz = [200.0, 300.0, 400.0];
+    let peaks = vec![(200.0, 1000.0), (300.003, 1000.0), (400.012, 1000.0)];
+    let dia_data = single_peak_cycle_dia_data([199.0, 201.0], 0, peaks);
+    let extractor = XicExtractor::new(&dia_data, 200.0, MobilityFilter::Any, 0, 1, 10.0);
+    let mut xic = Array2::zeros((3, 1));
+    let mut mz = Array2::zeros((3, 1));
+
+    // When: the soft rows are filled
+    extractor.fill_soft_rows_with_mz(&mut xic, &mut mz, fragment_mz.into_iter().enumerate());
+
+    // Then: the weight is that of a normal distribution, and the peak beyond the cutoff does not count
+    let one_sd = 1000.0 * (-0.5f32).exp();
+    assert!((xic[[0, 0]] - 1000.0).abs() < 5.0, "{}", xic[[0, 0]]);
+    assert!(
+        (xic[[1, 0]] - one_sd).abs() < 0.02 * one_sd,
+        "{}",
+        xic[[1, 0]]
+    );
+    assert!((mz[[1, 0]] - 300.003).abs() < 1e-3);
+    assert_eq!(xic[[2, 0]], 0.0);
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::packed_observation::stored_intensity;
 use numpy::PyArrayMethods;
 use pyo3::Python;
 
@@ -38,7 +39,8 @@ fn run_of(windows: &[Option<usize>], cycle_idx: &[Option<u32>]) -> RunFixture {
     }
 }
 
-fn assert_xic(observation: &QuadrupoleObservation, mz: f32, expected: &[f32]) {
+/// Checks the XIC within the precision of the intensity code.
+fn assert_xic(observation: &PackedObservation, mz: f32, expected: &[f32]) {
     let mut xic = Array1::<f32>::zeros(expected.len());
     observation.fill_xic_slice(
         MZIndex::global(),
@@ -48,7 +50,12 @@ fn assert_xic(observation: &QuadrupoleObservation, mz: f32, expected: &[f32]) {
         5.0,
         mz,
     );
-    assert_eq!(xic.to_vec(), expected);
+    for (value, expected_value) in xic.iter().zip(expected) {
+        assert!(
+            (value - expected_value).abs() <= expected_value * 2e-4,
+            "{xic} vs {expected:?}"
+        );
+    }
 }
 
 #[test]
@@ -80,7 +87,7 @@ fn test_build_assigns_spectrum_i_to_scan_i_mod_cycle_len_and_cycle_i_div_cycle_l
     let bin = MZIndex::global().find_closest_index(510.0);
     let (cycles, intensities) = dia_data.quadrupole_observations[1].get_slice_data(bin);
     assert_eq!(cycles, [0, 1]);
-    assert_eq!(intensities, [2000.0, 5000.0]);
+    assert_eq!(intensities, [2000.0, 5000.0].map(stored_intensity));
 }
 
 #[test]
@@ -98,7 +105,7 @@ fn test_build_sorts_the_peaks_of_a_bin_by_cycle() {
     let bin = MZIndex::global().find_closest_index(520.0);
     let (cycles, intensities) = dia_data.quadrupole_observations[0].get_slice_data(bin);
     assert_eq!(cycles, [0, 1, 2]);
-    assert_eq!(intensities, [1000.0, 2000.0, 3000.0]);
+    assert_eq!(intensities, [1000.0, 2000.0, 3000.0].map(stored_intensity));
 }
 
 #[test]
@@ -132,9 +139,7 @@ fn test_build_is_deterministic() {
         .iter()
         .zip(&second.quadrupole_observations)
     {
-        assert_eq!(a.slice_starts, b.slice_starts);
-        assert_eq!(a.cycle_indices, b.cycle_indices);
-        assert_eq!(a.intensities, b.intensities);
+        assert_eq!(a, b);
     }
 }
 

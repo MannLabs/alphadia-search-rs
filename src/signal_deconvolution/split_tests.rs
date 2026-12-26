@@ -4,6 +4,7 @@ use super::algorithm::CandidatePeak;
 use super::signal::LibraryIons;
 use super::split::{resolve, Resolved, Split, FEATURE_NAMES};
 use crate::dia_data::DIAData;
+use crate::mz_index::MZIndex;
 use crate::traits::MobilityFilter;
 
 const TOLERANCE: f32 = 7.0;
@@ -39,10 +40,12 @@ fn peptide(precursor_mz: f32, apex_cycle: usize, ions: &[[f32; 2]]) -> Candidate
         apex_cycle,
         first_cycle: apex_cycle - PEAK_CYCLES / 2,
         elution: vec![1.0 / PEAK_CYCLES as f64; PEAK_CYCLES],
-        ions: LibraryIons {
-            mz: ions.concat(),
-            intensity: vec![1.0; 2 * ions.len()],
-        },
+        ions: LibraryIons::new(
+            ions.concat(),
+            vec![1.0; 2 * ions.len()],
+            MZIndex::global(),
+            TOLERANCE,
+        ),
     }
 }
 

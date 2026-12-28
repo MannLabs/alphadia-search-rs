@@ -132,6 +132,15 @@ fn numbered_full_feature() -> CandidateFeature {
             mobility_apex_spread: 85.0,
             mobility_ms1_corr: 86.0,
         }),
+        mass_accuracy: Some(MassAccuracyFeatures {
+            mass_llr_apex: 87.0,
+            mass_llr_expected: 88.0,
+            mass_llr_z: 89.0,
+            mass_near_misses: 90.0,
+            mass_side_density: 91.0,
+            mass_hit_excess: 92.0,
+            mass_hit_surprise: 93.0,
+        }),
         ..Default::default()
     }
 }
@@ -204,7 +213,8 @@ fn test_full_feature_names_are_the_names_of_its_blocks_in_order() {
             DetectionFeatures::NAMES,
             ApexCoincidenceFeatures::NAMES,
             ScanContextFeatures::NAMES,
-            MobilityFeatures::NAMES
+            MobilityFeatures::NAMES,
+            MassAccuracyFeatures::NAMES
         ]
         .concat()
     );
@@ -226,6 +236,7 @@ fn test_calibration_leaves_out_the_features_of_the_other_blocks() {
         DetectionFeatures::NAMES,
         ApexCoincidenceFeatures::NAMES,
         ScanContextFeatures::NAMES,
+        MassAccuracyFeatures::NAMES,
     ]
     .concat()
     {
@@ -283,11 +294,12 @@ fn test_full_appends_the_ms1_and_detection_blocks_after_the_fragment_isotope_blo
     // given / when
     let names = FeatureSet::Full.feature_names();
 
-    // then: the columns before them keep their positions, and the apex-coincidence, scan-context and mobility blocks
-    // follow them
+    // then: the columns before them keep their positions, and the apex-coincidence, scan-context, mobility and
+    // mass-accuracy blocks follow them
     let num_after = ApexCoincidenceFeatures::NAMES.len()
         + ScanContextFeatures::NAMES.len()
-        + MobilityFeatures::NAMES.len();
+        + MobilityFeatures::NAMES.len()
+        + MassAccuracyFeatures::NAMES.len();
     let num_before = names.len() - 14 - num_after;
     assert_eq!(names[num_before - 1], "mminus1_intensity_share");
     assert_eq!(
@@ -295,7 +307,8 @@ fn test_full_appends_the_ms1_and_detection_blocks_after_the_fragment_isotope_blo
         [
             ApexCoincidenceFeatures::NAMES,
             ScanContextFeatures::NAMES,
-            MobilityFeatures::NAMES
+            MobilityFeatures::NAMES,
+            MassAccuracyFeatures::NAMES
         ]
         .concat()
     );

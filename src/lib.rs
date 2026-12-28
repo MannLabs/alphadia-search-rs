@@ -26,7 +26,6 @@ pub mod peak_group_selection;
 mod precursor;
 mod precursor_quantified;
 mod quadrupole_observation;
-pub mod rt_adaptation;
 mod rt_index;
 pub mod score;
 mod simd;
@@ -50,7 +49,6 @@ use crate::peak_group_quantification::{PeakGroupQuantification, QuantificationPa
 use crate::peak_group_scoring::features::CandidateFeatureCollection;
 use crate::peak_group_scoring::{FeatureSet, PeakGroupScoring, ScoringParameters};
 use crate::peak_group_selection::{PeakGroupSelection, QValueSelection, SelectionParameters};
-use crate::rt_adaptation::RtAdaptation;
 use crate::speclib_flat::SpecLibFlat;
 use crate::speclib_flat_quantified::SpecLibFlatQuantified;
 use crate::tims_dia_data::TimsDIAData;
@@ -108,7 +106,6 @@ fn alphadia_search_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CandidateCollection>()?;
     m.add_class::<CandidateFeatureCollection>()?;
     m.add_class::<CalibrationEstimator>()?;
-    m.add_class::<RtAdaptation>()?;
     m.add_class::<FragmentCompetition>()?;
     m.add_class::<PrecursorDriftCorrection>()?;
     m.add_class::<VarModelQuantification>()?;

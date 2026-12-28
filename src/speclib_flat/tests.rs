@@ -539,7 +539,7 @@ fn test_with_calibration_without_estimators_gives_the_library_values() {
     };
 
     // When: the view is calibrated without estimators
-    let calibrated = view.with_calibration(None, None, None, None).unwrap();
+    let calibrated = view.with_calibration(None, None, None, None, None).unwrap();
 
     // Then: the search values are the library values
     assert_eq!(calibrated.precursor_rt, vec![0.0, 0.5, 1.0]);
@@ -558,11 +558,17 @@ fn test_with_calibration_applies_the_estimators_to_the_library_values() {
 
     // When: the view is calibrated with the estimator for all search values
     let calibrated = view
-        .with_calibration(Some(&estimator), Some(&estimator), Some(&estimator), None)
+        .with_calibration(
+            Some(&estimator),
+            Some(&estimator),
+            Some(&estimator),
+            None,
+            None,
+        )
         .unwrap();
 
     // Then: each search value is the prediction for its library value
-    let predict = |values: &[f32]| estimator.predict_values(values).unwrap();
+    let predict = |values: &[f32]| estimator.predict_values(values, None).unwrap();
     assert_eq!(calibrated.precursor_rt, predict(&[0.5, 1.0]));
     assert_eq!(calibrated.precursor_mz, predict(&[500.0, 700.0]));
     assert_eq!(calibrated.get_precursor(0).fragment_mz, predict(&[200.0]));
@@ -631,7 +637,7 @@ fn test_isotopes_are_extracted_at_the_calibrated_precursor_mz() {
 
     // When: the precursor m/z is calibrated
     let calibrated = view
-        .with_calibration(None, Some(&estimator), None, None)
+        .with_calibration(None, Some(&estimator), None, None, None)
         .unwrap();
 
     // Then: the precursor m/z, at which the MS1 isotopes are extracted, is the search m/z
@@ -976,7 +982,7 @@ mod mobility {
 
         // When: the mobility is calibrated, and the search fills each precursor
         let calibrated = library
-            .with_calibration(None, None, None, Some(&estimator))
+            .with_calibration(None, None, None, Some(&estimator), None)
             .unwrap();
         let mut precursor = calibrated.get_precursor(0);
         let filled: Vec<f32> = (0..3)
@@ -1005,7 +1011,7 @@ mod mobility {
         let estimator = crate::calibration::CalibrationEstimator::fitted(2, &input, &target);
 
         // When: the mobility is calibrated
-        let result = library.with_calibration(None, None, None, Some(&estimator));
+        let result = library.with_calibration(None, None, None, Some(&estimator), None);
 
         // Then: it is an error, because the search cannot make a mobility window from it
         assert!(result.is_err());

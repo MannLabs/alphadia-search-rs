@@ -3,13 +3,12 @@
 //! A library is built once from [`LibraryColumns`], which hold the library values. The columns do not
 //! change after that. A [`SpecLibFlat`] is a view of these columns that selects precursors. A view also
 //! holds the values that change for each raw file and calibration: the library RT scaled to the run,
-//! and the search RT and m/z. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new
-//! view. All views share the library columns and do not copy them.
+//! and the search RT and m/z. `for_run`, `subset` and `calibrated` return a new view. All views share
+//! the library columns and do not copy them.
 
-use crate::calibration::CalibrationEstimator;
+use crate::calibration::{read_sequences, CalibrationEstimator};
 use crate::isotope::MONOISOTOPIC;
 use crate::precursor::Precursor;
-use crate::rt_adaptation::{RtAdaptation, Sequences};
 use crate::utils::{dict_array, require_c_contiguous};
 use alphabase_core::peptide::fragment::FragmentType;
 use alphabase_core::peptide::mass_calc::{MassConstants, ModificationPatterns};
@@ -84,7 +83,7 @@ struct FragmentMz {
 
 /// A view of a flat spectral library: a selection of precursors and their search values.
 ///
-/// A view does not change. `for_run`, `subset`, `with_adapted_rt` and `calibrated` return a new view.
+/// A view does not change. `for_run`, `subset` and `calibrated` return a new view.
 #[pyclass(frozen, skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct SpecLibFlat {
@@ -96,7 +95,6 @@ pub struct SpecLibFlat {
     rows: Vec<u32>,
 
     /// Library RT of the precursors in `rows`. For a view made by `for_run`, the RT is scaled to the run.
-    /// For a view made by `with_adapted_rt`, it is the calibrated RT adapted to the sequence.
     /// A calibration model learns `rt_observed` as a function of this value.
     precursor_rt_library: Vec<f32>,
 
@@ -637,54 +635,28 @@ impl SpecLibFlat {
     /// value. For each estimator that is `None`, the search value is the library value. The input of
     /// the RT estimator is the library RT of this view. Thus this view must come from `for_run`.
     ///
+    /// `sequences` has one row per precursor of this view, see `CalibrationEstimator`. An RT estimator that corrects
+    /// the RT for the sequence needs it.
+    ///
     /// Raises `ValueError` if an estimator is not fitted, or if a calibrated mobility is not finite and positive.
-    #[pyo3(signature = (rt, precursor_mz, fragment_mz, mobility = None))]
+    #[pyo3(signature = (rt, precursor_mz, fragment_mz, mobility = None, sequences = None))]
     fn calibrated(
         &self,
         rt: Option<PyRef<'_, CalibrationEstimator>>,
         precursor_mz: Option<PyRef<'_, CalibrationEstimator>>,
         fragment_mz: Option<PyRef<'_, CalibrationEstimator>>,
         mobility: Option<PyRef<'_, CalibrationEstimator>>,
+        sequences: Option<PyReadonlyArray2<'_, u8>>,
     ) -> PyResult<Self> {
+        let sequences = sequences.as_ref().map(read_sequences).transpose()?;
         self.with_calibration(
             rt.as_deref(),
             precursor_mz.as_deref(),
             fragment_mz.as_deref(),
             mobility.as_deref(),
+            sequences.as_deref(),
         )
         .map_err(PyValueError::new_err)
-    }
-
-    /// Returns a view with the library RT adapted to the run. The search values are the library values.
-    ///
-    /// The RT estimator calibrates the library RT of this view, and `adaptation` adapts it to the sequences.
-    /// `sequences` has one row per precursor of the whole library, in the order of `precursor_idx`, see
-    /// `RtAdaptation.fit`.
-    ///
-    /// Raises `ValueError` if the estimator is not fitted or the number of sequences is wrong.
-    fn with_adapted_rt(
-        &self,
-        rt: PyRef<'_, CalibrationEstimator>,
-        adaptation: PyRef<'_, RtAdaptation>,
-        sequences: PyReadonlyArray2<'_, u8>,
-    ) -> PyResult<Self> {
-        let sequences = Sequences::read(&sequences)?;
-        if sequences.len != self.data.precursor_idx.len() {
-            return Err(PyValueError::new_err(format!(
-                "the library has {} precursors, got {} sequences",
-                self.data.precursor_idx.len(),
-                sequences.len
-            )));
-        }
-        let mut view = self
-            .with_calibration(None, None, None, None)
-            .map_err(PyValueError::new_err)?;
-        let calibrated = rt
-            .predict_values(&self.precursor_rt_library)
-            .map_err(PyValueError::new_err)?;
-        view.precursor_rt_library = adaptation.adapt_rows(&sequences, &self.rows, &calibrated);
-        view.precursor_rt = view.precursor_rt_library.clone();
-        Ok(view)
     }
 
     /// Returns precursor columns of this view as a dict of numpy arrays, in the order of `precursor_idx`.
@@ -1249,10 +1221,11 @@ impl SpecLibFlat {
         precursor_mz: Option<&CalibrationEstimator>,
         fragment_mz: Option<&CalibrationEstimator>,
         mobility: Option<&CalibrationEstimator>,
+        sequences: Option<&[&[u8]]>,
     ) -> Result<Self, String> {
         let precursor_mz_library = gather_rows(&self.rows, &self.data.precursor_mz_library);
         let precursor_rt = match rt {
-            Some(estimator) => estimator.predict_values(&self.precursor_rt_library)?,
+            Some(estimator) => estimator.predict_values(&self.precursor_rt_library, sequences)?,
             None => self.precursor_rt_library.clone(),
         };
         let mobility_library: Vec<f32> = (0..self.rows.len())
@@ -1262,7 +1235,7 @@ impl SpecLibFlat {
         let precursor_mobility = match mobility {
             // A precursor without a library mobility stays NaN. The estimator has no value to calibrate.
             Some(estimator) => {
-                let predicted = estimator.predict_values(&mobility_library)?;
+                let predicted = estimator.predict_values(&mobility_library, None)?;
                 predicted
                     .iter()
                     .zip(&mobility_library)
@@ -1283,7 +1256,7 @@ impl SpecLibFlat {
         };
         let precursor_mz_estimator_given = precursor_mz.is_some();
         let precursor_mz = match precursor_mz {
-            Some(estimator) => estimator.predict_values(&precursor_mz_library)?,
+            Some(estimator) => estimator.predict_values(&precursor_mz_library, None)?,
             None => precursor_mz_library,
         };
         let fragment_mz = match fragment_mz {
@@ -1298,7 +1271,7 @@ impl SpecLibFlat {
                     offsets.push(fragment_offset(library_mz.len())?);
                 }
                 Some(FragmentMz {
-                    values: estimator.predict_values(&library_mz)?,
+                    values: estimator.predict_values(&library_mz, None)?,
                     offsets,
                 })
             }

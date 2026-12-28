@@ -1,4 +1,4 @@
-//! Ridge regression of the RT residuals on the peptide sequence. `DOCS.md` gives the model.
+//! Ridge regression of the RT residuals on the peptide sequence. `SEQUENCE.md` gives the model.
 
 use std::hash::Hasher;
 
@@ -16,22 +16,22 @@ const NUM_FEATURES: usize = LETTERS * (1 + 2 * TERMINAL);
 const PENALTY: f64 = 10.0;
 const NUM_FOLDS: usize = 5;
 const NUM_GAIN_BINS: usize = 10;
-/// Fewer identifications give no adaptation: a gain bin needs about 30.
+/// Fewer identifications give no correction: a gain bin needs about 30.
 const MIN_IDENTIFICATIONS: usize = 300;
 /// Residuals above this many robust standard deviations are left out of the fit.
 const MAX_DEVIATIONS: f64 = 5.0;
 /// Standard deviation of a normal distribution with a median absolute deviation of 1
 const SD_PER_MAD: f64 = 1.4826;
-/// The adaptation is used if it lowers the median absolute residual at least to this share.
+/// The correction is used if it lowers the median absolute residual at least to this share.
 const MAX_REMAINING_RESIDUAL: f64 = 0.95;
 
 /// An identification of the calibration
-pub struct Identification<'a> {
-    pub sequence: &'a [u8],
-    /// Calibrated RT
-    pub rt: f64,
-    /// Observed minus calibrated RT
-    pub residual: f64,
+struct Identification<'a> {
+    sequence: &'a [u8],
+    /// RT that the curve predicts
+    rt: f64,
+    /// Observed minus predicted RT
+    residual: f64,
 }
 
 /// The features of `sequence` that are 1. An amino acid that occurs several times is given several times.
@@ -49,14 +49,14 @@ fn features(sequence: &[u8]) -> impl Iterator<Item = usize> + Clone + '_ {
         })
 }
 
-/// The RT correction of a sequence in seconds
+/// The error of the curve as a linear function of the sequence
 #[derive(Clone, Debug)]
-struct Correction {
+struct Ridge {
     weights: Vec<f64>,
     intercept: f64,
 }
 
-impl Correction {
+impl Ridge {
     /// Ridge regression with an unpenalised intercept. `identifications` must not be empty.
     fn fit(identifications: &[&Identification]) -> Self {
         let n = identifications.len() as f64;
@@ -95,16 +95,16 @@ impl Correction {
     }
 }
 
-/// The share of the correction to use along the calibrated RT
+/// The share of the correction to use along the RT
 #[derive(Clone, Debug)]
 struct Gain {
-    /// Mean calibrated RT of each bin, ascending
+    /// Mean RT of each bin, ascending
     rt: Vec<f64>,
     gain: Vec<f64>,
 }
 
 impl Gain {
-    /// `corrections` are the out-of-fold corrections of the identifications.
+    /// `corrections` are the corrections of the identifications.
     fn fit(identifications: &[&Identification], corrections: &[f64]) -> Self {
         let mut order: Vec<usize> = (0..identifications.len()).collect();
         // the residual and the correction decide between identifications with the same RT, not their order
@@ -151,16 +151,26 @@ impl Gain {
     }
 }
 
-/// Adapts the calibrated RT of a run to the sequence.
+/// Corrects the RT of the curve for the sequence.
 #[derive(Clone, Debug)]
-pub struct Adaptation {
-    correction: Correction,
+pub struct SequenceCorrection {
+    /// Fit `i` leaves out the peptides of fold `i` and corrects them.
+    folds: Vec<Ridge>,
     gain: Gain,
 }
 
-impl Adaptation {
-    /// Returns the adaptation and the out-of-fold adapted RT of each identification. None if it does not help.
-    pub fn fit(identifications: &[Identification]) -> Option<(Self, Vec<f64>)> {
+impl SequenceCorrection {
+    /// Fits the correction of `rt`, the RT that the curve predicts, to the observed RT. None if it does not help.
+    pub fn fit(sequences: &[&[u8]], rt: &[f32], rt_observed: &[f32]) -> Option<Self> {
+        let identifications: Vec<Identification> = sequences
+            .iter()
+            .zip(rt.iter().zip(rt_observed))
+            .map(|(&sequence, (&rt, &observed))| Identification {
+                sequence,
+                rt: f64::from(rt),
+                residual: f64::from(observed) - f64::from(rt),
+            })
+            .collect();
         let median_residual = median_abs(identifications.iter().map(|i| i.residual))?;
         let limit = MAX_DEVIATIONS * SD_PER_MAD * median_residual;
         let is_fitted = |i: &&Identification| i.residual.abs() <= limit;
@@ -168,35 +178,28 @@ impl Adaptation {
         if fitted.len() < MIN_IDENTIFICATIONS {
             return None;
         }
-        let folds: Vec<Correction> = (0..NUM_FOLDS)
+        let folds: Vec<Ridge> = (0..NUM_FOLDS)
             .map(|fold| {
                 let others = fitted.iter().filter(|i| fold_of(i.sequence) != fold);
                 let others: Vec<&Identification> = others.copied().collect();
-                (!others.is_empty()).then(|| Correction::fit(&others))
+                (!others.is_empty()).then(|| Ridge::fit(&others))
             })
             .collect::<Option<_>>()?;
-        let out_of_fold = |i: &Identification| folds[fold_of(i.sequence)].of(i.sequence);
-
-        let corrections: Vec<f64> = fitted.iter().map(|i| out_of_fold(i)).collect();
+        let of = |i: &&Identification| folds[fold_of(i.sequence)].of(i.sequence);
+        let corrections: Vec<f64> = fitted.iter().map(of).collect();
         let gain = Gain::fit(&fitted, &corrections);
-        let shifts: Vec<f64> = identifications
+        let correction = Self { folds, gain };
+
+        let remaining = identifications
             .iter()
-            .map(|i| gain.at(i.rt) * out_of_fold(i))
-            .collect();
-        let remaining = identifications.iter().zip(&shifts);
-        let remaining = median_abs(remaining.map(|(i, shift)| i.residual - shift))?;
-        if remaining >= MAX_REMAINING_RESIDUAL * median_residual {
-            return None;
-        }
-        let adapted = identifications.iter().zip(&shifts);
-        let adapted = adapted.map(|(i, shift)| i.rt + shift).collect();
-        let correction = Correction::fit(&fitted);
-        Some((Self { correction, gain }, adapted))
+            .map(|i| i.residual - correction.of(i.sequence, i.rt));
+        let helps = median_abs(remaining)? < MAX_REMAINING_RESIDUAL * median_residual;
+        helps.then_some(correction)
     }
 
-    /// The adapted RT of a peptide with the calibrated RT `rt`.
-    pub fn adapt(&self, sequence: &[u8], rt: f64) -> f64 {
-        rt + self.gain.at(rt) * self.correction.of(sequence)
+    /// The correction in seconds of a peptide at the RT `rt` of the curve, from the fit without this peptide.
+    pub fn of(&self, sequence: &[u8], rt: f64) -> f64 {
+        self.gain.at(rt) * self.folds[fold_of(sequence)].of(sequence)
     }
 }
 

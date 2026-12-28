@@ -2,11 +2,17 @@
 //! an input property (e.g. `mz_library`) from an observed target (e.g.
 //! `mz_observed`). Port of `alphadia/calibration/estimator.py::CalibrationEstimator`.
 //!
+//! With the peptide sequences, the estimator also corrects the part of the deviation that depends on the sequence,
+//! see `SEQUENCE.md`. The RT calibration of a predicted library uses it.
+//!
 //! This is a thin calibration wrapper: it takes its two configuration values
 //! (`n_kernels` and the deviation `transform`) directly from the caller — the
 //! per-property configuration lives on the Python side, not here.
 
+use rayon::prelude::*;
+
 use crate::calibration::loess::{median_abs, percentiles, LoessRegression};
+use crate::calibration::sequence::SequenceCorrection;
 
 /// Shared LOESS hyper-parameters for all calibration estimators.
 const KERNEL_SIZE: f32 = 2.0;
@@ -24,6 +30,8 @@ pub struct CalibrationEstimator {
     n_kernels: usize,
     transform_deviation: Option<f32>,
     model: LoessRegression,
+    /// None without sequences, and if the sequence does not explain the residuals of the curve
+    sequence_correction: Option<SequenceCorrection>,
     is_fitted: bool,
     metrics: Option<(f32, f32)>, // (median_bias, median_variance)
 }
@@ -39,6 +47,7 @@ impl CalibrationEstimator {
             n_kernels,
             transform_deviation,
             model: LoessRegression::new(n_kernels, KERNEL_SIZE, POLYNOMIAL_DEGREE),
+            sequence_correction: None,
             is_fitted: false,
             metrics: None,
         }
@@ -46,6 +55,10 @@ impl CalibrationEstimator {
 
     pub fn is_fitted(&self) -> bool {
         self.is_fitted
+    }
+
+    pub fn corrects_sequences(&self) -> bool {
+        self.sequence_correction.is_some()
     }
 
     pub fn transform_deviation(&self) -> Option<f32> {
@@ -57,13 +70,20 @@ impl CalibrationEstimator {
         self.metrics
     }
 
-    /// Fit the underlying LOESS model and cache metrics. Leaves the estimator
+    /// Fit the underlying LOESS model, with `sequences` also the correction for the sequence, and cache metrics. Leaves the estimator
     /// unfitted (and returns `Err`) on degenerate input, also when it was fitted
     /// before: a failed refit must not leave the model of an earlier fit in place.
-    pub fn fit(&mut self, input: &[f32], target: &[f32]) -> Result<(), String> {
+    pub fn fit(
+        &mut self,
+        input: &[f32],
+        target: &[f32],
+        sequences: Option<&[&[u8]]>,
+    ) -> Result<(), String> {
         self.is_fitted = false;
+        self.sequence_correction = None;
         self.metrics = None;
         validate_pair(input, target)?;
+        validate_sequences(input, sequences)?;
 
         // Calibration corrects a near-identity mapping (target ≈ input, e.g.
         // observed ≈ library m/z). Fitting the *residual* `target - input` keeps the
@@ -77,31 +97,54 @@ impl CalibrationEstimator {
         model.fit(input, &residual)?;
         self.model = model;
         self.is_fitted = true;
+        if let Some(sequences) = sequences {
+            // no correction yet, so this is the curve
+            let curve = self.predict(input, None)?;
+            self.sequence_correction = SequenceCorrection::fit(sequences, &curve, target);
+        }
 
-        let dev = self.deviation(input, target)?;
+        let dev = self.deviation(input, target, sequences)?;
         self.metrics = Some((median_abs(&dev.calibrated), median_abs(&dev.residual)));
         Ok(())
     }
 
-    /// Predict calibrated values from input values (baseline + fitted residual).
+    /// Predict calibrated values from input values (baseline + fitted residual + correction for the sequence).
     ///
     /// Returns `Err` if the estimator is not fitted: the underlying model has empty
-    /// parameter vectors until `fit` succeeds, and using them would panic.
-    pub fn predict(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+    /// parameter vectors until `fit` succeeds, and using them would panic. Also returns `Err`
+    /// without the sequences that the correction needs.
+    pub fn predict(&self, input: &[f32], sequences: Option<&[&[u8]]>) -> Result<Vec<f32>, String> {
         self.require_fitted()?;
+        validate_sequences(input, sequences)?;
         let fitted_residual = self.model.predict(input);
-        Ok(input
+        let mut predicted: Vec<f32> = input
             .iter()
             .zip(&fitted_residual)
             .map(|(i, r)| i + r)
-            .collect())
+            .collect();
+        if let Some(correction) = &self.sequence_correction {
+            let sequences = sequences.ok_or("the estimator needs the sequences")?;
+            predicted
+                .par_iter_mut()
+                .zip(sequences)
+                .for_each(|(value, sequence)| {
+                    let curve = f64::from(*value);
+                    *value = (curve + correction.of(sequence, curve)) as f32;
+                });
+        }
+        Ok(predicted)
     }
 
     /// Compute observed / calibrated / residual deviations (applying the ppm
     /// transform where configured), for plotting and metrics.
-    pub fn deviation(&self, input: &[f32], target: &[f32]) -> Result<Deviation, String> {
+    pub fn deviation(
+        &self,
+        input: &[f32],
+        target: &[f32],
+        sequences: Option<&[&[u8]]>,
+    ) -> Result<Deviation, String> {
         validate_pair(input, target)?;
-        let calibrated_values = self.predict(input)?;
+        let calibrated_values = self.predict(input, sequences)?;
         let transform = self.transform_deviation;
 
         let mut observed = Vec::with_capacity(input.len());
@@ -132,7 +175,13 @@ impl CalibrationEstimator {
     ///
     /// Returns `Ok(None)` when unfitted: there are no residuals to measure, and a
     /// `0.0` would read as a perfect calibration.
-    pub fn ci(&self, input: &[f32], target: &[f32], ci: f32) -> Result<Option<f32>, String> {
+    pub fn ci(
+        &self,
+        input: &[f32],
+        target: &[f32],
+        ci: f32,
+        sequences: Option<&[&[u8]]>,
+    ) -> Result<Option<f32>, String> {
         if !(0.0..=1.0).contains(&ci) {
             return Err(format!("confidence interval must be in [0, 1], got {ci}"));
         }
@@ -142,7 +191,7 @@ impl CalibrationEstimator {
         if input.is_empty() {
             return Err("cannot compute a confidence interval on empty input".to_string());
         }
-        let dev = self.deviation(input, target)?;
+        let dev = self.deviation(input, target, sequences)?;
         let lo = 100.0 * (1.0 - ci) / 2.0;
         let hi = 100.0 * (1.0 + ci) / 2.0;
         let bounds = percentiles(&dev.residual, &[lo, hi]);
@@ -171,4 +220,15 @@ fn validate_pair(input: &[f32], target: &[f32]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_sequences(input: &[f32], sequences: Option<&[&[u8]]>) -> Result<(), String> {
+    match sequences {
+        Some(sequences) if sequences.len() != input.len() => Err(format!(
+            "input and sequences must have the same length, got {} and {}",
+            input.len(),
+            sequences.len()
+        )),
+        _ => Ok(()),
+    }
 }

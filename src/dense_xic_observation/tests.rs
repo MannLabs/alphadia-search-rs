@@ -1,5 +1,6 @@
 use super::*;
 use crate::dia_data::DIAData;
+use crate::packed_observation::tests::stored_intensity;
 
 /// One isolation window, 199-201, and 11 cycles. Only cycle 10 has peaks: 200.0 and 200.1.
 fn simple_dia_data() -> DIAData {
@@ -17,6 +18,43 @@ fn single_peak_cycle_dia_data(window: [f32; 2], cycle: usize, peaks: Vec<(f32, f
         })
         .collect();
     DIAData::from_spectra(&[window], &spectra)
+}
+
+/// Dense XIC and intensity-weighted m/z matrices: [fragment_index, cycle_index]
+struct XicMz {
+    dense_xic: Array2<f32>,
+    dense_mz: Array2<f32>,
+}
+
+fn xic_mz<T: DIADataTrait>(
+    dia_data: &T,
+    precursor_mz: f32,
+    mobility: MobilityFilter,
+    cycle_start_idx: usize,
+    cycle_stop_idx: usize,
+    mass_tolerance: f32,
+    fragment_mz: &[f32],
+) -> XicMz {
+    let extractor = XicExtractor::new(
+        dia_data,
+        precursor_mz,
+        mobility,
+        cycle_start_idx,
+        cycle_stop_idx,
+        mass_tolerance,
+    );
+    let shape = (fragment_mz.len(), extractor.num_cycles());
+    let mut dense_xic = Array2::zeros(shape);
+    let mut dense_mz = Array2::zeros(shape);
+    extractor.fill_rows_with_mz(
+        &mut dense_xic,
+        &mut dense_mz,
+        fragment_mz.iter().copied().enumerate(),
+    );
+    XicMz {
+        dense_xic,
+        dense_mz,
+    }
 }
 
 #[test]
@@ -113,8 +151,8 @@ fn test_dense_xic_mz_basic_creation() {
     let dia_data = simple_dia_data();
     let fragment_mz = vec![200.0];
 
-    // When: Creating a DenseXICMZObservation for cycles 10-12
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z for cycles 10-12
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -138,8 +176,8 @@ fn test_dense_xic_mz_intensity_values() {
     let dia_data = simple_dia_data();
     let fragment_mz = vec![200.05]; // Target m/z between the two peaks
 
-    // When: Creating a DenseXICMZObservation with high tolerance (1000 ppm)
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z with high tolerance (1000 ppm)
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -150,7 +188,10 @@ fn test_dense_xic_mz_intensity_values() {
     );
 
     // Then: Intensities should be summed and m/z should be the weighted average
-    assert_eq!(obs.dense_xic[[0, 0]], 3000.0); // 1000 + 2000
+    assert_eq!(
+        obs.dense_xic[[0, 0]],
+        stored_intensity(1000.0) + stored_intensity(2000.0)
+    );
 
     let expected_mz = (200.0 * 1000.0 + 200.1 * 2000.0) / 3000.0;
     // The weighted average will be close but affected by grid discretization
@@ -167,8 +208,8 @@ fn test_dense_xic_mz_weighted_average() {
     );
     let fragment_mz = vec![250.0];
 
-    // When: Creating a DenseXICMZObservation that matches all three peaks
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z that matches all three peaks
+    let obs = xic_mz(
         &dia_data,
         250.0,
         MobilityFilter::Any,
@@ -179,7 +220,10 @@ fn test_dense_xic_mz_weighted_average() {
     );
 
     // Then: Total intensity should be the sum and m/z should be weighted average
-    assert_eq!(obs.dense_xic[[0, 0]], 3000.0);
+    assert_eq!(
+        obs.dense_xic[[0, 0]],
+        stored_intensity(500.0) + stored_intensity(1000.0) + stored_intensity(1500.0)
+    );
 
     let expected_mz = (249.9 * 500.0 + 250.0 * 1000.0 + 250.1 * 1500.0) / 3000.0;
     // The weighted average will be close but affected by grid discretization
@@ -198,8 +242,8 @@ fn test_dense_xic_mz_zero_intensity_handling() {
     );
     let fragment_mz = vec![300.05];
 
-    // When: Creating a DenseXICMZObservation for both cycles
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z for both cycles
+    let obs = xic_mz(
         &dia_data,
         300.0,
         MobilityFilter::Any,
@@ -211,11 +255,11 @@ fn test_dense_xic_mz_zero_intensity_handling() {
 
     // Then: Zero-intensity peaks should not contribute to weighted m/z average
     // First cycle: only 300.0 with intensity 1000 (300.1 has 0 intensity)
-    assert_eq!(obs.dense_xic[[0, 0]], 1000.0);
+    assert_eq!(obs.dense_xic[[0, 0]], stored_intensity(1000.0));
     assert!((obs.dense_mz[[0, 0]] - 300.0).abs() < 2e-4);
 
     // Second cycle: only 300.1 with intensity 2000 (300.0 has 0 intensity)
-    assert_eq!(obs.dense_xic[[0, 1]], 2000.0);
+    assert_eq!(obs.dense_xic[[0, 1]], stored_intensity(2000.0));
     assert!((obs.dense_mz[[0, 1]] - 300.1).abs() < 2e-4);
 }
 
@@ -225,8 +269,8 @@ fn test_dense_xic_mz_no_matching_fragments() {
     let dia_data = simple_dia_data();
     let fragment_mz = vec![300.0]; // Fragment m/z far from any peaks
 
-    // When: Creating a DenseXICMZObservation with non-matching fragment
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z with non-matching fragment
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -250,8 +294,8 @@ fn test_dense_xic_mz_multiple_fragments() {
     let dia_data = simple_dia_data();
     let fragment_mz = vec![200.0, 200.1, 300.0]; // Two matching, one not
 
-    // When: Creating a DenseXICMZObservation with low tolerance (20 ppm)
-    let obs = DenseXICMZObservation::new(
+    // When: Extracting XICs and m/z with low tolerance (20 ppm)
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -263,11 +307,11 @@ fn test_dense_xic_mz_multiple_fragments() {
 
     // Then: Each fragment should match its corresponding peak or remain zero
     // Fragment 0: should match only the 200.0 peak
-    assert_eq!(obs.dense_xic[[0, 0]], 1000.0);
+    assert_eq!(obs.dense_xic[[0, 0]], stored_intensity(1000.0));
     assert!((obs.dense_mz[[0, 0]] - 200.0).abs() < 1e-4);
 
     // Fragment 1: should match only the 200.1 peak
-    assert_eq!(obs.dense_xic[[1, 0]], 2000.0);
+    assert_eq!(obs.dense_xic[[1, 0]], stored_intensity(2000.0));
     assert!((obs.dense_mz[[1, 0]] - 200.1).abs() < 1e-4);
 
     // Fragment 2: should not match any peaks
@@ -281,7 +325,7 @@ fn test_dense_xic_mz_single_cycle_single_fragment() {
     let dia_data = simple_dia_data();
 
     // When: Extracting a single cycle with a single fragment
-    let obs = DenseXICMZObservation::new(
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -294,7 +338,7 @@ fn test_dense_xic_mz_single_cycle_single_fragment() {
     // Then: Should produce 1x1 matrices with correct values
     assert_eq!(obs.dense_xic.shape(), &[1, 1]);
     assert_eq!(obs.dense_mz.shape(), &[1, 1]);
-    assert_eq!(obs.dense_xic[[0, 0]], 1000.0);
+    assert_eq!(obs.dense_xic[[0, 0]], stored_intensity(1000.0));
 }
 
 #[test]
@@ -303,7 +347,7 @@ fn test_dense_xic_mz_overlapping_tolerance_windows() {
     let dia_data = simple_dia_data();
 
     // When: Using high tolerance that causes both fragments to see both peaks
-    let obs = DenseXICMZObservation::new(
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -314,8 +358,14 @@ fn test_dense_xic_mz_overlapping_tolerance_windows() {
     );
 
     // Then: Both fragments should see all peaks within tolerance
-    assert_eq!(obs.dense_xic[[0, 0]], 3000.0); // Sees both peaks
-    assert_eq!(obs.dense_xic[[1, 0]], 3000.0); // Also sees both peaks
+    assert_eq!(
+        obs.dense_xic[[0, 0]],
+        stored_intensity(1000.0) + stored_intensity(2000.0)
+    ); // Sees both peaks
+    assert_eq!(
+        obs.dense_xic[[1, 0]],
+        stored_intensity(1000.0) + stored_intensity(2000.0)
+    ); // Also sees both peaks
 }
 
 #[test]
@@ -324,7 +374,7 @@ fn test_dense_xic_mz_out_of_mz_index_range() {
     let dia_data = simple_dia_data();
 
     // When: Requesting a fragment below m/z 150
-    let obs = DenseXICMZObservation::new(
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -346,7 +396,7 @@ fn test_dense_xic_mz_exact_tolerance_boundary() {
 
     // When: Using 400 ppm tolerance to match 200.0 but not 200.1
     // 200.05 ± 400ppm = 200.05 ± 0.08 = [199.97, 200.13]
-    let obs = DenseXICMZObservation::new(
+    let obs = xic_mz(
         &dia_data,
         200.0,
         MobilityFilter::Any,
@@ -357,7 +407,10 @@ fn test_dense_xic_mz_exact_tolerance_boundary() {
     );
 
     // Then: Should match both peaks within tolerance
-    assert_eq!(obs.dense_xic[[0, 0]], 3000.0);
+    assert_eq!(
+        obs.dense_xic[[0, 0]],
+        stored_intensity(1000.0) + stored_intensity(2000.0)
+    );
 }
 
 #[test]
@@ -373,7 +426,29 @@ fn test_extractor_fills_only_the_given_rows() {
     // Then: only row 2 has signal, with the intensity of the 200.1 peak
     assert_eq!(xic[[0, 0]], 0.0);
     assert_eq!(xic[[1, 0]], 0.0);
-    assert_eq!(xic[[2, 0]], 2000.0);
+    assert_eq!(xic[[2, 0]], stored_intensity(2000.0));
+}
+
+#[test]
+fn test_count_peaks_counts_the_peaks_within_the_tolerance_of_each_mz() {
+    // Given: peaks at 200.0 and 200.1 (500 ppm apart) in cycle 10 only
+    let dia_data = simple_dia_data();
+    let count = |cycles: Range<usize>, mass_tolerance: f32| {
+        XicExtractor::new(
+            &dia_data,
+            200.0,
+            MobilityFilter::Any,
+            cycles.start,
+            cycles.end,
+            mass_tolerance,
+        )
+        .count_peaks(&[200.0, 200.1, 300.0])
+    };
+
+    // When / Then: each m/z counts its own peak at 20 ppm and both at 1000 ppm, and the cycles before have none
+    assert_eq!(count(10..11, 20.0), vec![1, 1, 0]);
+    assert_eq!(count(10..11, 1000.0), vec![2, 2, 0]);
+    assert_eq!(count(0..10, 1000.0), vec![0, 0, 0]);
 }
 
 mod scan_filter {
@@ -485,8 +560,7 @@ mod scan_filter {
 
     #[test]
     fn test_xic_mz_gets_the_scan_filter_of_each_selected_observation() {
-        let obs =
-            DenseXICMZObservation::new(&MobilityEcho::new(), 500.0, MOBILITY, 0, 2, 10.0, &[300.0]);
+        let obs = xic_mz(&MobilityEcho::new(), 500.0, MOBILITY, 0, 2, 10.0, &[300.0]);
         assert_eq!(obs.dense_xic[[0, 0]], EXPECTED);
         // both observations give a peak at the first m/z index within the tolerance of 300
         let first_mz = MZIndex::global().mz[MZIndex::global().tolerance_range(300.0, 10.0).start];

@@ -17,11 +17,11 @@ use numpy::ndarray::Array2;
 use rayon::prelude::*;
 use std::ops::{Range, RangeInclusive};
 
+use crate::packed_observation::PackedObservation;
 use crate::peak_group_scoring::cross_candidate::CrossCandidateInput;
 use crate::peak_group_scoring::feature_block::feature_block;
 use crate::peak_group_scoring::features::CandidateFeature;
 use crate::peak_group_scoring::utils::finite_or_zero;
-use crate::quadrupole_observation::QuadrupoleObservation;
 
 /// Candidates of the same isolation window whose apex lies within this many cycles are compared for the rank and
 /// z-score of the window share.
@@ -53,21 +53,18 @@ pub struct WindowShareEntry {
 /// The window-share entry of one candidate.
 ///
 /// * `dense_xic` - fragment XICs, fragments x cycles, starting at cycle `cycle_start`
-/// * `median_profile` - the candidate's median elution profile over the XICs with signal
-/// * `cycle_center` - the candidate's cycle center, the apex if the median profile has no signal
+/// * `apex` - the column of the candidate's apex in `dense_xic` (`utils::profile_apex`)
 /// * `quadrupole_observation_indices` - the quadrupole observations the XICs were extracted from
 /// * `cycle_intensities` - summed MS2 intensity per quadrupole observation and cycle (`cycle_intensity_sums`)
 /// * `window_group` - the window group of the precursor, which the candidate is compared in
 pub fn window_share_entry(
     dense_xic: &Array2<f32>,
-    median_profile: &[f32],
+    apex: usize,
     cycle_start: usize,
-    cycle_center: usize,
     quadrupole_observation_indices: &[usize],
     cycle_intensities: &[Vec<f32>],
     window_group: u32,
 ) -> WindowShareEntry {
-    let apex = apex_column(median_profile, cycle_center.saturating_sub(cycle_start));
     let apex_cycle = cycle_start + apex;
     let window_intensity: f32 = quadrupole_observation_indices
         .iter()
@@ -81,18 +78,8 @@ pub fn window_share_entry(
 }
 
 /// Summed intensity of all peaks of one quadrupole observation per cycle (length = number of cycles).
-pub fn cycle_intensity_sums(quadrupole_observation: &QuadrupoleObservation) -> Vec<f32> {
-    let mut sums = vec![0.0; quadrupole_observation.num_cycles];
-    for (&cycle, &intensity) in quadrupole_observation
-        .cycle_indices
-        .iter()
-        .zip(&quadrupole_observation.intensities)
-    {
-        if let Some(sum) = sums.get_mut(cycle as usize) {
-            *sum += intensity;
-        }
-    }
-    sums
+pub fn cycle_intensity_sums(quadrupole_observation: &PackedObservation) -> Vec<f32> {
+    quadrupole_observation.cycle_intensity_sums()
 }
 
 /// The whole-run inputs of the window-share block, computed once before the candidates are scored and only if the
@@ -105,7 +92,7 @@ pub struct WindowShareRunInputs {
 }
 
 impl WindowShareRunInputs {
-    pub fn new(quadrupole_observations: &[QuadrupoleObservation]) -> Self {
+    pub fn new(quadrupole_observations: &[PackedObservation]) -> Self {
         Self {
             cycle_intensities: quadrupole_observations
                 .par_iter()
@@ -114,17 +101,6 @@ impl WindowShareRunInputs {
             window_groups: WindowGroups::of_observations(quadrupole_observations),
         }
     }
-}
-
-/// Apex of the candidate (index into the XIC columns): the maximum of the median profile, or `fallback` if the
-/// profile has no signal.
-pub fn apex_column(median_profile: &[f32], fallback: usize) -> usize {
-    median_profile
-        .iter()
-        .enumerate()
-        .filter(|(_, &v)| v > 0.0)
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(fallback, |(i, _)| i)
 }
 
 /// Share of the isolation window's MS2 intensity at the apex that the candidate's fragments carry: the summed

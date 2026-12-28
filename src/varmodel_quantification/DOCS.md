@@ -153,20 +153,8 @@ A measurement that is mostly background thus says little about the abundance and
 variance at the total intensity, the noise of which does not depend on where the ions come from. With `B = 0` the fit is
 the one above.
 
-The correction removes bias but adds the noise of the background. Background compresses only ratios that exist, so the
-correction is worth its noise for a precursor that changes between the runs, not for one that does not. The change is
-judged by its reproducibility: the fragments of a precursor, sorted by library intensity, are dealt alternately to two
-halves, and each half is fitted without background. With `a` and `b` the run quantities of the halves, relative to
-their mean over the runs and to the median precursor of every run,
-
-```text
-r[g] = 2 * sum_r a b / sum_r (a ** 2 + b ** 2),   rho[g] = 2 r / (1 + r),   0 for r <= 0
-q[g, r] = q_0[g, r] + rho[g] * (q_B[g, r] - q_0[g, r])
-```
-
-where `q_0` is the fit without and `q_B` the fit with the background. `rho` is the split-half reliability
-(Spearman-Brown) of the ratios of all fragments. It has no parameter and uses only the runs of the fit. A single run
-has no ratio and keeps `q_0`.
+The correction restores fold changes but adds the noise of the background, so the replicate precision falls. This pays
+off where compression is the larger error, as in timsTOF data.
 
 # Censored missing fragments
 

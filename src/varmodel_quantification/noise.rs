@@ -129,7 +129,7 @@ fn first_sweep_residuals(group: &Group, quantity: &[f64]) -> (Vec<Residual>, Vec
     (residuals, raw_offsets)
 }
 
-pub fn median(values: &mut [f64]) -> f64 {
+fn median(values: &mut [f64]) -> f64 {
     let n = values.len();
     let (_, &mut upper, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
     if n % 2 == 1 {

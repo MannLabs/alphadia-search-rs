@@ -26,6 +26,9 @@ use crate::{SpecLibFlat, SpecLibFlatQuantified};
 /// adds more interference than useful signal. This compresses fold changes.
 const MIN_EXPECTED_SIGNAL: f64 = 0.2;
 
+/// Width of each side of the peak that measures the background, in peak widths.
+const BACKGROUND_SIDE_WIDTHS: usize = 3;
+
 pub(super) fn quantify_generic<T: DIADataTrait + Sync>(
     params: &QuantificationParameters,
     dia_data: &T,
@@ -151,8 +154,8 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
     .filter_fragments_by_intensity(0.0)
 }
 
-/// The background of a row is the signal in one peak width next to the peak. It is the lower one of both sides,
-/// so that a neighbouring peak on one side does not count as background.
+/// The background of a row is the mean signal next to the peak, scaled to the width of the peak. It is the lower one
+/// of both sides, so that a neighbouring peak on one side does not count as background.
 fn fragment_background<T: DIADataTrait>(
     params: &QuantificationParameters,
     dia_data: &T,
@@ -163,10 +166,11 @@ fn fragment_background<T: DIADataTrait>(
     cycle_stop: usize,
 ) -> Array1<f32> {
     let n_cycles = cycle_stop - cycle_start;
+    let side_width = BACKGROUND_SIDE_WIDTHS * n_cycles;
     let last_cycle = dia_data.rt_index().rt.len();
     let sides = [
-        (cycle_start.saturating_sub(n_cycles), cycle_start),
-        (cycle_stop, (cycle_stop + n_cycles).min(last_cycle)),
+        (cycle_start.saturating_sub(side_width), cycle_start),
+        (cycle_stop, (cycle_stop + side_width).min(last_cycle)),
     ];
     sides
         .into_iter()

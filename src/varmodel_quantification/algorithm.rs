@@ -1,6 +1,5 @@
 use rayon::prelude::*;
 
-use super::background::{reliability, split_library};
 use super::dropout::{Dropout, CURVE_ROUNDS};
 use super::noise::{FitParameters, NoiseModel, VarianceCurve};
 
@@ -83,48 +82,8 @@ pub fn validate_background(background: &[f32]) -> Result<(), String> {
 
 /// `correlation` and `background` are run-major like `intensity`. They may be empty: `correlation`
 /// without quality weights, `background` for a fit without background.
-///
-/// The background moves the quantities of a precursor only as far as its ratios are reliable.
 #[allow(clippy::too_many_arguments)]
 pub fn fit(
-    intensity: &[f32],
-    intensity_library: &[f32],
-    precursor: &[usize],
-    correlation: &[f32],
-    background: &[f32],
-    n_runs: usize,
-    n_precursors: usize,
-    config: &FitConfig,
-) -> FitResult {
-    let model = |intensity_library: &[f32], background: &[f32]| {
-        fit_model(
-            intensity,
-            intensity_library,
-            precursor,
-            correlation,
-            background,
-            n_runs,
-            n_precursors,
-            config,
-        )
-    };
-    let mut result = model(intensity_library, &[]);
-    if background.is_empty() {
-        return result;
-    }
-    let corrected = model(intensity_library, background).quantity;
-    let [first, second] = split_library(intensity_library, precursor, n_precursors)
-        .map(|library| model(&library, &[]).quantity);
-    let reliability = reliability([&first, &second], n_runs, n_precursors);
-    for (index, (q, corrected)) in result.quantity.iter_mut().zip(corrected).enumerate() {
-        *q += reliability[index % n_precursors] * (corrected - *q);
-    }
-    result
-}
-
-/// The fit with the full `background`.
-#[allow(clippy::too_many_arguments)]
-pub fn fit_model(
     intensity: &[f32],
     intensity_library: &[f32],
     precursor: &[usize],

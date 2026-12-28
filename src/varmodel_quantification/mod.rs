@@ -1,5 +1,4 @@
 mod algorithm;
-mod background;
 mod dropout;
 mod noise;
 #[cfg(test)]
@@ -41,9 +40,8 @@ impl VarModelQuantification {
     /// `correlation` has the shape of `intensity` and values in [0, 1]; it is required with, and
     /// only used by, `fragment_censoring_correction`.
     ///
-    /// `background` has the shape of `intensity`: the background that each intensity contains. It
-    /// moves the quantities of a precursor as far as its ratios are reliable. Without it, or where it
-    /// is 0, an intensity is all peptide signal.
+    /// `background` has the shape of `intensity`: the background that each intensity contains.
+    /// Without it, or where it is 0, an intensity is all peptide signal.
     ///
     /// This method borrows the arrays and does not copy them. The arrays must therefore be
     /// C-contiguous.

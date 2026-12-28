@@ -1,4 +1,4 @@
-use crate::quadrupole_observation::add_peak_with_mz;
+use crate::packed_observation::add_peak_with_mz;
 use crate::traits::{DIADataTrait, MobilityFilter, QuadrupoleObservationTrait, ScanFilterOf};
 use numpy::ndarray::Array2;
 use std::ops::Range;
@@ -25,6 +25,23 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
         Self {
             dia_data,
             observations: dia_data.select_observations(precursor_mz, mobility),
+            cycle_start_idx,
+            cycle_stop_idx,
+            mass_tolerance,
+        }
+    }
+
+    /// The extractor for the given quadrupole observations.
+    pub fn for_observations(
+        dia_data: &'a T,
+        observations: Vec<(usize, ScanFilterOf<T>)>,
+        cycle_start_idx: usize,
+        cycle_stop_idx: usize,
+        mass_tolerance: f32,
+    ) -> Self {
+        Self {
+            dia_data,
+            observations,
             cycle_start_idx,
             cycle_stop_idx,
             mass_tolerance,
@@ -69,6 +86,16 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
         });
     }
 
+    /// The number of peaks within the mass tolerance of each m/z, over the cycles and quadrupole observations of the
+    /// extractor.
+    pub fn count_peaks(&self, mz: &[f32]) -> Vec<u32> {
+        let mut num_peaks = vec![0; mz.len()];
+        self.for_each_row_peak(mz.iter().copied().enumerate(), |row, _, _, _| {
+            num_peaks[row] += 1
+        });
+        num_peaks
+    }
+
     /// Calls `add_peak(row, cycle - cycle_start_idx, intensity, mz_idx)` for every peak within the mass tolerance of
     /// each (row, m/z) pair of `rows`, in the cycles and quadrupole observations of the extractor.
     fn for_each_row_peak<I>(&self, rows: I, mut add_peak: impl FnMut(usize, usize, f32, usize))
@@ -96,24 +123,10 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     }
 }
 
-/// Encapsulates a dense XIC matrix with metadata about its construction
+/// A dense XIC matrix
 pub struct DenseXICObservation {
     /// Dense XIC matrix: [fragment_index, cycle_index] -> intensity
     pub dense_xic: Array2<f32>,
-
-    /// Indices of observations that contributed to this dense XIC
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub contributing_obs_indices: Vec<usize>,
-
-    /// Cycle range metadata
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub cycle_start_idx: usize,
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub cycle_stop_idx: usize,
-
-    /// Mass tolerance used for extraction
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub mass_tolerance: f32,
 }
 
 impl DenseXICObservation {
@@ -142,81 +155,7 @@ impl DenseXICObservation {
         let mut dense_xic = Array2::zeros((fragment_mz.len(), extractor.num_cycles()));
         extractor.fill_rows(&mut dense_xic, fragment_mz.iter().copied().enumerate());
 
-        Self {
-            dense_xic,
-            contributing_obs_indices: extractor.into_obs_indices(),
-            cycle_start_idx,
-            cycle_stop_idx,
-            mass_tolerance,
-        }
-    }
-}
-
-/// Encapsulates dense XIC and m/z matrices with metadata about their construction
-#[allow(dead_code)]
-pub struct DenseXICMZObservation {
-    /// Dense XIC matrix: [fragment_index, cycle_index] -> intensity
-    pub dense_xic: Array2<f32>,
-
-    /// Dense m/z matrix: [fragment_index, cycle_index] -> m/z
-    pub dense_mz: Array2<f32>,
-
-    /// Indices of observations that contributed to this dense XIC
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub contributing_obs_indices: Vec<usize>,
-
-    /// Cycle range metadata
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub cycle_start_idx: usize,
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub cycle_stop_idx: usize,
-
-    /// Mass tolerance used for extraction
-    #[allow(dead_code)] // Metadata for debugging/analysis
-    pub mass_tolerance: f32,
-}
-
-impl DenseXICMZObservation {
-    /// Create a new DenseXICMZObservation from DIA data and parameters
-    ///
-    /// This constructor pattern allows for zero-cost abstractions and full
-    /// compiler optimization through monomorphization.
-    #[inline]
-    #[allow(dead_code)]
-    pub fn new<T: DIADataTrait>(
-        dia_data: &T,
-        precursor_mz: f32,
-        mobility: MobilityFilter,
-        cycle_start_idx: usize,
-        cycle_stop_idx: usize,
-        mass_tolerance: f32,
-        fragment_mz: &[f32], // Use slice for better performance
-    ) -> Self {
-        let extractor = XicExtractor::new(
-            dia_data,
-            precursor_mz,
-            mobility,
-            cycle_start_idx,
-            cycle_stop_idx,
-            mass_tolerance,
-        );
-        let shape = (fragment_mz.len(), extractor.num_cycles());
-        let mut dense_xic = Array2::zeros(shape);
-        let mut dense_mz = Array2::zeros(shape);
-        extractor.fill_rows_with_mz(
-            &mut dense_xic,
-            &mut dense_mz,
-            fragment_mz.iter().copied().enumerate(),
-        );
-
-        Self {
-            dense_xic,
-            dense_mz,
-            contributing_obs_indices: extractor.into_obs_indices(),
-            cycle_start_idx,
-            cycle_stop_idx,
-            mass_tolerance,
-        }
+        Self { dense_xic }
     }
 }
 

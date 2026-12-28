@@ -8,16 +8,19 @@
 //! and predicted intensities. Here they are measured on the fragments that selection extracts, with their library
 //! intensities. The ranker is fitted to the run (`ranker`), which takes up part of that difference.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use numpy::ndarray::Array2;
 
 use crate::constants::{FragmentType, ISOTOPE_SPACING, PROTON_MASS};
 use crate::dia_data::Ms1Data;
+use crate::packed_observation::add_peak_with_mz;
 use crate::precursor::Precursor;
-use crate::quadrupole_observation::add_peak_with_mz;
 use crate::traits::{DIADataTrait, MobilityFilter, QuadrupoleObservationTrait, ScanFilterOf};
 
+/// The mass error of a fragment is read where it is highest within this many cycles of the apex. The m/z of the
+/// traces is not read elsewhere.
+pub const MZ_REACH: usize = 1;
 /// Cycles on each side of the apex that the elution profile of a peak spans.
 const SHAPE: usize = 3;
 /// The strongest fragments by library intensity, whose presence and co-elution are counted apart.
@@ -77,51 +80,64 @@ pub const RT_ERROR: usize = 15;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ApexFeatures(pub [f32; NAMES.len()]);
 
-/// The total intensity and the number of peaks of every scan of the quadrupole observations, each computed once,
-/// when a precursor first reads it. A scan is a cycle of an observation.
-pub struct ScanTotals {
-    /// per observation, per cycle (total intensity, number of peaks)
-    observations: Vec<OnceLock<Vec<(f32, u32)>>>,
+/// Per cycle of a quadrupole observation, the total intensity and the number of the peaks that a scan filter keeps.
+type CycleTotals = Arc<OnceLock<Vec<(f32, u32)>>>;
+
+/// The total intensity and the number of peaks of the cycles of the quadrupole observations, each computed once, when
+/// a precursor first reads it.
+///
+/// On data with ion mobility, the peaks of an observation that belong to a precursor depend on its scan filter, so
+/// the totals are kept per scan filter. An observation has few of them: one per set of its isolation windows that
+/// hold a precursor.
+pub struct ScanTotals<T: DIADataTrait> {
+    /// per observation, the totals of the scan filters that were read
+    observations: Vec<RwLock<Vec<(ScanFilterOf<T>, CycleTotals)>>>,
 }
 
-impl ScanTotals {
-    pub fn new<T: DIADataTrait>(dia_data: &T) -> Self {
+impl<T: DIADataTrait> ScanTotals<T> {
+    pub fn new(dia_data: &T) -> Self {
         Self {
             observations: (0..dia_data.quadrupole_observations().len())
-                .map(|_| OnceLock::new())
+                .map(|_| RwLock::new(Vec::new()))
                 .collect(),
         }
     }
 
-    /// The total intensity and the number of peaks of `cycle` summed over `observations`.
-    fn at<T: DIADataTrait>(
-        &self,
-        dia_data: &T,
-        observations: &[(usize, ScanFilterOf<T>)],
-        cycle: usize,
-    ) -> (f32, u32) {
-        let num_cycles = dia_data.rt_index().len();
-        let num_mz = dia_data.mz_index().len();
-        observations
-            .iter()
-            .map(|(obs_idx, scan_filter)| {
-                let totals = self.observations[*obs_idx].get_or_init(|| {
-                    let mut totals = vec![(0.0, 0); num_cycles];
-                    dia_data.quadrupole_observations()[*obs_idx].for_each_peak(
-                        scan_filter,
-                        0..num_mz,
-                        0,
-                        num_cycles,
-                        |cycle, intensity, _| {
-                            totals[cycle].0 += intensity;
-                            totals[cycle].1 += 1;
-                        },
-                    );
-                    totals
-                });
-                totals[cycle]
+    /// The totals of the cycles of observation `obs_idx` within `scan_filter`.
+    fn of(&self, dia_data: &T, obs_idx: usize, scan_filter: &ScanFilterOf<T>) -> CycleTotals {
+        let find = |known: &[(ScanFilterOf<T>, CycleTotals)]| {
+            known
+                .iter()
+                .find(|(filter, _)| filter == scan_filter)
+                .map(|(_, totals)| totals.clone())
+        };
+        let known = find(&self.observations[obs_idx].read().expect("no thread panics"));
+        let totals = known.unwrap_or_else(|| {
+            let mut known = self.observations[obs_idx]
+                .write()
+                .expect("no thread panics");
+            find(&known).unwrap_or_else(|| {
+                known.push((scan_filter.clone(), CycleTotals::default()));
+                known[known.len() - 1].1.clone()
             })
-            .fold((0.0, 0), |(a, b), (c, d)| (a + c, b + d))
+        });
+        // outside the lock of the observation: other scan filters are not held up by the pass over its peaks
+        totals.get_or_init(|| {
+            let num_cycles = dia_data.rt_index().len();
+            let mut totals = vec![(0.0, 0); num_cycles];
+            dia_data.quadrupole_observations()[obs_idx].for_each_peak(
+                scan_filter,
+                0..dia_data.mz_index().len(),
+                0,
+                num_cycles,
+                |cycle, intensity, _| {
+                    totals[cycle].0 += intensity;
+                    totals[cycle].1 += 1;
+                },
+            );
+            totals
+        });
+        totals
     }
 }
 
@@ -132,9 +148,11 @@ pub struct PrecursorTraces<'a> {
     pub charge: u8,
     /// fragment traces: [fragment, cycle], the cycles of the run from `cycle_start`
     pub xic: &'a Array2<f32>,
-    /// intensity-weighted m/z of `xic`
+    /// intensity-weighted m/z of `xic`, needed within MZ_REACH cycles of the apexes only
     pub mz: &'a Array2<f32>,
     pub cycle_start: usize,
+    /// the ion mobility range of `xic`, in which the MS1 peaks are read too
+    pub mobility: MobilityFilter,
     /// MS2 and MS1 mass tolerances in ppm; a feature of a missing mass error is the tolerance
     pub mass_tolerance: f32,
     pub ms1_mass_tolerance: f32,
@@ -162,7 +180,9 @@ fn cosines(xic: &Array2<f32>, predicted: &[f32], weight: f32) -> Cosines {
     let mut observed = vec![0f32; width];
     for (i, &p) in predicted.iter().enumerate() {
         let trace = xic.row(i);
-        let trace = trace.as_slice().expect("a row of an owned standard-layout array");
+        let trace = trace
+            .as_slice()
+            .expect("a row of an owned standard-layout array");
         for t in 0..width {
             let seen = summed(trace, t);
             cosine[t] += (p * seen).sqrt();
@@ -225,7 +245,12 @@ fn ms1_traces<O: QuadrupoleObservationTrait>(
     charge: u8,
     rt: f32,
     tolerance: f32,
-) -> ([[f32; 2 * SHAPE + 1]; 4], [[f32; 2 * SHAPE + 1]; 4], usize, usize) {
+) -> (
+    [[f32; 2 * SHAPE + 1]; 4],
+    [[f32; 2 * SHAPE + 1]; 4],
+    usize,
+    usize,
+) {
     let scans = ms1.rt_values.len();
     let after = ms1
         .rt_values
@@ -268,7 +293,7 @@ fn ms1_traces<O: QuadrupoleObservationTrait>(
 /// descending dot-product score.
 pub fn apex_features<T: DIADataTrait>(
     dia_data: &T,
-    scan_totals: &ScanTotals,
+    scan_totals: &ScanTotals<T>,
     traces: &PrecursorTraces,
     apexes: &[usize],
 ) -> Vec<ApexFeatures> {
@@ -298,9 +323,12 @@ pub fn apex_features<T: DIADataTrait>(
     } = cosines(xic, predicted, weight);
     let rt = &dia_data.rt_index().rt;
     let cycle_seconds = dia_data.rt_index().delta_t();
-    let observations = dia_data.select_observations(precursor.mz, MobilityFilter::Any);
-    let mobility = precursor.mobility_filter(f32::INFINITY);
-    let ms1 = dia_data.ms1(mobility);
+    let totals: Vec<CycleTotals> = dia_data
+        .select_observations(precursor.mz, MobilityFilter::Any)
+        .iter()
+        .map(|(obs_idx, scan_filter)| scan_totals.of(dia_data, *obs_idx, scan_filter))
+        .collect();
+    let ms1 = dia_data.ms1(traces.mobility);
     let mz_index = dia_data.mz_index();
     let neutral = (precursor.mz - PROTON_MASS) * traces.charge as f32;
     let ladder_len = precursor.naa as usize + 1;
@@ -379,7 +407,7 @@ pub fn apex_features<T: DIADataTrait>(
                 } else {
                     0.0
                 };
-                let nearest = (t.saturating_sub(1)..(t + 2).min(width))
+                let nearest = (t.saturating_sub(MZ_REACH)..(t + MZ_REACH + 1).min(width))
                     .max_by(|&a, &b| trace(i)[a].total_cmp(&trace(i)[b]))
                     .expect("the apex is a column of the traces");
                 let target = precursor.fragment_mz[i];
@@ -390,7 +418,10 @@ pub fn apex_features<T: DIADataTrait>(
             }
             deviations.sort_unstable_by(|a, b| a.total_cmp(b));
             let cycle = traces.cycle_start + t;
-            let (scan_total, scan_peaks) = scan_totals.at(dia_data, &observations, cycle);
+            let (scan_total, scan_peaks) = totals
+                .iter()
+                .map(|totals| totals.get().expect("the totals are computed when read")[cycle])
+                .fold((0.0, 0), |(a, b), (c, d)| (a + c, b + d));
             let series_cosine = |[p, seen, both]: [f32; 3]| {
                 if p > 0.0 && seen > 0.0 {
                     both / (p * seen).sqrt()
@@ -462,7 +493,10 @@ pub fn apex_features<T: DIADataTrait>(
                 cosine[t],
                 covered / weight,
                 matched as f32 / num_ions,
-                strongest.iter().filter(|&&i| summed(trace(i), t) > 0.0).count() as f32
+                strongest
+                    .iter()
+                    .filter(|&&i| summed(trace(i), t) > 0.0)
+                    .count() as f32
                     / strongest.len() as f32,
                 (1.0 + intensity).log10(),
                 if scan_total > 0.0 {

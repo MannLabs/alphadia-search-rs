@@ -1,24 +1,27 @@
-use numpy::ndarray::Array1;
+use numpy::ndarray::{s, Array1, Array2, Axis};
 use rayon::prelude::*;
 use std::cmp::min;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::Instant;
 
 use crate::candidate::{Candidate, CandidateCollection};
 use crate::convolution::convolution;
-use crate::dense_xic_observation::{DenseXICMZObservation, DenseXICObservation};
+use crate::dense_xic_observation::{DenseXICObservation, XicExtractor};
 use crate::kernel::GaussianKernel;
 use crate::precursor::Precursor;
 use crate::score::axis_log_dot_product;
 use crate::speclib_flat::ShortIons;
-use crate::traits::DIADataTrait;
+use crate::traits::{DIADataTrait, MobilityBinnedXics, MobilityFilter};
 use crate::SpecLibFlat;
 
-use super::apex_features::{apex_features, ApexFeatures, PrecursorTraces, ScanTotals, RT_ERROR};
+use super::apex_features::{
+    apex_features, ApexFeatures, PrecursorTraces, ScanTotals, MZ_REACH, RT_ERROR,
+};
+use super::mobility_features::{mobility_features, MobilityFeatures, MOBILITY_ERROR};
 use super::q_value_cutoff::{q_value_cutoff, CutoffLimits, SampledScore};
-use super::ranker::{fold_of, Label, Peaks, Ranker};
+use super::ranker::{fold_of, Label, PeakFeatures, Peaks, Ranker};
 use super::SelectionParameters;
-
 
 /// With a q-value cutoff, about this many precursors are sampled at a fixed stride. Their peaks give the decoy
 /// examples of the score model and the cutoff. More precursors make both more precise, and more peaks are held until
@@ -37,6 +40,13 @@ pub(super) enum Selection<'a> {
         limits: CutoffLimits,
     },
 }
+
+/// Ion mobility bins per mobility peak width (FWHM) in which selection extracts the fragment traces.
+///
+/// A mobility window of selection is two neighbouring bins, and so one peak width wide. A mobility peak is then within
+/// one window wherever it falls between the bins.
+const MOBILITY_BINS_PER_FWHM: f32 = 2.0;
+const MOBILITY_BINS_PER_WINDOW: usize = 2;
 
 /// The cycle range [start, stop) of a candidate: peak_length cycles on each side of its apex, clipped to the run.
 ///
@@ -65,11 +75,153 @@ pub(super) fn add_rt_log_prior(
     scale: f32,
     df: f32,
 ) {
-    let exponent = -0.5 * (df + 1.0);
     for (j, value) in score.iter_mut().enumerate() {
-        let deviation = (rt[start + j] - predicted_rt) / scale;
-        *value += exponent * (1.0 + deviation * deviation / df).ln();
+        *value += student_t_log_prior(rt[start + j] - predicted_rt, scale, df);
     }
+}
+
+/// The log density of a Student-t prior with `scale` and `df` at `deviation`, shifted to zero at a deviation of zero.
+pub(super) fn student_t_log_prior(deviation: f32, scale: f32, df: f32) -> f32 {
+    let deviation = deviation / scale;
+    -0.5 * (df + 1.0) * (1.0 + deviation * deviation / df).ln()
+}
+
+/// The selection score of every cycle in its best mobility window, and the window of each cycle.
+///
+/// The windows are `MOBILITY_BINS_PER_WINDOW` neighbouring bins of `binned`, as ranges of bins. The score of a window
+/// is the dot-product score of its summed fragment traces plus `window_log_prior` of the window. Without bins there is
+/// no window, and the score is empty.
+pub(super) fn best_window_score(
+    kernel: &GaussianKernel,
+    binned: &MobilityBinnedXics,
+    fragment_intensity: &[f32],
+    window_log_prior: impl Fn(&Range<usize>) -> f32,
+) -> (Array1<f32>, Vec<Range<usize>>) {
+    let num_bins = binned.scans.len();
+    if num_bins == 0 {
+        return (Array1::zeros(0), Vec::new());
+    }
+    let convolved: Vec<Array2<f32>> = binned
+        .xics
+        .axis_iter(Axis(0))
+        .map(|bin| convolution(kernel, &bin.to_owned()))
+        .collect();
+    let num_cycles = binned.xics.dim().2;
+    let mut best = Array1::from_elem(num_cycles, f32::NEG_INFINITY);
+    let mut best_window = vec![0..0; num_cycles];
+    for first in 0..num_bins.saturating_sub(MOBILITY_BINS_PER_WINDOW - 1).max(1) {
+        let window = first..(first + MOBILITY_BINS_PER_WINDOW).min(num_bins);
+        let window_xic = convolved[window.clone()]
+            .iter()
+            .fold(Array2::zeros(convolved[first].raw_dim()), |sum, bin| {
+                sum + bin
+            });
+        let prior = window_log_prior(&window);
+        let score = axis_log_dot_product(&window_xic, fragment_intensity);
+        for (cycle, &value) in score.iter().enumerate() {
+            if value + prior > best[cycle] {
+                best[cycle] = value + prior;
+                best_window[cycle] = window.clone();
+            }
+        }
+    }
+    (best, best_window)
+}
+
+/// The fragment traces (fragments x cycles) that selection scores a precursor on.
+enum Traces {
+    /// the traces over the whole search window, for data without ion mobility, and their intensity-weighted m/z if
+    /// the apex features are measured
+    Dense {
+        xic: Array2<f32>,
+        mz: Option<Array2<f32>>,
+    },
+    /// the traces per ion mobility bin, and the bins of the best mobility window of every cycle
+    Binned {
+        binned: MobilityBinnedXics,
+        windows: Vec<Range<usize>>,
+    },
+}
+
+impl Traces {
+    /// The mobility features of the peaks of `precursor` with their apexes at the columns `apexes`. None without ion
+    /// mobility.
+    fn mobility_features<T: DIADataTrait>(
+        &self,
+        dia_data: &T,
+        precursor: &Precursor,
+        apexes: &[usize],
+    ) -> Option<Vec<MobilityFeatures>> {
+        let Traces::Binned { binned, windows } = self else {
+            return None;
+        };
+        let bin_mobility: Vec<f32> = binned
+            .scans
+            .iter()
+            .map(
+                |scans| match dia_data.scans_mobility_filter(scans.clone()) {
+                    Some(MobilityFilter::Window { mobility, .. }) => mobility,
+                    _ => f32::NAN,
+                },
+            )
+            .collect();
+        Some(
+            apexes
+                .iter()
+                .map(|&apex| {
+                    mobility_features(
+                        &binned.xics,
+                        &bin_mobility,
+                        &windows[apex],
+                        apex,
+                        &precursor.fragment_intensity,
+                        precursor.mobility,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The scans of the mobility window that the score of column `offset` is from. None without ion mobility.
+    fn scans_at(&self, offset: usize) -> Option<Range<usize>> {
+        match self {
+            Traces::Dense { .. } => None,
+            Traces::Binned { binned, windows } => Some(window_scans(binned, &windows[offset])),
+        }
+    }
+}
+
+/// The scans of the mobility bins `bins` of `binned`.
+fn window_scans(binned: &MobilityBinnedXics, bins: &Range<usize>) -> Range<usize> {
+    binned.scans[bins.start].start..binned.scans[bins.end - 1].end
+}
+
+/// The traces of the fragments of `precursor` (fragments x cycles) in `cycles` within `mobility`, and their
+/// intensity-weighted m/z.
+fn traces_with_mz<T: DIADataTrait>(
+    dia_data: &T,
+    precursor: &Precursor,
+    mobility: MobilityFilter,
+    cycles: Range<usize>,
+    mass_tolerance: f32,
+) -> (Array2<f32>, Array2<f32>) {
+    let extractor = XicExtractor::new(
+        dia_data,
+        precursor.mz,
+        mobility,
+        cycles.start,
+        cycles.end,
+        mass_tolerance,
+    );
+    let shape = (precursor.fragment_mz.len(), extractor.num_cycles());
+    let mut xic = Array2::zeros(shape);
+    let mut mz = Array2::zeros(shape);
+    extractor.fill_rows_with_mz(
+        &mut xic,
+        &mut mz,
+        precursor.fragment_mz.iter().copied().enumerate(),
+    );
+    (xic, mz)
 }
 
 /// Finds local maxima in a 1D array.
@@ -118,20 +270,22 @@ pub(super) fn find_local_maxima(array: &Array1<f32>, offset: usize) -> (Vec<usiz
 struct Peak {
     /// the cycle of the apex
     cycle_center: usize,
+    /// the scans of the mobility window of the peak, None for data without ion mobility
+    scans: Option<Range<usize>>,
     dot_product_score: f32,
     /// None if they were not measured, or the precursor has no fragments
-    features: Option<ApexFeatures>,
+    features: Option<PeakFeatures>,
 }
 
 /// What selection needs to measure the apex features of peaks.
-struct FeatureContext {
-    scan_totals: ScanTotals,
+struct FeatureContext<T: DIADataTrait> {
+    scan_totals: ScanTotals<T>,
     ms1_mass_tolerance: f32,
 }
 
-/// The robust spread in seconds of the retention time errors `abs_errors` (absolute values): the median absolute
-/// error scaled to the standard deviation of a normal distribution.
-fn rt_spread(mut abs_errors: Vec<f32>) -> f32 {
+/// The robust spread of the errors `abs_errors` (absolute values) in their unit: the median absolute error scaled to
+/// the standard deviation of a normal distribution.
+fn robust_spread(mut abs_errors: Vec<f32>) -> f32 {
     const MAD_TO_SIGMA: f32 = 1.4826;
     if abs_errors.is_empty() {
         return 0.0;
@@ -162,7 +316,7 @@ impl SelectionScore<'_> {
     ) -> Vec<Candidate> {
         let scores: Vec<f32> = match self.model {
             Some(model) => {
-                let features: Vec<ApexFeatures> =
+                let features: Vec<PeakFeatures> =
                     peaks.iter().filter_map(|peak| peak.features).collect();
                 // the features of a precursor are measured for all its peaks or for none
                 if features.len() == peaks.len() {
@@ -183,14 +337,18 @@ impl SelectionScore<'_> {
             .map(|(rank, (score, peak))| {
                 let (cycle_start, cycle_stop) =
                     candidate_cycle_limits(peak.cycle_center, peak_length, num_cycles);
-                Candidate::new(
+                let candidate = Candidate::new(
                     precursor_idx,
                     rank,
                     score,
                     cycle_start,
                     peak.cycle_center,
                     cycle_stop,
-                )
+                );
+                match &peak.scans {
+                    Some(scans) => candidate.with_scans(scans.clone()),
+                    None => candidate,
+                }
             })
             .collect()
     }
@@ -349,7 +507,7 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
     params: &SelectionParameters,
     dia_data: &T,
     kernel: &GaussianKernel,
-    feature_context: &FeatureContext,
+    feature_context: &FeatureContext<T>,
     lib: &SpecLibFlat,
     high_confidence_precursor_idx: &[usize],
     limits: CutoffLimits,
@@ -373,8 +531,8 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
                 precursor,
                 Some(feature_context),
             )
-                .into_iter()
-                .map(move |peak| (index, peak))
+            .into_iter()
+            .map(move |peak| (index, peak))
         })
         .flatten_iter()
         .unzip();
@@ -407,21 +565,37 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
         .iter()
         .map(|&index| fold_of(lib.elution_group_idx_at(index)))
         .collect();
-    // The peaks of a precursor are in descending dot-product score: the RT spread is that of the best peaks of the
-    // high-confidence precursors.
-    let rt_errors: Vec<f32> = (0..sampled_precursors.len())
+    // The peaks of a precursor are in descending dot-product score: the RT and mobility spreads are those of the best
+    // peaks of the high-confidence precursors.
+    let best_high_confidence: Vec<PeakFeatures> = (0..sampled_precursors.len())
         .filter(|&p| labels[p] == Label::HighConfidence)
-        .filter_map(|p| sample.peaks[first[p]].features.map(|f| f.0[RT_ERROR]))
+        .filter_map(|p| sample.peaks[first[p]].features)
+        .collect();
+    let rt_errors: Vec<f32> = best_high_confidence
+        .iter()
+        .map(|f| f.apex.0[RT_ERROR])
         .collect();
     // In the MBR search the library holds the retention times observed in the first search, so the high-confidence
     // precursors lie almost exactly on them. An RT error below the peak width says nothing, so the spread is at
     // least the peak width.
-    let rt_sigma = rt_spread(rt_errors).max(params.fwhm_rt);
-    let features: Vec<ApexFeatures> = sample
+    let rt_sigma = robust_spread(rt_errors).max(params.fwhm_rt);
+    let features: Vec<PeakFeatures> = sample
         .peaks
         .iter()
-        .map(|peak| peak.features.expect("the features of sampled peaks are measured"))
+        .map(|peak| {
+            peak.features
+                .expect("the features of sampled peaks are measured")
+        })
         .collect();
+    // A run has mobility features for all its peaks or for none. The floor of the spread is the peak width, as for
+    // the retention time.
+    let mobility_errors: Vec<f32> = best_high_confidence
+        .iter()
+        .filter_map(|f| f.mobility.map(|mobility| mobility.0[MOBILITY_ERROR]))
+        .collect();
+    let has_mobility = !features.is_empty() && features.iter().all(|f| f.mobility.is_some());
+    let mobility_sigma =
+        has_mobility.then(|| robust_spread(mobility_errors).max(params.fwhm_mobility));
     let model = Ranker::fit(
         &Peaks {
             features: &features,
@@ -430,10 +604,17 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
             folds: &precursor_folds,
         },
         rt_sigma,
+        mobility_sigma,
     );
-    match &model {
-        Some(_) => println!("Selection ranker fitted, retention time spread {rt_sigma:.2} s"),
-        None => println!(
+    match (&model, mobility_sigma) {
+        (Some(_), Some(mobility_sigma)) => println!(
+            "Selection ranker fitted with mobility inputs, retention time spread {rt_sigma:.2} s, mobility spread \
+             {mobility_sigma:.4} 1/K0"
+        ),
+        (Some(_), None) => {
+            println!("Selection ranker fitted, retention time spread {rt_sigma:.2} s")
+        }
+        (None, _) => println!(
             "Too few examples for the selection ranker: selection keeps the dot-product score"
         ),
     }
@@ -442,7 +623,11 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
             .into_par_iter()
             .flat_map_iter(|p| model.scores(&features[first[p]..first[p + 1]], precursor_folds[p]))
             .collect(),
-        None => sample.peaks.iter().map(|peak| peak.dot_product_score).collect(),
+        None => sample
+            .peaks
+            .iter()
+            .map(|peak| peak.dot_product_score)
+            .collect(),
     };
     let score_of = |i: usize| scores[i];
     let sampled: Vec<SampledScore> = (0..sample.peaks.len())
@@ -456,7 +641,11 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
     // the best peak of each high-confidence precursor under the selection score
     let high_confidence_scores: Vec<f32> = (0..sampled_precursors.len())
         .filter(|&p| labels[p] == Label::HighConfidence)
-        .map(|p| (first[p]..first[p + 1]).map(score_of).fold(f32::NEG_INFINITY, f32::max))
+        .map(|p| {
+            (first[p]..first[p + 1])
+                .map(score_of)
+                .fold(f32::NEG_INFINITY, f32::max)
+        })
         .collect();
     let cutoff = q_value_cutoff(&sampled, &high_confidence_scores, limits);
     println!(
@@ -492,7 +681,7 @@ fn find_peaks<T: DIADataTrait>(
     lib: &SpecLibFlat,
     index: usize,
     precursor: &mut Precursor,
-    features: Option<&FeatureContext>,
+    features: Option<&FeatureContext<T>>,
 ) -> Vec<Peak> {
     lib.fill_precursor_filtered(index, ShortIons::Drop, params.top_k_fragments, precursor);
     let (cycle_start_idx, cycle_stop_idx) = dia_data.rt_index().get_cycle_idx_limits(
@@ -506,38 +695,75 @@ fn find_peaks<T: DIADataTrait>(
         return Vec::new();
     }
 
-    let mobility = precursor.mobility_filter(params.mobility_tolerance);
-    // the features read the m/z of the peaks too
-    let (dense_xic, dense_mz) = match features {
-        Some(_) => {
-            let observation = DenseXICMZObservation::new(
-                dia_data,
-                precursor.mz,
-                mobility,
-                cycle_start_idx,
-                cycle_stop_idx,
-                params.mass_tolerance,
-                &precursor.fragment_mz,
+    // On data with ion mobility, the traces are extracted in mobility bins, and every cycle scores in its best
+    // window of the bins. The mobility prior weighs the windows by their distance from the search mobility.
+    let search_mobility = precursor.mobility_filter(params.mobility_tolerance);
+    let binned = dia_data.mobility_binned_xics(
+        precursor.mz,
+        search_mobility,
+        params.fwhm_mobility / MOBILITY_BINS_PER_FWHM,
+        &precursor.fragment_mz,
+        cycle_start_idx,
+        cycle_stop_idx,
+        params.mass_tolerance,
+    );
+    let (mut score, traces) = match binned {
+        Some(binned) => {
+            // A precursor without a library mobility has no deviation to weigh.
+            let window_log_prior = |bins: &Range<usize>| {
+                let Some((scale, df)) = params
+                    .mobility_prior
+                    .filter(|_| !precursor.mobility.is_nan())
+                else {
+                    return 0.0;
+                };
+                match dia_data.scans_mobility_filter(window_scans(&binned, bins)) {
+                    Some(MobilityFilter::Window { mobility, .. }) => {
+                        student_t_log_prior(mobility - precursor.mobility, scale, df)
+                    }
+                    _ => 0.0,
+                }
+            };
+            let (score, windows) = best_window_score(
+                kernel,
+                &binned,
+                &precursor.fragment_intensity,
+                window_log_prior,
             );
-            (observation.dense_xic, Some(observation.dense_mz))
+            (score, Traces::Binned { binned, windows })
         }
         None => {
-            let observation = DenseXICObservation::new(
-                dia_data,
-                precursor.mz,
-                mobility,
-                cycle_start_idx,
-                cycle_stop_idx,
-                params.mass_tolerance,
-                &precursor.fragment_mz,
-            );
-            (observation.dense_xic, None)
+            // the features read the m/z of the peaks too
+            let (xic, mz) = match features {
+                Some(_) => {
+                    let (xic, mz) = traces_with_mz(
+                        dia_data,
+                        precursor,
+                        search_mobility,
+                        cycle_start_idx..cycle_stop_idx,
+                        params.mass_tolerance,
+                    );
+                    (xic, Some(mz))
+                }
+                None => {
+                    let xic = DenseXICObservation::new(
+                        dia_data,
+                        precursor.mz,
+                        search_mobility,
+                        cycle_start_idx,
+                        cycle_stop_idx,
+                        params.mass_tolerance,
+                        &precursor.fragment_mz,
+                    )
+                    .dense_xic;
+                    (xic, None)
+                }
+            };
+            let convolved_xic = convolution(kernel, &xic);
+            let score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity);
+            (score, Traces::Dense { xic, mz })
         }
     };
-
-    let convolved_xic = convolution(kernel, &dense_xic);
-
-    let mut score = axis_log_dot_product(&convolved_xic, &precursor.fragment_intensity);
 
     if let Some((scale, df)) = params.rt_prior {
         add_rt_log_prior(
@@ -558,30 +784,91 @@ fn find_peaks<T: DIADataTrait>(
         params.min_prominence,
         params.candidate_count,
     );
-    let mut measured: Vec<Option<ApexFeatures>> = vec![None; peak_indices.len()];
-    if let (Some(context), Some(dense_mz)) = (features, &dense_mz) {
-        let apexes: Vec<usize> = peak_indices.iter().map(|&c| c - cycle_start_idx).collect();
-        let traces = PrecursorTraces {
-            precursor,
-            charge: lib.charge_at(index),
-            xic: &dense_xic,
-            mz: dense_mz,
-            cycle_start: cycle_start_idx,
-            mass_tolerance: params.mass_tolerance,
-            ms1_mass_tolerance: context.ms1_mass_tolerance,
+    let apexes: Vec<usize> = peak_indices.iter().map(|&c| c - cycle_start_idx).collect();
+    let mut measured: Vec<Option<PeakFeatures>> = vec![None; apexes.len()];
+    if let Some(context) = features {
+        let measure = |xic: &Array2<f32>, mz: &Array2<f32>, mobility: MobilityFilter| {
+            let precursor_traces = PrecursorTraces {
+                precursor,
+                charge: lib.charge_at(index),
+                xic,
+                mz,
+                cycle_start: cycle_start_idx,
+                mobility,
+                mass_tolerance: params.mass_tolerance,
+                ms1_mass_tolerance: context.ms1_mass_tolerance,
+            };
+            apex_features(dia_data, &context.scan_totals, &precursor_traces, &apexes)
         };
-        let values = apex_features(dia_data, &context.scan_totals, &traces, &apexes);
+        let values: Vec<ApexFeatures> = match &traces {
+            Traces::Dense { xic, mz } => measure(
+                xic,
+                mz.as_ref().expect("the m/z is extracted with the features"),
+                search_mobility,
+            ),
+            Traces::Binned { binned, windows } => {
+                // The peaks of a precursor lie in few mobility windows. The traces of a window are the sum of its
+                // bins, and the features of all peaks are measured on them, so that a peak is compared with the other
+                // peaks in its own window. The features read the m/z only next to an apex, so it is extracted only
+                // there, for the peaks of the window.
+                let mut of_window: Vec<(Range<usize>, Vec<ApexFeatures>)> = Vec::new();
+                let mut values = Vec::with_capacity(apexes.len());
+                for (peak, &apex) in apexes.iter().enumerate() {
+                    let scans = traces.scans_at(apex).expect("binned traces have scans");
+                    let known = of_window.iter().position(|(window, _)| *window == scans);
+                    let window = known.unwrap_or_else(|| {
+                        let mobility = dia_data
+                            .scans_mobility_filter(scans.clone())
+                            .unwrap_or(search_mobility);
+                        let xic = binned
+                            .xics
+                            .slice(s![windows[apex].clone(), .., ..])
+                            .sum_axis(Axis(0));
+                        let mut mz = Array2::zeros(xic.raw_dim());
+                        let in_window =
+                            |other: &&usize| traces.scans_at(**other).as_ref() == Some(&scans);
+                        for &other in apexes.iter().filter(in_window) {
+                            let near = other.saturating_sub(MZ_REACH)
+                                ..(other + MZ_REACH + 1).min(xic.ncols());
+                            let (_, near_mz) = traces_with_mz(
+                                dia_data,
+                                precursor,
+                                mobility,
+                                cycle_start_idx + near.start..cycle_start_idx + near.end,
+                                params.mass_tolerance,
+                            );
+                            mz.slice_mut(s![.., near]).assign(&near_mz);
+                        }
+                        of_window.push((scans, measure(&xic, &mz, mobility)));
+                        of_window.len() - 1
+                    });
+                    values.extend(of_window[window].1.get(peak).copied());
+                }
+                values
+            }
+        };
         // without library intensities there are no features, and the ranker cannot score the peaks
         if values.len() != apexes.len() {
             return Vec::new();
         }
-        measured = values.into_iter().map(Some).collect();
+        let mobility = traces.mobility_features(dia_data, precursor, &apexes);
+        measured = values
+            .into_iter()
+            .enumerate()
+            .map(|(peak, apex)| {
+                Some(PeakFeatures {
+                    apex,
+                    mobility: mobility.as_ref().map(|mobility| mobility[peak]),
+                })
+            })
+            .collect();
     }
     peak_indices
         .into_iter()
         .zip(measured)
         .map(|(cycle_center, features)| Peak {
             cycle_center,
+            scans: traces.scans_at(cycle_center - cycle_start_idx),
             dot_product_score: score[cycle_center - cycle_start_idx],
             features,
         })

@@ -7,6 +7,7 @@ use crate::SpecLibFlat;
 
 mod algorithm;
 mod apex_features;
+mod mobility_features;
 pub mod parameters;
 mod q_value_cutoff;
 mod ranker;

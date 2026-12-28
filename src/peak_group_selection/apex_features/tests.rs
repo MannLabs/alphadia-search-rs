@@ -4,7 +4,10 @@ use super::{correlation, cosines, longest_run, summed};
 
 #[test]
 fn test_longest_run_counts_the_longest_stretch() {
-    assert_eq!(longest_run(&[true, true, false, true, true, true, false]), 3.0);
+    assert_eq!(
+        longest_run(&[true, true, false, true, true, true, false]),
+        3.0
+    );
     assert_eq!(longest_run(&[false, false]), 0.0);
 }
 

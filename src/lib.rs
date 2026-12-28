@@ -9,22 +9,24 @@ pub mod candidate;
 pub mod constants;
 pub mod convolution;
 mod dense_xic_observation;
+pub mod dia_cycle;
 pub mod dia_data;
 mod fdr_classifier;
 pub mod fragment_competition;
 pub mod intensity_drift;
-pub mod isotope;
+pub mod isolation;
+mod isotope;
 mod kernel;
 mod mlp;
 mod mz_index;
 mod numeric;
 pub mod optimization_context;
+mod packed_observation;
 pub mod peak_group_quantification;
 pub mod peak_group_scoring;
 pub mod peak_group_selection;
 mod precursor;
 mod precursor_quantified;
-mod quadrupole_observation;
 mod rt_index;
 pub mod score;
 mod simd;
@@ -119,5 +121,7 @@ fn alphadia_search_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fdr_classifier::fdr_quantile_transform, m)?)?;
     m.add_function(wrap_pyfunction!(fdr_classifier::fdr_mlp_fit, m)?)?;
     m.add_function(wrap_pyfunction!(fdr_classifier::fdr_mlp_predict, m)?)?;
+    m.add_function(wrap_pyfunction!(fdr_classifier::fdr_cross_fit_folds, m)?)?;
+    m.add_function(wrap_pyfunction!(fdr_classifier::fdr_mlp_cross_fit, m)?)?;
     Ok(())
 }

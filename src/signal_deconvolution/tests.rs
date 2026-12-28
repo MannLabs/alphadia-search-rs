@@ -2,17 +2,22 @@
 //! evidence for themselves.
 
 use super::algorithm::{self, CandidatePeak};
-use super::best_first;
 use super::fit::{MixedSpectrum, NoiseModel};
 use super::ion_index::{IonIndex, Match};
 use super::signal::LibraryIons;
+use super::{best_first, SignalDeconvolution};
+use crate::candidate::Candidate;
+use crate::constants::PPM;
 use crate::dia_data::DIAData;
 use crate::mz_index::MZIndex;
+use crate::peak_group_scoring::tests::feature_sets::{dia_data, library_columns, APEX_CYCLE};
+use crate::speclib_flat::{LibraryColumns, SpecLibFlat};
 use crate::traits::MobilityFilter;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 const TOLERANCE: f32 = 7.0;
+const FWHM_MOBILITY: f32 = 0.02;
 const WINDOWS: [[f32; 2]; 2] = [[500.0, 502.0], [502.0, 504.0]];
 const NUM_CYCLES: usize = 10;
 const PEAK_CYCLES: usize = 5;
@@ -42,7 +47,7 @@ fn own_evidence(observed: [f64; 9]) -> f64 {
 
 /// Whether more than half of the evidence for each candidate is its own.
 fn has_own_signal(run: &DIAData, peaks: &[CandidatePeak]) -> Vec<bool> {
-    let share = algorithm::own_evidence(run, peaks, TOLERANCE, None);
+    let share = algorithm::own_evidence(run, peaks, TOLERANCE, FWHM_MOBILITY);
     share.into_iter().map(|share| share > 0.5).collect()
 }
 
@@ -276,7 +281,7 @@ fn test_a_candidate_at_another_mobility_is_no_competitor() {
 
     // when / then: only at the same mobility, the better candidate explains the signal of the other one
     let own = |mobilities| {
-        algorithm::own_evidence(&run, &peaks_at(mobilities), TOLERANCE, Some(0.02))
+        algorithm::own_evidence(&run, &peaks_at(mobilities), TOLERANCE, FWHM_MOBILITY)
             .into_iter()
             .map(|share| share > 0.5)
             .collect::<Vec<bool>>()
@@ -308,7 +313,7 @@ fn test_the_ion_index_finds_the_pairs_of_a_full_comparison() {
     let is_strong = |ion: usize| ion.is_multiple_of(3);
 
     // when
-    let index = IonIndex::new(&data, &peaks, 0, None, |c| {
+    let index = IonIndex::new(&data, &peaks, 0, FWHM_MOBILITY, |c| {
         (0..peaks[c].ions.mz.len()).filter(|&ion| is_strong(ion))
     });
 
@@ -322,7 +327,7 @@ fn test_the_ion_index_finds_the_pairs_of_a_full_comparison() {
                 && other_peak.first_cycle < peak.cycle_stop()
                 && peak.first_cycle < other_peak.cycle_stop();
             for (ion, mz) in peak.ions.mz.iter().enumerate().filter(|_| overlap) {
-                let tolerance = TOLERANCE * 1e-6 * mz;
+                let tolerance = TOLERANCE * PPM * mz;
                 expected.extend(
                     (other_peak.ions.mz.iter().enumerate())
                         .filter(|&(i, m)| {
@@ -343,23 +348,19 @@ fn test_the_ion_index_finds_the_pairs_of_a_full_comparison() {
 }
 
 #[test]
-fn test_the_detection_limit_is_the_percentile_of_all_intensities() {
-    // given: intensities over several orders of magnitude, also equal ones and candidates without any
-    let mut rng = StdRng::seed_from_u64(0);
-    let raw: Vec<Vec<f32>> = (0..200)
-        .map(|n| {
-            (0..n % 7)
-                .map(|_| 10f32.powf(rng.random_range(0.0..6.0)).round())
-                .collect()
-        })
-        .collect();
+fn test_library_mobilities_have_no_effect_without_ion_mobility() {
+    // given: a run without ion mobility and a library with one
+    let library = SpecLibFlat::new(LibraryColumns {
+        precursor_mobility_library: vec![1.0],
+        ..library_columns()
+    })
+    .unwrap();
+    let candidate = Candidate::new(0, 0, 1.0, APEX_CYCLE - 3, APEX_CYCLE, APEX_CYCLE + 3);
+    let deconvolution = SignalDeconvolution::new(TOLERANCE, 5.0, FWHM_MOBILITY).unwrap();
 
     // when
-    let limit = algorithm::detection_limit(&raw);
+    let peak = deconvolution.candidate_peak(&dia_data(), &library, &candidate, true);
 
-    // then
-    let mut sorted = raw.concat();
-    sorted.sort_by(f32::total_cmp);
-    assert_eq!(limit, f64::from(sorted[(sorted.len() - 1) / 20]));
-    assert_eq!(algorithm::detection_limit(&[Vec::new()]), 0.0);
+    // then: the peptide competes with those at any mobility
+    assert_eq!(peak.unwrap().mobility, MobilityFilter::Any);
 }

@@ -11,7 +11,7 @@ const SWEEPS: usize = 4;
 const RELATIVE_CONVERGENCE: f64 = 1e-3;
 
 /// Relative error of the predicted library intensities, about the spread of strong ions around their prediction in
-/// confident peptides without competitors. The decisions hardly depend on it, see `DOCS.md`.
+/// confident peptides without competitors.
 const LIBRARY_ERROR: f64 = 0.3;
 
 /// Variance of an observed ion intensity `x`: `limit^2 + limit x + (LIBRARY_ERROR x)^2`, for the detection limit, the

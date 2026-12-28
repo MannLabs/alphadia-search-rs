@@ -929,7 +929,11 @@ fn fragment_offset(offset: usize) -> Result<u32, String> {
 }
 
 /// Returns `Err` if a column of `group` does not have `expected` values.
-fn check_lengths(group: &str, expected: usize, lengths: &[(&str, usize)]) -> Result<(), String> {
+pub(crate) fn check_lengths(
+    group: &str,
+    expected: usize,
+    lengths: &[(&str, usize)],
+) -> Result<(), String> {
     match lengths.iter().find(|(_, length)| *length != expected) {
         Some((name, length)) => Err(format!(
             "The {group} column '{name}' has {length} values, expected {expected}"
@@ -1298,17 +1302,6 @@ impl SpecLibFlat {
         }
         let start = self.rows[index] as usize * data.num_isotopes;
         Some(data.precursor_isotope_intensity[start..start + data.num_isotopes].to_vec())
-    }
-
-    /// The search m/z of the precursor `precursor_idx`, or None if it is not in this view.
-    pub fn precursor_mz(&self, precursor_idx: usize) -> Option<f32> {
-        Some(self.precursor_mz[self.position_of(precursor_idx)?])
-    }
-
-    /// The charge of the precursor `precursor_idx`, or None if it is not in this view. 0 if the library has no charges.
-    pub fn precursor_charge(&self, precursor_idx: usize) -> Option<u8> {
-        let row = self.rows[self.position_of(precursor_idx)?] as usize;
-        Some(self.data.precursor_charge[row])
     }
 
     /// Position in this view of the precursor `precursor_idx`, or None if it is not in this view.

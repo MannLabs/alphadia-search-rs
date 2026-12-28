@@ -5,18 +5,20 @@ use rayon::prelude::*;
 use super::fit::NoiseModel;
 use super::ion_index::IonIndex;
 use super::signal::{LibraryIons, PeakWindow};
+use crate::constants::FWHM_PER_SIGMA;
+use crate::dense_xic_observation::XicExtractor;
 use crate::isotope::IsotopeOffset;
-use crate::kernel::FWHM_PER_SIGMA;
+use crate::numeric::functions::{normal_cdf, quantile};
 use crate::traits::{DIADataTrait, MobilityFilter};
 
 /// The quadrupole isolates the isotopes of a precursor too, so its fragments are also in the windows that hold its
 /// first isotopes.
 const LAST_ISOTOPE: IsotopeOffset = 2;
-/// The detection limit is this percentile of the raw peaks that the candidates pick up. The faintest peaks of a run are
-/// at its detection limit, and the percentile does not depend on a single peak.
-const DETECTION_LIMIT_PERCENTILE: f64 = 0.05;
-/// First bits of an intensity that give its bin in the search for the percentile
-const BIN_BITS: u32 = 16;
+/// The detection limit is this quantile of the raw peaks that the candidates pick up. The faintest peaks of a run are at
+/// its detection limit, and the quantile does not depend on a single peak.
+const DETECTION_LIMIT_QUANTILE: f64 = 0.05;
+/// A competitor has at least this share of its signal in the peak window of the candidate.
+pub const MIN_OVERLAP: f64 = 0.01;
 
 /// One candidate: its precursor, the cycles of its peak and its library ions.
 #[derive(Debug, Clone)]
@@ -36,11 +38,20 @@ impl CandidatePeak {
         self.first_cycle + self.elution.len()
     }
 
-    pub fn window<'a, T: DIADataTrait>(&'a self, dia_data: &'a T) -> PeakWindow<'a, T> {
+    pub fn window<'a, T: DIADataTrait>(
+        &'a self,
+        dia_data: &'a T,
+        mass_tolerance: f32,
+    ) -> PeakWindow<'a, T> {
         PeakWindow {
-            dia_data,
-            observations: dia_data.select_observations(self.precursor_mz, self.mobility),
-            first_cycle: self.first_cycle,
+            signal: XicExtractor::new(
+                dia_data,
+                self.precursor_mz,
+                self.mobility,
+                self.first_cycle,
+                self.cycle_stop(),
+                mass_tolerance,
+            ),
             elution: &self.elution,
         }
     }
@@ -55,9 +66,9 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],
     mass_tolerance: f32,
-    fwhm_mobility: Option<f32>,
+    fwhm_mobility: f32,
 ) -> Vec<f64> {
-    let noise = NoiseModel::new(observed_ions(dia_data, peaks).1);
+    let (_, noise) = observed_ions(dia_data, peaks, mass_tolerance);
     let index = IonIndex::new(dia_data, peaks, LAST_ISOTOPE, fwhm_mobility, |c| {
         0..peaks[c].ions.mz.len()
     });
@@ -79,67 +90,45 @@ pub fn own_evidence<T: DIADataTrait + Sync>(
                 .map(|k| &peaks[k].ions)
                 .collect();
             peaks[c]
-                .window(dia_data)
+                .window(dia_data, mass_tolerance)
                 .mixed_spectrum(&columns)
                 .own_evidence(&noise)
         })
         .collect()
 }
 
-/// The observed intensity of each ion of each candidate, and the intensity below which an ion is not observed.
+/// The observed intensity of each ion of each candidate, and the noise of these intensities.
 pub fn observed_ions<T: DIADataTrait + Sync>(
     dia_data: &T,
     peaks: &[CandidatePeak],
-) -> (Vec<Vec<f64>>, f64) {
-    let (observed, raw): (Vec<Vec<f64>>, Vec<Vec<f32>>) = peaks
+    mass_tolerance: f32,
+) -> (Vec<Vec<f64>>, NoiseModel) {
+    let (observed, raw): (Vec<Vec<f64>>, Vec<Vec<f64>>) = peaks
         .par_iter()
-        .map(|peak| peak.window(dia_data).intensities(&peak.ions))
+        .map(|peak| {
+            peak.window(dia_data, mass_tolerance)
+                .intensities(&peak.ions)
+        })
         .unzip();
-    (observed, detection_limit(&raw))
+    let mut raw = raw.concat();
+    let detection_limit = if raw.is_empty() {
+        0.0
+    } else {
+        quantile(&mut raw, DETECTION_LIMIT_QUANTILE)
+    };
+    (observed, NoiseModel::new(detection_limit))
 }
 
-/// The percentile `DETECTION_LIMIT_PERCENTILE` of all intensities, 0 without any.
-pub fn detection_limit(raw: &[Vec<f32>]) -> f64 {
-    // The bits of positive floats have the order of the floats, so the first bits give the bin with the percentile.
-    let bin = |intensity: f32| (intensity.to_bits() >> (u32::BITS - BIN_BITS)) as usize;
-    let sizes = raw
-        .par_iter()
-        .with_min_len(raw.len() / rayon::current_num_threads() + 1)
-        .fold(
-            || vec![0usize; 1 << BIN_BITS],
-            |mut sizes, intensities| {
-                intensities.iter().for_each(|&x| sizes[bin(x)] += 1);
-                sizes
-            },
-        )
-        .reduce_with(|a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
-        .unwrap_or_default();
-    let count: usize = sizes.iter().sum();
-    if count == 0 {
-        return 0.0;
-    }
-    let mut rank = ((count - 1) as f64 * DETECTION_LIMIT_PERCENTILE) as usize;
-    let mut limit_bin = 0;
-    while rank >= sizes[limit_bin] {
-        rank -= sizes[limit_bin];
-        limit_bin += 1;
-    }
-    let mut in_bin: Vec<f32> = raw
-        .par_iter()
-        .flat_map_iter(|intensities| intensities.iter().copied())
-        .filter(|&intensity| bin(intensity) == limit_bin)
-        .collect();
-    let (_, limit, _) = in_bin.select_nth_unstable_by(rank, f32::total_cmp);
-    f64::from(*limit)
+/// The elution profile of a peptide `distance` seconds from its apex, relative to its apex: a Gaussian with the full
+/// width at half maximum `fwhm_rt`.
+pub fn elution_profile(distance: f32, fwhm_rt: f32) -> f64 {
+    let z = f64::from(distance * FWHM_PER_SIGMA / fwhm_rt);
+    (-0.5 * z * z).exp()
 }
 
 /// The signal of a peptide with the mobility window `of` in the mobility window `window`, relative to that in its own
-/// window. Its mobility peak is a Gaussian at the centre of its window. 1 without ion mobility or `fwhm_mobility`.
-pub fn mobility_overlap(
-    window: MobilityFilter,
-    of: MobilityFilter,
-    fwhm_mobility: Option<f32>,
-) -> f64 {
+/// window. Its mobility peak is a Gaussian at the centre of its window. 1 without ion mobility.
+pub fn mobility_overlap(window: MobilityFilter, of: MobilityFilter, fwhm_mobility: f32) -> f64 {
     let (
         MobilityFilter::Window {
             mobility,
@@ -149,15 +138,14 @@ pub fn mobility_overlap(
             mobility: centre,
             tolerance: own_tolerance,
         },
-        Some(fwhm),
-    ) = (window, of, fwhm_mobility)
+    ) = (window, of)
     else {
         return 1.0;
     };
-    let sigma = f64::from(fwhm / FWHM_PER_SIGMA);
-    let distance = f64::from(mobility - centre);
-    let below = |x: f64| 0.5 * (1.0 + libm::erf(x / (sigma * std::f64::consts::SQRT_2)));
-    let share =
-        |centre: f64, half_width: f64| below(centre + half_width) - below(centre - half_width);
-    (share(distance, f64::from(tolerance)) / share(0.0, f64::from(own_tolerance))).min(1.0)
+    let sigma = f64::from(fwhm_mobility / FWHM_PER_SIGMA);
+    let share = |distance: f32, tolerance: f32| {
+        let (distance, tolerance) = (f64::from(distance), f64::from(tolerance));
+        normal_cdf((distance + tolerance) / sigma) - normal_cdf((distance - tolerance) / sigma)
+    };
+    (share(mobility - centre, tolerance) / share(0.0, own_tolerance)).min(1.0)
 }

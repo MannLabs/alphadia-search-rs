@@ -2,13 +2,16 @@
 
 use super::algorithm::CandidatePeak;
 use super::signal::LibraryIons;
-use super::split::{resolve, Resolved, Split, FEATURE_NAMES};
+use super::split::{resolve, Resolved, Split, SplitFeatures};
 use crate::dia_data::DIAData;
 use crate::mz_index::MZIndex;
 use crate::traits::MobilityFilter;
 
 const TOLERANCE: f32 = 7.0;
 const FWHM_RT: f32 = 4.0;
+const FWHM_MOBILITY: f32 = 0.02;
+/// Decoy logit of the first FDR
+const LOGIT: f32 = -2.0;
 const NUM_CYCLES: usize = 40;
 const PEAK_CYCLES: usize = 7;
 /// Ions that no other peptide of a test has
@@ -55,7 +58,7 @@ fn split(run: &DIAData, mz_b: f32, apex_b: usize, is_plausible: [bool; 2]) -> Sp
         peptide(501.0, 10, &[OWN_A, SHARED]),
         peptide(mz_b, apex_b, &[OWN_B, SHARED]),
     ];
-    Split::new(run, peaks, &is_plausible, FWHM_RT, None, TOLERANCE)
+    Split::new(run, peaks, &is_plausible, FWHM_RT, FWHM_MOBILITY, TOLERANCE)
 }
 
 /// A and B in the proportion 3 : 1
@@ -122,19 +125,17 @@ fn test_a_peptide_whose_own_ions_are_absent_gets_nothing() {
 fn test_the_features_describe_the_own_part() {
     // given / when
     let split = split(&mixture(), 501.5, 10, [true, true]);
-    let feature = |c: usize, name: &str| {
-        let k = FEATURE_NAMES.iter().position(|&n| n == name).unwrap();
-        split.features(c)[k]
-    };
+    let [a, b] = [0, 1].map(|c| split.features(c, LOGIT));
 
     // then: A keeps 300 on each of its four ions, which fits its equal library intensities
-    assert!((feature(0, "split_log_abundance") - 1201f32.log10()).abs() < 1e-3);
-    assert!((feature(0, "split_cosine") - 1.0).abs() < 1e-3);
-    assert!(feature(0, "split_cosine_gain") > 0.0);
-    assert!(feature(0, "split_misfit") < 1e-3);
+    assert_eq!(a.split_logit, LOGIT);
+    assert!((a.split_log_abundance - 1201f32.log10()).abs() < 1e-3);
+    assert!((a.split_cosine - 1.0).abs() < 1e-3);
+    assert!(a.split_cosine_gain > 0.0);
+    assert!(a.split_misfit < 1e-3);
     // and the shared ions are not unique to either
-    assert_eq!(feature(0, "split_num_unique"), 2.0);
-    assert_eq!(feature(1, "split_num_unique"), 2.0);
+    assert_eq!(a.split_num_unique, 2.0);
+    assert_eq!(b.split_num_unique, 2.0);
 }
 
 #[test]
@@ -145,10 +146,14 @@ fn test_no_signal_gives_finite_features() {
         peaks,
         &[true],
         FWHM_RT,
-        None,
+        FWHM_MOBILITY,
         TOLERANCE,
     );
-    assert_eq!(split.features(0), [0.0; FEATURE_NAMES.len()]);
+    let expected = SplitFeatures {
+        split_logit: LOGIT,
+        ..Default::default()
+    };
+    assert_eq!(split.features(0, LOGIT), expected);
 }
 
 /// What happens to B, the best PSM, and A. All ions have the intensity 100, but the own ions of B `own_b`.
@@ -166,7 +171,7 @@ fn stays(own_b: f32, sequence: [u64; 2], form: [u64; 2], apex_b: usize) -> Vec<b
 }
 
 #[test]
-fn test_twins_stay_by_their_own_evidence() {
+fn test_twins_stay_by_their_unshared_evidence() {
     // B without its own ions goes, although it has the better score
     assert_eq!(stays(0.0, [0, 1], [0, 1], 10), [false, true]);
     // both stay if both have their own ions
@@ -201,7 +206,7 @@ fn test_the_best_of_one_form_stays_at_the_same_time() {
 
 #[test]
 fn test_only_the_signal_at_the_same_mobility_is_divided() {
-    // given: A and B in the proportion 3 : 1, with mobility peaks of a full width at half maximum of 0.02
+    // given: A and B in the proportion 3 : 1, with mobility peaks of the width FWHM_MOBILITY
     let run = mixture();
     let shares_with_b_at = |mobility_b: f32| {
         let at = |mobility: f32| MobilityFilter::Window {
@@ -211,7 +216,15 @@ fn test_only_the_signal_at_the_same_mobility_is_divided() {
         let mut a = peptide(501.0, 10, &[OWN_A, SHARED]);
         let mut b = peptide(501.5, 10, &[OWN_B, SHARED]);
         (a.mobility, b.mobility) = (at(1.0), at(mobility_b));
-        Split::new(&run, vec![a, b], &[true; 2], FWHM_RT, Some(0.02), TOLERANCE).own_share(0)
+        Split::new(
+            &run,
+            vec![a, b],
+            &[true; 2],
+            FWHM_RT,
+            FWHM_MOBILITY,
+            TOLERANCE,
+        )
+        .own_share(0)
     };
 
     // when: B is at the mobility of A, at the edge of its window and at another mobility

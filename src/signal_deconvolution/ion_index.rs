@@ -3,13 +3,10 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::algorithm::{mobility_overlap, CandidatePeak};
+use super::algorithm::{mobility_overlap, CandidatePeak, MIN_OVERLAP};
 use crate::constants::PPM;
 use crate::isotope::{isotope_mz, IsotopeOffset};
 use crate::traits::DIADataTrait;
-
-/// A competitor has at least this share of its signal in the mobility window of the candidate.
-const MIN_MOBILITY_OVERLAP: f64 = 0.01;
 
 /// The ions that start to elute in one quadrupole observation and one block of cycles.
 type Key = (usize, usize);
@@ -36,7 +33,7 @@ pub struct IonIndex {
     ions: FxHashMap<Key, Vec<IndexedIon>>,
     /// Cycles of a block, the largest number of cycles of a peak
     block: usize,
-    fwhm_mobility: Option<f32>,
+    fwhm_mobility: f32,
 }
 
 impl IonIndex {
@@ -45,7 +42,7 @@ impl IonIndex {
         dia_data: &T,
         peaks: &[CandidatePeak],
         last_isotope: IsotopeOffset,
-        fwhm_mobility: Option<f32>,
+        fwhm_mobility: f32,
         ions_of: impl Fn(usize) -> I + Sync,
     ) -> Self {
         let longest_peak = peaks.iter().map(|peak| peak.elution.len()).max();
@@ -102,20 +99,16 @@ impl IonIndex {
         let mut matches = Vec::new();
         for (observation, _) in dia_data.select_observations(peak.precursor_mz, peak.mobility) {
             for block in blocks.clone() {
-                let Some(mut others) = self.ions.get(&(observation, block)).map(Vec::as_slice)
-                else {
+                let Some(others) = self.ions.get(&(observation, block)) else {
                     continue;
                 };
-                for (ion, &mz) in peak.ions.mz.iter().enumerate() {
-                    let tolerance = mass_tolerance * PPM * mz;
-                    others = &others[others.partition_point(|other| other.mz < mz - tolerance)..];
-                    let in_tolerance = others.iter().take_while(|other| other.mz <= mz + tolerance);
-                    matches.extend(in_tolerance.map(|other| Match {
-                        other: other.candidate as usize,
-                        ion,
-                        other_ion: other.ion as usize,
-                    }));
-                }
+                let pairs =
+                    pairs_in_tolerance(&peak.ions.mz, others, |other| other.mz, mass_tolerance);
+                matches.extend(pairs.map(|(ion, k)| Match {
+                    other: others[k].candidate as usize,
+                    ion,
+                    other_ion: others[k].ion as usize,
+                }));
             }
         }
         matches.retain(|found| found.other != c && self.overlap(peak, &peaks[found.other]));
@@ -128,6 +121,23 @@ impl IonIndex {
     fn overlap(&self, a: &CandidatePeak, b: &CandidatePeak) -> bool {
         a.first_cycle < b.cycle_stop()
             && b.first_cycle < a.cycle_stop()
-            && mobility_overlap(a.mobility, b.mobility, self.fwhm_mobility) >= MIN_MOBILITY_OVERLAP
+            && mobility_overlap(a.mobility, b.mobility, self.fwhm_mobility) >= MIN_OVERLAP
     }
+}
+
+/// The index pairs of the ions `mz` and `others` that are within `mass_tolerance` (ppm). Both are sorted by m/z.
+pub fn pairs_in_tolerance<'a, T>(
+    mz: &'a [f32],
+    others: &'a [T],
+    mz_of: impl Fn(&T) -> f32 + Copy + 'a,
+    mass_tolerance: f32,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut start = 0;
+    mz.iter().enumerate().flat_map(move |(i, &mz)| {
+        let tolerance = mass_tolerance * PPM * mz;
+        start += others[start..].partition_point(|other| mz_of(other) < mz - tolerance);
+        (start..others.len())
+            .take_while(move |&k| mz_of(&others[k]) <= mz + tolerance)
+            .map(move |k| (i, k))
+    })
 }

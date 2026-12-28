@@ -3,8 +3,9 @@
 use std::ops::Range;
 
 use super::fit::MixedSpectrum;
+use crate::dense_xic_observation::XicExtractor;
 use crate::mz_index::MZIndex;
-use crate::traits::{DIADataTrait, QuadrupoleObservationTrait, ScanFilterOf};
+use crate::traits::DIADataTrait;
 
 /// The library ions of one candidate, ordered by m/z.
 #[derive(Debug, Clone, Default)]
@@ -31,15 +32,16 @@ impl LibraryIons {
             mz_indices,
         }
     }
+
+    pub fn intensity_f64(&self) -> Vec<f64> {
+        self.intensity.iter().copied().map(f64::from).collect()
+    }
 }
 
-/// The raw signal that a candidate was extracted from.
+/// The raw signal in the peak window of a candidate.
 pub struct PeakWindow<'a, T: DIADataTrait> {
-    pub dia_data: &'a T,
-    /// The quadrupole observations that isolated the candidate
-    pub observations: Vec<(usize, ScanFilterOf<T>)>,
-    pub first_cycle: usize,
-    /// Weight of each cycle from `first_cycle` on
+    pub signal: XicExtractor<'a, T>,
+    /// Weight of each cycle of the window
     pub elution: &'a [f64],
 }
 
@@ -79,40 +81,27 @@ impl<T: DIADataTrait> PeakWindow<'_, T> {
     /// Intensity of the raw peaks of the m/z indices `mz_indices`, weighted by the elution of the candidate.
     fn intensity(&self, mz_indices: Range<usize>) -> f64 {
         let mut sum = 0.0;
-        self.for_each_peak(mz_indices, |cycle, intensity| {
-            sum += self.elution[cycle] * f64::from(intensity);
-        });
+        self.signal
+            .for_each_peak(mz_indices, |cycle, intensity, _| {
+                sum += self.elution[cycle] * f64::from(intensity);
+            });
         sum
     }
 
     /// The observed intensity of each of `ions`, weighted by the elution of the candidate, and the intensities of their
     /// raw peaks.
-    pub fn intensities(&self, ions: &LibraryIons) -> (Vec<f64>, Vec<f32>) {
+    pub fn intensities(&self, ions: &LibraryIons) -> (Vec<f64>, Vec<f64>) {
         let mut raw = Vec::new();
         let mut intensity_of = |mz_indices: &Range<usize>| {
             let mut sum = 0.0;
-            self.for_each_peak(mz_indices.clone(), |cycle, intensity| {
-                sum += self.elution[cycle] * f64::from(intensity);
-                raw.push(intensity);
-            });
+            self.signal
+                .for_each_peak(mz_indices.clone(), |cycle, intensity, _| {
+                    sum += self.elution[cycle] * f64::from(intensity);
+                    raw.push(f64::from(intensity));
+                });
             sum
         };
         let weighted = ions.mz_indices.iter().map(&mut intensity_of).collect();
         (weighted, raw)
-    }
-
-    fn for_each_peak(&self, mz_indices: Range<usize>, mut add_peak: impl FnMut(usize, f32)) {
-        if mz_indices.is_empty() {
-            return;
-        }
-        for (observation, scan_filter) in &self.observations {
-            self.dia_data.quadrupole_observations()[*observation].for_each_peak(
-                scan_filter,
-                mz_indices.clone(),
-                self.first_cycle,
-                self.first_cycle + self.elution.len(),
-                |cycle, intensity, _| add_peak(cycle, intensity),
-            );
-        }
     }
 }

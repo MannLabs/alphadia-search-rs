@@ -1,8 +1,6 @@
+use crate::constants::FWHM_PER_SIGMA;
 use numpy::ndarray::Array1;
 use std::f32::consts::PI;
-
-/// Full width at half maximum of a Gaussian in units of its standard deviation.
-pub const FWHM_PER_SIGMA: f32 = 2.3548;
 
 #[derive(Clone)]
 pub struct GaussianKernel {

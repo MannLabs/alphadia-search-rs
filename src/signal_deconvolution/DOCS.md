@@ -25,7 +25,7 @@ B. What tells them apart is what is left of the evidence for the candidate once 
 | `proba` | the score of each PSM. A **lower** value is better |
 | `mass_tolerance` | the calibrated MS2 tolerance of the search in ppm |
 | `fwhm_rt` | the calibrated FWHM of the elution peaks in seconds |
-| `fwhm_mobility` | the calibrated FWHM of the mobility peaks, for data with ion mobility |
+| `fwhm_mobility` | the calibrated FWHM of the mobility peaks. Data without ion mobility ignores it |
 
 # Output
 
@@ -79,7 +79,7 @@ evidence is enough is the task of the FDR, not of this step.
 **2. Find the competitors** of each candidate: all candidates with a better `proba` that can have put signal into its
 peak. There is no RT tolerance and no minimum number of shared ions:
 
-- the quadrupole isolated M0, M+1 or M+2 of the competitor in a window that the candidate is read from,
+- the quadrupole isolated M0, M+1 or M+2 of the competitor in an isolation window that the candidate is read from,
 - the peak windows of both overlap in time,
 - with ion mobility, at least 1 % of the mobility peak of the competitor is in the mobility window of the candidate,
 - an ion of each can pick up the same raw peak.
@@ -90,7 +90,7 @@ twice.
 
 **3. Read the mixed spectrum** in the peak window of the candidate, and with ion mobility in the mobility window that
 scoring reads (`Candidate::centred_mobility_filter`). The intensity of an ion is the sum over the cycles,
-weighted by a Gaussian with the FWHM of the run at the apex of the candidate. A peptide at the edge of the window
+weighted by a Gaussian with the FWHM of the run at the apex of the candidate. A peptide at the edge of the peak window
 therefore counts little. Two ions are one row of the fit only if they pick up the same raw peak. An ion without a peak is
 a row with the intensity 0, which counts against each spectrum that predicts it.
 
@@ -105,4 +105,4 @@ counts.
 - Targets and decoys are treated the same; the method does not know which is which.
 - The share of evidence must not become a classifier feature: it describes how crowded the library is around a
   candidate, which differs between targets and decoys.
-- A PSM that is repeated, not in `candidates`, not in `lib` or without a charge is an error, as is a NaN `proba`.
+- A PSM that is repeated, not in `candidates` or not in `lib` is an error, as is a NaN `proba`.

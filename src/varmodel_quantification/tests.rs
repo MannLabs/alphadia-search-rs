@@ -20,6 +20,7 @@ fn fit(
         intensity_library,
         precursor,
         &vec![1.0; intensity.len()],
+        &[],
         n_runs,
         n_precursors,
         config,
@@ -592,6 +593,7 @@ fn test_variance_curve_is_flat_for_equal_noise_with_skewed_shares() {
     }
     let groups = build_groups(
         &run_major(&log2_values),
+        &[],
         &intensity_library,
         &precursor,
         n_runs,

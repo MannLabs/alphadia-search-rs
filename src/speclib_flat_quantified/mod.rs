@@ -7,6 +7,7 @@
 //! Therefore, additional columns are needed on top of the regular SpecLibFlat and some columns are used differently.
 //!
 //! `fragment_intensity` is the intensity of the fragment ion observed in the experimental data.
+//! `fragment_background` is the background under the peak of the fragment ion, estimated from the cycles next to it.
 //! `fragment_intensity_library` is the intensity of the fragment ion in the spectral library.
 //! `fragment_mz_observed` is the m/z value of the fragment ion observed in the experimental data.
 //! `fragment_correlation_observed` is the correlation coefficient between the fragment's elution profile and the median profile of all fragments for that precursor.
@@ -68,6 +69,8 @@ pub struct SpecLibFlatQuantified {
     fragment_mz: Vec<f32>,
     /// Fragment intensity values in original library order (NOT sorted, maintains original order within each precursor)
     fragment_intensity: Vec<f32>,
+    /// Background under the peak of every fragment
+    fragment_background: Vec<f32>,
     /// Fragment intensity of the spectral library
     fragment_intensity_library: Vec<f32>,
     /// Fragment cardinality values
@@ -118,6 +121,7 @@ impl SpecLibFlatQuantified {
             fragment_mz_library: Vec::new(),
             fragment_mz: Vec::new(),
             fragment_intensity: Vec::new(),
+            fragment_background: Vec::new(),
             fragment_intensity_library: Vec::new(),
             fragment_cardinality: Vec::new(),
             fragment_charge: Vec::new(),
@@ -202,6 +206,10 @@ impl SpecLibFlatQuantified {
             self.fragment_intensity.clone().into_pyarray(py),
         )?;
         fragment_dict.set_item(
+            "background",
+            self.fragment_background.clone().into_pyarray(py),
+        )?;
+        fragment_dict.set_item(
             "intensity_library",
             self.fragment_intensity_library.clone().into_pyarray(py),
         )?;
@@ -271,6 +279,7 @@ impl SpecLibFlatQuantified {
         let mut fragment_mz_library = Vec::new();
         let mut fragment_mz = Vec::new();
         let mut fragment_intensity = Vec::new();
+        let mut fragment_background = Vec::new();
         let mut fragment_intensity_library = Vec::new();
         let mut fragment_cardinality = Vec::new();
         let mut fragment_charge = Vec::new();
@@ -314,6 +323,7 @@ impl SpecLibFlatQuantified {
             fragment_mz_library.extend(precursor.fragment_mz_library);
             fragment_mz.extend(precursor.fragment_mz);
             fragment_intensity.extend(precursor.fragment_intensity);
+            fragment_background.extend(precursor.fragment_background);
             fragment_intensity_library.extend(precursor.fragment_intensity_library);
             fragment_cardinality.extend(precursor.fragment_cardinality);
             fragment_charge.extend(precursor.fragment_charge);
@@ -381,6 +391,7 @@ impl SpecLibFlatQuantified {
             fragment_mz_library,
             fragment_mz,
             fragment_intensity,
+            fragment_background,
             fragment_intensity_library,
             fragment_cardinality,
             fragment_charge,

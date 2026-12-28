@@ -71,6 +71,7 @@ fn run(simulation: &Simulation, fragment_censoring_correction: bool, gamma: f64)
         &simulation.intensity_library,
         &simulation.precursor,
         &simulation.correlation,
+        &[],
         simulation.n_runs,
         simulation.n_precursors,
         &FitConfig {

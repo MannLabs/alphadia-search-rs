@@ -75,6 +75,7 @@ a library intensity (0 or not finite) are ignored.
 | `intensity_library` | `(n_ions,)` | library intensity of every fragment                |
 | `precursor` | `(n_ions,)`        | precursor (group) index of every fragment, `< n_precursors` |
 | `correlation` | `(n_runs, n_ions)` | XIC correlation of every fragment measurement, in [0, 1] |
+| `background` | `(n_runs, n_ions)` | background in every fragment intensity, optional |
 
 The arrays are run-major and C-contiguous like those of the intensity drift correction. The
 fragments of a precursor need not be adjacent.
@@ -130,6 +131,42 @@ The loss scale and the shrinkage are derived from the data, not tuned:
 
 `sigma` is floored at a small value so that data whose majority of residuals is exactly zero
 still downweights its outliers.
+
+# Background
+
+Interference and chemical noise add to the intensity of every run. The added part is a larger fraction of a low
+abundance, so it compresses ratios, most of all those of faint precursors. The quantification measures this background
+`B[f, r]` next to the peak, and the model expects it on top of the peptide signal:
+
+```text
+log2(I[f, r] / s[f]) = log2(2 ** (q[g, r] + c[f]) + B[f, r] / s[f]) + e[f, r]
+```
+
+The background is not subtracted from the intensity, so a measurement never becomes negative. With `eta = q + c`
+and the signal fraction `d = 2 ** eta / (2 ** eta + B / s)`, a Gauss-Newton step keeps the reweighted least squares:
+
+```text
+y = eta + e / d,   w = d ** 2 / (v + (sigma / tau) ** 2 * e ** 2)
+```
+
+A measurement that is mostly background thus says little about the abundance and loses its weight. `v` stays the
+variance at the total intensity, the noise of which does not depend on where the ions come from. With `B = 0` the fit is
+the one above.
+
+The correction removes bias but adds the noise of the background. Background compresses only ratios that exist, so the
+correction is worth its noise for a precursor that changes between the runs, not for one that does not. The change is
+judged by its reproducibility: the fragments of a precursor, sorted by library intensity, are dealt alternately to two
+halves, and each half is fitted without background. With `a` and `b` the run quantities of the halves, relative to
+their mean over the runs and to the median precursor of every run,
+
+```text
+r[g] = 2 * sum_r a b / sum_r (a ** 2 + b ** 2),   rho[g] = 2 r / (1 + r),   0 for r <= 0
+q[g, r] = q_0[g, r] + rho[g] * (q_B[g, r] - q_0[g, r])
+```
+
+where `q_0` is the fit without and `q_B` the fit with the background. `rho` is the split-half reliability
+(Spearman-Brown) of the ratios of all fragments. It has no parameter and uses only the runs of the fit. A single run
+has no ratio and keeps `q_0`.
 
 # Censored missing fragments
 

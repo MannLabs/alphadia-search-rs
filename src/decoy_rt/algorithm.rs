@@ -104,8 +104,7 @@ impl RtModel {
     }
 }
 
-/// The RT of the decoy of each target. Row i of `decoy_sequences` is the decoy of target i, and has its length
-/// and its modifications.
+/// The RT of the decoy of each target. Row i of `decoy_sequences` is the decoy of target i, and has its length.
 ///
 /// A decoy keeps the RT of its target if this is not finite, or if all targets have the same RT.
 pub fn decoy_rt(

@@ -2,7 +2,7 @@
 //!
 //! A decoy has the library RT of its target, although its sequence would elute at another time. Here it gets
 //! `decoy RT = target RT + model(decoy) - model(target)`, on the logit scale of [`algorithm::RtScale`]. The model learns the
-//! library RT of the targets from their sequence and modifications, so no decoy RT is needed, and RTs of any
+//! library RT of the targets from their sequence, so no decoy RT is needed, and RTs of any
 //! source and scale can be used. The error of the model for a target cancels in the difference.
 //!
 //! The model is a linear model per length range ([`linear`]) and a neural network for what the linear model
@@ -33,7 +33,6 @@ use pyo3::prelude::*;
 /// # Arguments
 /// * `sequence` and `decoy_sequence` - ASCII codes, one row per target
 /// * `naa` - The number of amino acids of each row
-/// * `num_oxidations`, `num_acetylations` - The number of these modifications of each target
 /// * `rt` - The library RT of each target, on any scale
 ///
 /// # Returns
@@ -44,8 +43,6 @@ pub fn decoy_rt<'py>(
     sequence: PyReadonlyArray2<'py, u8>,
     decoy_sequence: PyReadonlyArray2<'py, u8>,
     naa: PyReadonlyArray1<'py, u8>,
-    num_oxidations: PyReadonlyArray1<'py, u8>,
-    num_acetylations: PyReadonlyArray1<'py, u8>,
     rt: PyReadonlyArray1<'py, f32>,
 ) -> PyResult<Bound<'py, PyArray1<f32>>> {
     require_c_contiguous(&*sequence, "sequence")?;
@@ -54,8 +51,6 @@ pub fn decoy_rt<'py>(
         sequences: sequence.as_slice()?,
         sequence_width: sequence.shape()[1],
         naa: naa.as_slice()?,
-        num_oxidations: num_oxidations.as_slice()?,
-        num_acetylations: num_acetylations.as_slice()?,
     };
     let (decoy_sequences, rt) = (decoy_sequence.as_slice()?, rt.as_slice()?);
     let rt = py

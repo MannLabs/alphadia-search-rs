@@ -15,23 +15,16 @@ pub const RESIDUE_CODES: [u8; 256] = {
     codes
 };
 
-/// Sequences in rows of `sequence_width` bytes, with the modifications that the model uses.
+/// Sequences in rows of `sequence_width` bytes. The model does not use modifications.
 #[derive(Clone, Copy)]
 pub struct Peptides<'a> {
     pub sequences: &'a [u8],
     pub sequence_width: usize,
     pub naa: &'a [u8],
-    pub num_oxidations: &'a [u8],
-    pub num_acetylations: &'a [u8],
 }
 
-/// One peptide. The order of the fields is the order in which the peptides are sorted.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Peptide<'a> {
-    pub sequence: &'a [u8],
-    pub num_oxidations: u8,
-    pub num_acetylations: u8,
-}
+/// The sequence of one peptide.
+pub type Peptide<'a> = &'a [u8];
 
 impl<'a> Peptides<'a> {
     pub fn len(&self) -> usize {
@@ -39,19 +32,12 @@ impl<'a> Peptides<'a> {
     }
 
     pub fn get(&self, i: usize) -> Peptide<'a> {
-        Peptide {
-            sequence: &self.sequences[i * self.sequence_width..][..self.naa[i] as usize],
-            num_oxidations: self.num_oxidations[i],
-            num_acetylations: self.num_acetylations[i],
-        }
+        &self.sequences[i * self.sequence_width..][..self.naa[i] as usize]
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let n = self.len();
-        if self.sequences.len() != n * self.sequence_width
-            || self.num_oxidations.len() != n
-            || self.num_acetylations.len() != n
-        {
+        if self.sequences.len() != n * self.sequence_width {
             return Err("The peptide columns must have the same length".to_string());
         }
         if self.naa.iter().any(|&l| l as usize > self.sequence_width) {

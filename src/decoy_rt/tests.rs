@@ -5,11 +5,10 @@ use super::peptide::{Peptide, Peptides, AMINO_ACIDS};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-/// Peptides of 7 to 19 residues without modifications, and their RT.
+/// Peptides of 7 to 19 residues, and their RT.
 pub struct Library {
     sequences: Vec<u8>,
     naa: Vec<u8>,
-    no_modifications: Vec<u8>,
     pub rt: Vec<f32>,
 }
 
@@ -21,8 +20,6 @@ impl Library {
             sequences: &self.sequences,
             sequence_width: WIDTH,
             naa: &self.naa,
-            num_oxidations: &self.no_modifications,
-            num_acetylations: &self.no_modifications,
         }
     }
 
@@ -44,7 +41,6 @@ impl Library {
         self.sequences
             .extend_from_slice(&from.sequences[i * WIDTH..][..WIDTH]);
         self.naa.push(from.naa[i]);
-        self.no_modifications.push(0);
         self.rt.push(from.rt[i]);
     }
 }
@@ -65,12 +61,7 @@ pub fn synthetic(num_peptides: usize, seed: u64) -> Library {
         row[..n as usize].fill_with(|| AMINO_ACIDS[rng.random_range(0..AMINO_ACIDS.len())]);
     }
     let rt = sequences.chunks(WIDTH).map(synthetic_rt).collect();
-    Library {
-        sequences,
-        no_modifications: vec![0; num_peptides],
-        naa,
-        rt,
-    }
+    Library { sequences, naa, rt }
 }
 
 /// A small network, which trains fast.

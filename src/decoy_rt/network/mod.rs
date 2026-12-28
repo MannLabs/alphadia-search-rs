@@ -1,8 +1,8 @@
 //! The neural network for what the linear RT model misses.
 //!
 //! One embedding per position and amino acid, with the position counted from the N-terminus and from the
-//! C-terminus, is summed over the sequence. A dense layer of the length, the modifications and the linear
-//! prediction is added. Two hidden layers and the output follow, with ReLU after each layer but the last.
+//! C-terminus, is summed over the sequence. A dense layer of the length and the linear prediction
+//! is added. Two hidden layers and the output follow, with ReLU after each layer but the last.
 //!
 //! It is trained on the mean squared error with AdamW and the one-cycle learning rate, with the defaults of
 //! torch. The hidden layers and the output are a [`mlp::Network`].
@@ -23,8 +23,8 @@ const POSITIONS: usize = 36;
 const NUM_SLOTS: usize = 2 * POSITIONS;
 const NUM_CODES: usize = NO_RESIDUE as usize + 1;
 const NUM_EMBEDDINGS: usize = NUM_SLOTS * NUM_CODES;
-/// Length, oxidations, acetylations and linear prediction.
-const NUM_DENSE: usize = 4;
+/// Length and linear prediction.
+const NUM_DENSE: usize = 2;
 /// Peptides that pass through the network together on one thread. The gradients of the units are added in their
 /// order, so the size must not depend on the number of threads.
 const UNIT_ROWS: usize = 64;
@@ -79,12 +79,7 @@ impl Inputs {
             .with_min_len(UNIT_ROWS)
             .for_each(|((codes, dense), (peptide, &linear))| {
                 let (from_start, from_end) = codes.split_at_mut(POSITIONS);
-                let residues = || {
-                    peptide
-                        .sequence
-                        .iter()
-                        .map(|&aa| RESIDUE_CODES[aa as usize])
-                };
+                let residues = || peptide.iter().map(|&aa| RESIDUE_CODES[aa as usize]);
                 from_start
                     .iter_mut()
                     .zip(residues())
@@ -93,12 +88,7 @@ impl Inputs {
                     .iter_mut()
                     .zip(residues().rev())
                     .for_each(|(c, r)| *c = r);
-                dense.copy_from_slice(&[
-                    peptide.sequence.len() as f32 / 20.0,
-                    f32::from(peptide.num_oxidations),
-                    f32::from(peptide.num_acetylations),
-                    linear as f32 / 4.0,
-                ]);
+                dense.copy_from_slice(&[peptide.len() as f32 / 20.0, linear as f32 / 4.0]);
             });
         Self { codes, dense }
     }

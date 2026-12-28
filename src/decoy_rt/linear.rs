@@ -1,7 +1,7 @@
 //! A linear RT model per length range.
 //!
-//! Features: the number of each amino acid, of oxidations and of N-terminal acetylations, the amino acids at the
-//! first and the last three positions, and a constant.
+//! Features: the number of each amino acid, the amino acids at the first and the last three positions, and a
+//! constant.
 
 use super::peptide::{Peptide, AMINO_ACIDS, NO_RESIDUE, RESIDUE_CODES};
 use crate::numeric::linear_algebra::solve_positive_definite;
@@ -12,9 +12,7 @@ const LENGTH_EDGES: [usize; 6] = [9, 11, 13, 16, 20, 25];
 const NUM_LENGTH_RANGES: usize = LENGTH_EDGES.len() + 1;
 const END_POSITIONS: usize = 3;
 
-const OXIDATIONS: usize = AMINO_ACIDS.len();
-const ACETYLATIONS: usize = OXIDATIONS + 1;
-const ENDS: usize = ACETYLATIONS + 1;
+const ENDS: usize = AMINO_ACIDS.len();
 const CONSTANT: usize = ENDS + 2 * END_POSITIONS * AMINO_ACIDS.len();
 const NUM_FEATURES: usize = CONSTANT + 1;
 
@@ -30,9 +28,8 @@ pub struct LinearRt {
     weights: Vec<[f64; NUM_FEATURES]>,
 }
 
-/// Calls `add` with each feature of `peptide` that is not 0, and its value. A feature can come more than once.
-fn for_each_feature(peptide: &Peptide, mut add: impl FnMut(usize, f64)) {
-    let sequence = peptide.sequence;
+/// Calls `add` with each feature of `sequence` that is not 0, and its value. A feature can come more than once.
+fn for_each_feature(sequence: Peptide, mut add: impl FnMut(usize, f64)) {
     let code = |i: usize| {
         let code = RESIDUE_CODES[sequence[i] as usize];
         (code != NO_RESIDUE).then_some(code as usize)
@@ -40,8 +37,6 @@ fn for_each_feature(peptide: &Peptide, mut add: impl FnMut(usize, f64)) {
     (0..sequence.len())
         .filter_map(code)
         .for_each(|c| add(c, 1.0));
-    add(OXIDATIONS, f64::from(peptide.num_oxidations));
-    add(ACETYLATIONS, f64::from(peptide.num_acetylations));
     let n = sequence.len();
     for i in 0..END_POSITIONS.min(n) {
         for (end, position) in [(i, i), (END_POSITIONS + i, n - 1 - i)] {
@@ -113,10 +108,10 @@ impl LinearRt {
             .map(|(peptides, y)| {
                 let mut sums = vec![NormalEquations::new(); NUM_LENGTH_RANGES];
                 let mut features = Vec::new();
-                for (peptide, &y) in peptides.iter().zip(y) {
+                for (&peptide, &y) in peptides.iter().zip(y) {
                     features.clear();
                     for_each_feature(peptide, |i, value| features.push((i, value)));
-                    sums[length_range(peptide.sequence.len())].add_peptide(&features, y);
+                    sums[length_range(peptide.len())].add_peptide(&features, y);
                 }
                 sums
             })
@@ -133,8 +128,8 @@ impl LinearRt {
     }
 
     pub fn predict(&self, peptides: &[Peptide]) -> Vec<f64> {
-        let predict = |peptide: &Peptide| {
-            let weights = &self.weights[length_range(peptide.sequence.len())];
+        let predict = |&peptide: &Peptide| {
+            let weights = &self.weights[length_range(peptide.len())];
             let mut sum = 0.0;
             for_each_feature(peptide, |i, value| sum += weights[i] * value);
             sum

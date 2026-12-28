@@ -71,7 +71,7 @@ impl RtModel {
             .map(|i| (targets.get(i), rt[i]))
             .collect();
         // The precursors of a peptide with the same RT are one row. The sort makes the fit independent of their order.
-        fit.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        fit.par_sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.total_cmp(&b.1)));
         fit.dedup();
         let scale = RtScale::fit(fit.iter().map(|&(_, rt)| rt))?;
         fit.shuffle(&mut StdRng::seed_from_u64(SEED));

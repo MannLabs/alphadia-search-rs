@@ -7,6 +7,12 @@
 //!
 //! The cutoff rests on all precursors above it, so it is nearly the same in every search of a file, unlike a cutoff
 //! taken from the weakest precursors that the calibration identified.
+//!
+//! The q-value says how pure the kept targets are, not how many identifiable targets are lost. The other rule,
+//! `CutoffLimits::min_share_of_true_targets`, asks for that directly: the number of true targets down to a score is
+//! the number of targets minus that of the null targets, which the decoys estimate. It rises along the ranking until
+//! no true targets are left, and the candidates are kept down to the score at which a share of that number is
+//! reached.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,6 +21,10 @@ use std::fmt;
 /// is not asked to keep all of them: about 1 % of the high-confidence precursors are false, and those are anywhere in
 /// the ranking.
 const MIN_SHARE_OF_HIGH_CONFIDENCE: f64 = 0.98;
+
+/// The lower end of the ranking, as a share of the sampled precursors, in which true targets are taken to be rare.
+/// The null targets per decoy are counted there.
+const NULL_SHARE_OF_RANKING: f64 = 0.5;
 
 /// A peak of a precursor of the sample, with its selection score.
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +40,9 @@ pub struct SampledScore {
 pub struct CutoffLimits {
     /// the candidates are kept down to the score at which the q-value of the precursors reaches this value
     pub max_q_value: f64,
+    /// with a value, the candidates are instead kept down to the score that holds this share of the estimated true
+    /// targets, whatever the q-value and the high-confidence precursors ask for
+    pub min_share_of_true_targets: Option<f64>,
     /// at most this share of the sampled peaks is kept, or None for no limit
     pub max_share_of_peaks: Option<f64>,
 }
@@ -44,6 +57,8 @@ pub struct QValueCutoff {
     pub num_within_q_value: usize,
     /// the number of sampled peaks down to `MIN_SHARE_OF_HIGH_CONFIDENCE` of the high-confidence precursors
     pub num_for_high_confidence: usize,
+    /// the number of sampled peaks down to `CutoffLimits::min_share_of_true_targets`, if that is the rule
+    pub num_for_true_targets: Option<usize>,
     pub num_kept: usize,
 }
 
@@ -52,10 +67,13 @@ impl fmt::Display for QValueCutoff {
         let cutoff = self
             .cutoff
             .map_or("none".to_string(), |cutoff| format!("{cutoff:.3}"));
+        let for_true_targets = self.num_for_true_targets.map_or(String::new(), |num| {
+            format!(", {num} hold the share of the true targets")
+        });
         write!(
             f,
             "{} sampled candidates are within the q-value, {} hold {MIN_SHARE_OF_HIGH_CONFIDENCE} of the \
-             high-confidence precursors; the cutoff {cutoff} keeps {} of {} sampled candidates",
+             high-confidence precursors{for_true_targets}; the cutoff {cutoff} keeps {} of {} sampled candidates",
             self.num_within_q_value, self.num_for_high_confidence, self.num_kept, self.num_sampled
         )
     }
@@ -68,8 +86,13 @@ impl fmt::Display for QValueCutoff {
 /// each of them. `high_confidence_scores` are the scores of the best peaks of the high-confidence precursors. If the
 /// cutoff keeps less than `MIN_SHARE_OF_HIGH_CONFIDENCE` of the high-confidence precursors, it is lowered until it
 /// keeps that share. If the q-value is above the maximum from the top on, the score cannot tell which peaks of this
-/// run can be identified, and every peak is kept. In all cases at most `limits.max_share_of_peaks` of the sampled
-/// peaks are kept.
+/// run can be identified, and every peak is kept.
+///
+/// With `limits.min_share_of_true_targets` the cutoff instead keeps the sampled peaks down to the score that holds
+/// that share of the estimated true targets, see `lowest_score_holding_true_targets`, and every peak if the targets
+/// do not exceed the null anywhere.
+///
+/// In all cases at most `limits.max_share_of_peaks` of the sampled peaks are kept.
 pub fn q_value_cutoff(
     sampled: &[SampledScore],
     high_confidence_scores: &[f32],
@@ -89,8 +112,9 @@ pub fn q_value_cutoff(
         }
     };
 
-    let num_within_q_value = lowest_score_within(best_of_precursors(sampled), limits.max_q_value)
-        .map_or(0, num_at_least);
+    let precursors = best_of_precursors(sampled);
+    let num_within_q_value =
+        lowest_score_within(precursors.clone(), limits.max_q_value).map_or(0, num_at_least);
     let mut depths: Vec<usize> = high_confidence_scores
         .iter()
         .map(|&score| num_at_least(score))
@@ -106,10 +130,13 @@ pub fn q_value_cutoff(
 
     // Keeping every peak when only the high-confidence precursors ask for more would keep many times the peaks they
     // need: their 98th percentile lies a few times deeper than the q-value cutoff, not at the end of the ranking.
-    let num_wanted = if num_within_q_value > 0 {
-        num_within_q_value.max(num_for_high_confidence)
-    } else {
-        descending.len()
+    let num_for_true_targets = limits.min_share_of_true_targets.map(|share| {
+        lowest_score_holding_true_targets(precursors, share).map_or(descending.len(), num_at_least)
+    });
+    let num_wanted = match num_for_true_targets {
+        Some(num) => num,
+        None if num_within_q_value > 0 => num_within_q_value.max(num_for_high_confidence),
+        None => descending.len(),
     };
     let num_kept = limits.max_share_of_peaks.map_or(num_wanted, |share| {
         num_wanted.min((share * descending.len() as f64).floor() as usize)
@@ -125,6 +152,7 @@ pub fn q_value_cutoff(
         num_sampled: descending.len(),
         num_within_q_value,
         num_for_high_confidence,
+        num_for_true_targets,
         num_kept,
     }
 }
@@ -182,6 +210,52 @@ fn lowest_score_within(mut precursors: Vec<PrecursorScore>, max_q_value: f64) ->
         }
     }
     lowest_score
+}
+
+/// The lowest score needed to hold `share` of the true targets, or None if the targets exceed the null nowhere.
+///
+/// The true targets down to a score are the targets minus the null targets, and the null targets are the decoys
+/// times the null targets per decoy. That ratio is counted in the lower `NULL_SHARE_OF_RANKING` of the ranking and is
+/// at most the ratio of all targets to all decoys. The number of true targets is the highest value that the excess
+/// of the targets reaches along the ranking.
+fn lowest_score_holding_true_targets(
+    mut precursors: Vec<PrecursorScore>,
+    share: f64,
+) -> Option<f32> {
+    // Of precursors with the same score the decoys come first, so that a tie never raises the excess.
+    precursors.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(b.is_decoy.cmp(&a.is_decoy))
+    });
+    let num_decoys = |part: &[PrecursorScore]| part.iter().filter(|p| p.is_decoy).count() as f64;
+    let num_null = (NULL_SHARE_OF_RANKING * precursors.len() as f64).ceil() as usize;
+    let null = &precursors[precursors.len() - num_null..];
+    let (num_all_decoys, num_null_decoys) = (num_decoys(&precursors), num_decoys(null));
+    if num_null_decoys == 0.0 {
+        return None;
+    }
+    let null_targets_per_decoy = ((null.len() as f64 - num_null_decoys) / num_null_decoys)
+        .min((precursors.len() as f64 - num_all_decoys) / num_all_decoys);
+
+    let mut excess = Vec::with_capacity(precursors.len());
+    let mut current = 0.0;
+    for precursor in &precursors {
+        current += if precursor.is_decoy {
+            -null_targets_per_decoy
+        } else {
+            1.0
+        };
+        excess.push(current);
+    }
+    let num_true_targets = excess.iter().copied().fold(0.0, f64::max);
+    if num_true_targets <= 0.0 {
+        return None;
+    }
+    let lowest = excess
+        .iter()
+        .position(|&value| value >= share * num_true_targets)?;
+    Some(precursors[lowest].score)
 }
 
 #[cfg(test)]

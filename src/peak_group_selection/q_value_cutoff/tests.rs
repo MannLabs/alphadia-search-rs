@@ -68,6 +68,7 @@ fn test_cutoff_keeps_the_peaks_within_the_q_value() {
     // Given: the high-confidence precursors are the two best
     let limits = CutoffLimits {
         max_q_value: 0.4,
+        min_share_of_true_targets: None,
         max_share_of_peaks: WITHOUT_LIMIT,
     };
 
@@ -91,6 +92,7 @@ fn test_cutoff_counts_the_q_value_on_the_best_peak_of_each_precursor() {
     });
     let limits = CutoffLimits {
         max_q_value: 0.4,
+        min_share_of_true_targets: None,
         max_share_of_peaks: WITHOUT_LIMIT,
     };
 
@@ -106,6 +108,7 @@ fn test_cutoff_is_lowered_to_hold_the_high_confidence_precursors() {
     // Given: a high-confidence precursor below the cutoff of the q-value
     let limits = CutoffLimits {
         max_q_value: 0.4,
+        min_share_of_true_targets: None,
         max_share_of_peaks: WITHOUT_LIMIT,
     };
 
@@ -124,6 +127,7 @@ fn test_cutoff_keeps_every_peak_when_the_decoys_lead_from_the_top() {
     let ranking = [(3.0, true), (2.0, false), (1.0, false), (0.0, true)];
     let limits = CutoffLimits {
         max_q_value: 0.4,
+        min_share_of_true_targets: None,
         max_share_of_peaks: WITHOUT_LIMIT,
     };
 
@@ -140,6 +144,7 @@ fn test_cutoff_keeps_at_most_the_maximum_share_of_peaks() {
     // Given: at most 34 % of the 9 peaks, which is 3 and below the 6 within the q-value
     let limits = CutoffLimits {
         max_q_value: 0.4,
+        min_share_of_true_targets: None,
         max_share_of_peaks: Some(0.34),
     };
 
@@ -151,4 +156,84 @@ fn test_cutoff_keeps_at_most_the_maximum_share_of_peaks() {
     assert_eq!(within.cutoff, Some(6.0));
     assert_eq!(every.cutoff, Some(6.0));
     assert_eq!(every.num_kept, 3);
+}
+
+/// 8 targets above the first decoy, then decoys and targets in turn: in the lower half there is 1 target per decoy,
+/// so the excess of the targets reaches 8 and stays there.
+const RANKING_WITH_NULL: [(f32, bool); 16] = [
+    (16.0, false),
+    (15.0, false),
+    (14.0, false),
+    (13.0, false),
+    (12.0, false),
+    (11.0, false),
+    (10.0, false),
+    (9.0, false),
+    (8.0, true),
+    (7.0, false),
+    (6.0, true),
+    (5.0, false),
+    (4.0, true),
+    (3.0, false),
+    (2.0, true),
+    (1.0, false),
+];
+
+#[test]
+fn test_lowest_score_holds_the_share_of_the_true_targets() {
+    // When / Then: 6 of the 8 true targets are reached at the sixth target, all of them at the eighth
+    assert_eq!(
+        lowest_score_holding_true_targets(precursors(&RANKING_WITH_NULL), 0.75),
+        Some(11.0)
+    );
+    assert_eq!(
+        lowest_score_holding_true_targets(precursors(&RANKING_WITH_NULL), 1.0),
+        Some(9.0)
+    );
+}
+
+#[test]
+fn test_lowest_score_for_true_targets_is_none_when_the_targets_do_not_exceed_the_null() {
+    // Given: decoys and targets in turn from the top, and a ranking without decoys
+    let no_excess = precursors(&[(4.0, true), (3.0, false), (2.0, true), (1.0, false)]);
+    let no_decoys = precursors(&[(2.0, false), (1.0, false)]);
+
+    // When / Then
+    assert_eq!(lowest_score_holding_true_targets(no_excess, 0.9), None);
+    assert_eq!(lowest_score_holding_true_targets(no_decoys, 0.9), None);
+}
+
+#[test]
+fn test_cutoff_holds_the_share_of_the_true_targets_whatever_the_high_confidence_precursors_ask() {
+    // Given: a high-confidence precursor far below the 6 peaks that hold 0.75 of the true targets
+    let limits = CutoffLimits {
+        max_q_value: 0.4,
+        min_share_of_true_targets: Some(0.75),
+        max_share_of_peaks: WITHOUT_LIMIT,
+    };
+
+    // When
+    let cutoff = q_value_cutoff(&sampled(&RANKING_WITH_NULL), &[16.0, 2.0], limits);
+
+    // Then
+    assert_eq!(cutoff.num_for_true_targets, Some(6));
+    assert_eq!(cutoff.num_kept, 6);
+    assert_eq!(cutoff.cutoff, Some(10.0));
+}
+
+#[test]
+fn test_cutoff_for_true_targets_keeps_every_peak_when_the_targets_do_not_exceed_the_null() {
+    // Given: decoys and targets in turn from the top
+    let ranking = [(4.0, true), (3.0, false), (2.0, true), (1.0, false)];
+    let limits = CutoffLimits {
+        max_q_value: 0.4,
+        min_share_of_true_targets: Some(0.75),
+        max_share_of_peaks: WITHOUT_LIMIT,
+    };
+
+    // When
+    let cutoff = q_value_cutoff(&sampled(&ranking), &[], limits);
+
+    // Then
+    assert_eq!(cutoff.cutoff, None);
 }

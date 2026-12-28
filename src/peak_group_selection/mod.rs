@@ -29,26 +29,39 @@ pub struct QValueSelection {
     /// at most this share of the candidates is kept, or None for no limit
     #[pyo3(get)]
     pub max_share_of_candidates: Option<f64>,
+    /// with a value, the candidates are instead kept down to the selection score that holds this share of the
+    /// estimated true targets
+    #[pyo3(get)]
+    pub min_share_of_true_targets: Option<f64>,
 }
 
 #[pymethods]
 impl QValueSelection {
     #[new]
-    #[pyo3(signature = (high_confidence_precursor_idx, max_q_value, max_share_of_candidates=None))]
+    #[pyo3(signature = (
+        high_confidence_precursor_idx,
+        max_q_value,
+        max_share_of_candidates=None,
+        min_share_of_true_targets=None
+    ))]
     pub fn new(
         high_confidence_precursor_idx: Vec<usize>,
         max_q_value: f64,
         max_share_of_candidates: Option<f64>,
+        min_share_of_true_targets: Option<f64>,
     ) -> PyResult<Self> {
         if !(max_q_value > 0.0 && max_q_value <= 1.0) {
             return Err(PyValueError::new_err(format!(
                 "max_q_value must be in (0, 1], got {max_q_value}"
             )));
         }
-        if let Some(share) = max_share_of_candidates {
-            if !(share > 0.0 && share <= 1.0) {
+        for (name, share) in [
+            ("max_share_of_candidates", max_share_of_candidates),
+            ("min_share_of_true_targets", min_share_of_true_targets),
+        ] {
+            if share.is_some_and(|share| !(share > 0.0 && share <= 1.0)) {
                 return Err(PyValueError::new_err(format!(
-                    "max_share_of_candidates must be in (0, 1], got {share}"
+                    "{name} must be in (0, 1], got {share:?}"
                 )));
             }
         }
@@ -56,6 +69,7 @@ impl QValueSelection {
             high_confidence_precursor_idx,
             max_q_value,
             max_share_of_candidates,
+            min_share_of_true_targets,
         })
     }
 }
@@ -80,8 +94,10 @@ impl PeakGroupSelection {
     /// `ranker`. Its high-confidence precursors, such as those of the calibration, are a heuristic: they are the
     /// examples of identifiable precursors, the decoys those of precursors that are not. Selection then
     /// keeps the candidates down to the score at which the q-value of the precursors reaches `max_q_value`, at most
-    /// `max_share_of_candidates` of them, see `q_value_cutoff`. With too few examples for a model, the score is the
-    /// dot-product score with the same cutoff. High-confidence precursors that are not in `lib` are ignored.
+    /// `max_share_of_candidates` of them, see `q_value_cutoff`. With `min_share_of_true_targets` it keeps them down to
+    /// the score that holds that share of the estimated true targets instead. With too few examples for a model, the
+    /// score is the dot-product score with the same cutoff. High-confidence precursors that are not in `lib` are
+    /// ignored.
     #[pyo3(signature = (dia_data, lib, q_value_selection=None))]
     pub fn search(
         &self,
@@ -95,6 +111,7 @@ impl PeakGroupSelection {
                 high_confidence_precursor_idx: &q_value_selection.high_confidence_precursor_idx,
                 limits: CutoffLimits {
                     max_q_value: q_value_selection.max_q_value,
+                    min_share_of_true_targets: q_value_selection.min_share_of_true_targets,
                     max_share_of_peaks: q_value_selection.max_share_of_candidates,
                 },
             },

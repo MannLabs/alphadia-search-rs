@@ -503,11 +503,7 @@ fn fit_selection_score<T: DIADataTrait + Sync>(
             is_decoy: lib.is_decoy_at(sample.precursor[i]),
         })
         .collect();
-    let high_confidence_scores: Vec<f32> = (0..measures.len())
-        .filter(|&i| examples[i] == Example::HighConfidence)
-        .map(score_of)
-        .collect();
-    let cutoff = q_value_cutoff(&sampled, &high_confidence_scores, limits);
+    let cutoff = q_value_cutoff(&sampled, limits);
     println!(
         "Selection cutoff at a q-value of {} (at most {:?} of the candidates): {cutoff}",
         limits.max_q_value, limits.max_share_of_peaks

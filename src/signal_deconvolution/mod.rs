@@ -20,6 +20,7 @@ use rustc_hash::FxHashMap;
 
 use crate::any_dia_data::{with_dia_data, AnyDIAData};
 use crate::candidate::{Candidate, CandidateCollection};
+use crate::fragment_competition::algorithm::validate_no_nan;
 use crate::isolation::IsolatedPrecursor;
 use crate::isotope::isotope_eligible_fragments;
 use crate::numeric::functions::logit;
@@ -28,7 +29,6 @@ use crate::peak_group_scoring::utils::shares;
 use crate::precursor::Precursor;
 use crate::speclib_flat::{check_lengths, ShortIons};
 use crate::traits::{DIADataTrait, MobilityFilter};
-use crate::utils::validate_no_nan;
 use crate::SpecLibFlat;
 use algorithm::{elution_profile, own_evidence, CandidatePeak};
 use signal::LibraryIons;

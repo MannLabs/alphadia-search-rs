@@ -274,16 +274,3 @@ pub fn count_values_above(values: &[f32], threshold: f32, mask: Option<&[bool]>)
         None => values.iter().filter(|&x| *x > threshold).count(),
     }
 }
-
-/// A float input that contains NaN is an error. A NaN loses each comparison, and it has no
-/// position in the sort order. One NaN can therefore change which candidates survive.
-pub fn validate_no_nan(name: &str, values: impl IntoIterator<Item = f64>) -> Result<(), String> {
-    for (index, value) in values.into_iter().enumerate() {
-        if value.is_nan() {
-            return Err(format!(
-                "{name} must not contain NaN, found one at index {index}"
-            ));
-        }
-    }
-    Ok(())
-}

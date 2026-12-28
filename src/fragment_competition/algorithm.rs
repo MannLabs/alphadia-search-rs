@@ -9,7 +9,6 @@
 
 use rayon::prelude::*;
 
-use crate::utils::validate_no_nan;
 use crate::window_groups::WindowGroups;
 
 /// Two candidates compete only if they share this number of ions or more. Fewer shared ions
@@ -201,6 +200,19 @@ fn validate_fragment_ranges(
         if start < 0 || stop < start || stop as usize > fragment_mz_len {
             return Err(format!(
                 "invalid fragment range at index {i}: [{start}, {stop}) is out of bounds for fragment_mz of length {fragment_mz_len}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A float input that contains NaN is an error. A NaN loses each comparison, and it has no
+/// position in the sort order. One NaN can therefore change which candidates survive.
+pub fn validate_no_nan(name: &str, values: impl IntoIterator<Item = f64>) -> Result<(), String> {
+    for (index, value) in values.into_iter().enumerate() {
+        if value.is_nan() {
+            return Err(format!(
+                "{name} must not contain NaN, found one at index {index}"
             ));
         }
     }

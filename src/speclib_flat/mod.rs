@@ -1300,6 +1300,12 @@ impl SpecLibFlat {
         Some(data.precursor_isotope_intensity[start..start + data.num_isotopes].to_vec())
     }
 
+    /// The charge of the precursor `precursor_idx`, or None if it is not in this view. 0 if the library has no charges.
+    pub fn precursor_charge(&self, precursor_idx: usize) -> Option<u8> {
+        let row = self.rows[self.position_of(precursor_idx)?] as usize;
+        Some(self.data.precursor_charge[row])
+    }
+
     /// Position in this view of the precursor `precursor_idx`, or None if it is not in this view.
     pub(crate) fn position_of(&self, precursor_idx: usize) -> Option<usize> {
         self.rows

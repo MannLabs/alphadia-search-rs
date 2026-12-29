@@ -222,7 +222,6 @@ fn test_search_with_too_few_high_confidence_precursors_keeps_the_dot_product_sco
             high_confidence_precursor_idx: &[best.precursor_idx],
             limits: CutoffLimits {
                 max_q_value: 0.95,
-                min_share_of_true_targets: None,
                 max_share_of_peaks: None,
             },
         },

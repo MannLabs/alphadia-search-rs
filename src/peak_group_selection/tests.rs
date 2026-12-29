@@ -432,3 +432,17 @@ fn test_student_t_log_prior_is_zero_at_the_prediction_and_falls_away_from_it() {
     assert!(far < near && near < 0.0);
     assert_eq!(near_below, near);
 }
+
+#[test]
+fn test_student_t_log_prior_is_normal_for_large_df() {
+    // Given: a prior of scale 0.5 and degrees of freedom of nearly normal deviations
+    for df in [1e6, 1e8, 1e14] {
+        // When: the prior is evaluated at 1 and 3 scales
+        let priors = [0.5, 1.5].map(|deviation| student_t_log_prior(deviation, 0.5, df));
+
+        // Then: it is the log density of a normal distribution, -z^2 / 2
+        for (prior, expected) in priors.into_iter().zip([-0.5, -4.5]) {
+            assert!((prior - expected).abs() < 1e-3, "{prior} != {expected}");
+        }
+    }
+}

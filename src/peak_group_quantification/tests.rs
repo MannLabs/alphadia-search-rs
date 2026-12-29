@@ -19,6 +19,7 @@ fn test_parameter_defaults() {
     assert_eq!(params.tolerance_ppm, 7.0);
     assert_eq!(params.top_k_fragments, 10000);
     assert!(params.fragment_isotopes);
+    assert!(!params.soft_tolerance);
 }
 
 #[test]
@@ -62,12 +63,14 @@ fn test_update_method_all_parameters() {
         let dict = PyDict::new(py);
         dict.set_item("tolerance_ppm", 20.0).unwrap();
         dict.set_item("top_k_fragments", 200).unwrap();
+        dict.set_item("soft_tolerance", true).unwrap();
 
         params.update(&dict).unwrap();
 
         // Verify all parameters changed
         assert_eq!(params.tolerance_ppm, 20.0);
         assert_eq!(params.top_k_fragments, 200);
+        assert!(params.soft_tolerance);
     });
 }
 

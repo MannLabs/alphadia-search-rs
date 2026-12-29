@@ -83,7 +83,14 @@ pub(super) fn quantify_precursor<T: DIADataTrait>(
         candidate.cycle_stop,
         candidate.cycle_center,
     );
-    let (rows, xic, mz) = extract_rows(params, dia_data, precursor, isotope_eligible, candidate)?;
+    let (rows, xic, mz) = extract_rows(
+        params,
+        dia_data,
+        precursor,
+        isotope_eligible,
+        candidate,
+        params.soft_tolerance,
+    )?;
 
     let row_mz: Vec<f32> = rows.iter().map(|row| row.mz(precursor)).collect();
     let (mz_observed, mass_error) = calculate_fragment_mz_and_errors(&mz, &xic, &row_mz);
@@ -153,6 +160,7 @@ fn extract_rows<T: DIADataTrait>(
     precursor: &Precursor,
     isotope_eligible: &[bool],
     candidate: &Candidate,
+    soft_tolerance: bool,
 ) -> Option<(Vec<FragmentRow>, Array2<f32>, Array2<f32>)> {
     let (cycle_start, cycle_stop, cycle_center) = (
         candidate.cycle_start,
@@ -181,6 +189,7 @@ fn extract_rows<T: DIADataTrait>(
         cycle_start,
         cycle_stop,
         params.tolerance_ppm,
+        soft_tolerance,
     );
     Some((rows, xic, mz))
 }
@@ -207,7 +216,7 @@ pub(super) fn fragment_centroids<T: DIADataTrait + Sync>(
             )?;
             let no_isotopes = vec![false; precursor.fragment_mz.len()];
             let (rows, xic, mz) =
-                extract_rows(params, dia_data, &precursor, &no_isotopes, candidate)?;
+                extract_rows(params, dia_data, &precursor, &no_isotopes, candidate, false)?;
             let correlation = profile_correlation(&rows, &xic);
             Some(
                 xic.indexed_iter()

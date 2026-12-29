@@ -3,6 +3,9 @@ use crate::traits::{DIADataTrait, MobilityFilter, QuadrupoleObservationTrait, Sc
 use numpy::ndarray::Array2;
 use std::ops::Range;
 
+/// Largest mass error of a peak in a soft XIC, relative to the mass tolerance. A peak has a weight of 0.14 there.
+const SOFT_CUTOFF: f32 = 2.0;
+
 /// The quadrupole observations of one precursor m/z and the cycles of one candidate, for the XICs of any list of m/z.
 pub struct XicExtractor<'a, T: DIADataTrait> {
     dia_data: &'a T,
@@ -74,7 +77,7 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
     where
         I: IntoIterator<Item = (usize, f32)>,
     {
-        self.for_each_row_peak(rows, |row, cycle, intensity, _| {
+        self.for_each_row_peak(rows, self.mass_tolerance, |row, cycle, intensity, _| {
             xic[[row, cycle]] += intensity;
         });
     }
@@ -85,36 +88,81 @@ impl<'a, T: DIADataTrait> XicExtractor<'a, T> {
         I: IntoIterator<Item = (usize, f32)>,
     {
         let mz_values = &self.dia_data.mz_index().mz;
-        self.for_each_row_peak(rows, |row, cycle, intensity, mz_idx| {
-            add_peak_with_mz(
-                &mut xic[[row, cycle]],
-                &mut dense_mz[[row, cycle]],
-                intensity,
-                mz_values[mz_idx],
-            );
-        });
+        self.for_each_row_peak(
+            rows,
+            self.mass_tolerance,
+            |row, cycle, intensity, mz_idx| {
+                add_peak_with_mz(
+                    &mut xic[[row, cycle]],
+                    &mut dense_mz[[row, cycle]],
+                    intensity,
+                    mz_values[mz_idx],
+                );
+            },
+        );
+    }
+
+    /// Like `fill_rows_with_mz`, with each intensity weighted by a normal distribution of the mass error. Its standard
+    /// deviation is the mass tolerance.
+    ///
+    /// The centroid of a weak peak is uncertain. At a hard limit, such a peak counts fully in one run and not at all
+    /// in the next.
+    pub fn fill_soft_rows_with_mz<I>(
+        &self,
+        xic: &mut Array2<f32>,
+        dense_mz: &mut Array2<f32>,
+        rows: I,
+    ) where
+        I: IntoIterator<Item = (usize, f32)>,
+    {
+        let mz_values = &self.dia_data.mz_index().mz;
+        let rows: Vec<(usize, f32)> = rows.into_iter().collect();
+        let mut row_mz = vec![0.0; xic.nrows()];
+        for &(row, mz) in &rows {
+            row_mz[row] = mz;
+        }
+        self.for_each_row_peak(
+            rows,
+            SOFT_CUTOFF * self.mass_tolerance,
+            |row, cycle, intensity, mz_idx| {
+                let mz = mz_values[mz_idx];
+                let error = (mz - row_mz[row]) / row_mz[row] * 1e6 / self.mass_tolerance;
+                add_peak_with_mz(
+                    &mut xic[[row, cycle]],
+                    &mut dense_mz[[row, cycle]],
+                    intensity * (-0.5 * error * error).exp(),
+                    mz,
+                );
+            },
+        );
     }
 
     /// The number of peaks within the mass tolerance of each m/z, over the cycles and quadrupole observations of the
     /// extractor.
     pub fn count_peaks(&self, mz: &[f32]) -> Vec<u32> {
         let mut num_peaks = vec![0; mz.len()];
-        self.for_each_row_peak(mz.iter().copied().enumerate(), |row, _, _, _| {
-            num_peaks[row] += 1
-        });
+        self.for_each_row_peak(
+            mz.iter().copied().enumerate(),
+            self.mass_tolerance,
+            |row, _, _, _| num_peaks[row] += 1,
+        );
         num_peaks
     }
 
-    /// Calls `add_peak(row, cycle - cycle_start_idx, intensity, mz_idx)` for every peak within the mass tolerance of
+    /// Calls `add_peak(row, cycle - cycle_start_idx, intensity, mz_idx)` for every peak within `mass_tolerance` of
     /// each (row, m/z) pair of `rows`, in the cycles and quadrupole observations of the extractor.
-    fn for_each_row_peak<I>(&self, rows: I, mut add_peak: impl FnMut(usize, usize, f32, usize))
-    where
+    fn for_each_row_peak<I>(
+        &self,
+        rows: I,
+        mass_tolerance: f32,
+        mut add_peak: impl FnMut(usize, usize, f32, usize),
+    ) where
         I: IntoIterator<Item = (usize, f32)>,
     {
         let mz_index = self.dia_data.mz_index();
         let rows: Vec<(usize, Range<usize>)> = rows
             .into_iter()
-            .map(|(row, mz)| (row, mz_index.tolerance_range(mz, self.mass_tolerance)))
+            .map(|(row, mz)| (row, mz_index.tolerance_range(mz, mass_tolerance)))
             .collect();
         for (obs_idx, scan_filter) in &self.observations {
             let obs = &self.dia_data.quadrupole_observations()[*obs_idx];

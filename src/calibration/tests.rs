@@ -135,8 +135,9 @@ fn test_estimator_recovers_ppm_drift_ground_truth() {
 
     // fragment m/z config: 2 kernels, ppm transform
     let mut est = CalibrationEstimator::new(2, Some(1e6));
-    est.fit(&library, &observed).expect("fit should succeed");
-    let calibrated = est.predict(&library).expect("predict should succeed");
+    est.fit(&library, &observed, None)
+        .expect("fit should succeed");
+    let calibrated = est.predict(&library, None).expect("predict should succeed");
 
     // Recovered drift (ppm) should match the ground-truth drift within ~1 ppm.
     let errors: Vec<f32> = library
@@ -184,7 +185,7 @@ fn test_fit_rejects_zero_kernels() {
 #[test]
 fn test_fit_rejects_shorter_target() {
     let mut est = CalibrationEstimator::new(2, None);
-    assert!(est.fit(&[1.0, 2.0, 3.0], &[1.0, 2.0]).is_err());
+    assert!(est.fit(&[1.0, 2.0, 3.0], &[1.0, 2.0], None).is_err());
     assert!(!est.is_fitted());
 }
 
@@ -193,7 +194,7 @@ fn test_fit_rejects_longer_target() {
     // The dangerous direction: a longer target used to fit successfully on the
     // truncated prefix and report success.
     let mut est = CalibrationEstimator::new(2, None);
-    assert!(est.fit(&[1.0, 2.0], &[1.0, 2.0, 3.0]).is_err());
+    assert!(est.fit(&[1.0, 2.0], &[1.0, 2.0, 3.0], None).is_err());
     assert!(!est.is_fitted());
 }
 
@@ -201,9 +202,9 @@ fn test_fit_rejects_longer_target() {
 fn test_unfitted_estimator_errors_instead_of_panicking() {
     let est = CalibrationEstimator::new(2, None);
     let x = [1.0, 2.0, 3.0];
-    assert!(est.predict(&x).is_err());
-    assert!(est.deviation(&x, &x).is_err());
-    assert_eq!(est.ci(&x, &x, 0.95), Ok(None));
+    assert!(est.predict(&x, None).is_err());
+    assert!(est.deviation(&x, &x, None).is_err());
+    assert_eq!(est.ci(&x, &x, 0.95, None), Ok(None));
 }
 
 #[test]
@@ -212,16 +213,17 @@ fn test_failed_refit_leaves_the_estimator_unfitted() {
     let library: Vec<f32> = (200..=1200).map(|i| i as f32).collect();
     let observed: Vec<f32> = library.iter().map(|&mz| mz * (1.0 + 5e-6)).collect();
     let mut est = CalibrationEstimator::new(2, Some(1e6));
-    est.fit(&library, &observed).expect("fit should succeed");
+    est.fit(&library, &observed, None)
+        .expect("fit should succeed");
 
     // when: a refit fails
-    let result = est.fit(&[1.0, 2.0], &[1.0, 2.0, 3.0]);
+    let result = est.fit(&[1.0, 2.0], &[1.0, 2.0, 3.0], None);
 
     // then: the model of the earlier fit is not used any more
     assert!(result.is_err());
     assert!(!est.is_fitted());
     assert_eq!(est.metrics(), None);
-    assert_eq!(est.ci(&library, &observed, 0.95), Ok(None));
+    assert_eq!(est.ci(&library, &observed, 0.95, None), Ok(None));
 }
 
 #[test]
@@ -229,10 +231,11 @@ fn test_fitted_estimator_rejects_length_mismatch() {
     let library: Vec<f32> = (200..=1200).map(|i| i as f32).collect();
     let observed: Vec<f32> = library.iter().map(|&mz| mz * (1.0 + 5e-6)).collect();
     let mut est = CalibrationEstimator::new(2, Some(1e6));
-    est.fit(&library, &observed).expect("fit should succeed");
+    est.fit(&library, &observed, None)
+        .expect("fit should succeed");
 
-    assert!(est.deviation(&library, &observed[..500]).is_err());
-    assert!(est.ci(&library, &observed[..500], 0.95).is_err());
+    assert!(est.deviation(&library, &observed[..500], None).is_err());
+    assert!(est.ci(&library, &observed[..500], 0.95, None).is_err());
 }
 
 #[test]
@@ -240,11 +243,12 @@ fn test_ci_rejects_out_of_range() {
     let library: Vec<f32> = (200..=1200).map(|i| i as f32).collect();
     let observed: Vec<f32> = library.iter().map(|&mz| mz * (1.0 + 5e-6)).collect();
     let mut est = CalibrationEstimator::new(2, Some(1e6));
-    est.fit(&library, &observed).expect("fit should succeed");
+    est.fit(&library, &observed, None)
+        .expect("fit should succeed");
 
-    assert!(est.ci(&library, &observed, -0.1).is_err());
-    assert!(est.ci(&library, &observed, 1.5).is_err());
-    assert!(est.ci(&library, &observed, 0.95).unwrap().is_some());
+    assert!(est.ci(&library, &observed, -0.1, None).is_err());
+    assert!(est.ci(&library, &observed, 1.5, None).is_err());
+    assert!(est.ci(&library, &observed, 0.95, None).unwrap().is_some());
 }
 
 #[test]
@@ -257,7 +261,8 @@ fn test_estimator_ppm_transform() {
 
     // fragment m/z config: 2 kernels, ppm transform
     let mut est = CalibrationEstimator::new(2, Some(1e6));
-    est.fit(&library, &observed).expect("fit should succeed");
+    est.fit(&library, &observed, None)
+        .expect("fit should succeed");
     assert!(est.is_fitted());
     assert_eq!(est.transform_deviation(), Some(1e6));
 
@@ -266,9 +271,9 @@ fn test_estimator_ppm_transform() {
 
     // Calibrated values should be much closer to observed than the library was.
     let dev = est
-        .deviation(&library, &observed)
+        .deviation(&library, &observed, None)
         .expect("deviation should succeed");
-    let calibrated = est.predict(&library).expect("predict should succeed");
+    let calibrated = est.predict(&library, None).expect("predict should succeed");
     let raw_err: f32 = median(
         &observed
             .iter()
@@ -288,4 +293,43 @@ fn test_estimator_ppm_transform() {
     // m/z values in the hundreds (~0.1 ppm per value).
     let med_res = median(&dev.residual.iter().map(|v| v.abs()).collect::<Vec<_>>());
     assert!(med_res < 0.5, "median residual ppm = {med_res}");
+}
+
+#[test]
+fn test_estimator_corrects_the_deviation_of_the_sequence() {
+    // Given: a curve, and values that are 3 higher for each F of the sequence
+    let mut state = 1u64;
+    let mut letter = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        b"ACDEFK"[(state >> 33) as usize % 6]
+    };
+    let peptides: Vec<Vec<u8>> = (0..1000)
+        .map(|_| (0..8).map(|_| letter()).collect())
+        .collect();
+    let sequences: Vec<&[u8]> = peptides.iter().map(Vec::as_slice).collect();
+    let input: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+    let phenylalanines = |s: &[u8]| s.iter().filter(|&&l| l == b'F').count() as f32;
+    let target: Vec<f32> = (0..1000)
+        .map(|i| 1.1 * input[i] + 3.0 * phenylalanines(sequences[i]))
+        .collect();
+
+    // When: one estimator is fitted with the sequences and one without them
+    let mut est = CalibrationEstimator::new(6, None);
+    est.fit(&input, &target, Some(&sequences)).unwrap();
+    let mut curve = CalibrationEstimator::new(6, None);
+    curve.fit(&input, &target, None).unwrap();
+
+    // Then: only the first one removes the deviation of the sequence, and it needs the sequences to do so
+    assert!(est.corrects_sequences() && !curve.corrects_sequences());
+    let residual = |est: &CalibrationEstimator| est.metrics().unwrap().1;
+    assert!(residual(&est) < 0.5, "{}", residual(&est));
+    assert!(residual(&curve) > 1.0, "{}", residual(&curve));
+    assert!(est.predict(&input, None).is_err());
+    assert!(est.predict(&input, Some(&sequences[1..])).is_err());
+
+    // When: it is fitted again without sequences, Then: the correction of the first fit is gone
+    est.fit(&input, &target, None).unwrap();
+    assert!(!est.corrects_sequences());
 }

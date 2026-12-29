@@ -9,6 +9,7 @@
 //! `ion_fisher_lib` needs a noise model fitted over all scored candidates (`IonNoiseModel`); the other features
 //! depend on the candidate alone.
 
+use numpy::ndarray::Array2;
 use rayon::prelude::*;
 
 use crate::constants::FragmentType;
@@ -16,6 +17,7 @@ use crate::peak_group_scoring::cross_candidate::CrossCandidateInput;
 use crate::peak_group_scoring::feature_block::feature_block;
 use crate::peak_group_scoring::features::CandidateFeature;
 use crate::peak_group_scoring::observation::PeakGroupObservation;
+use crate::peak_group_scoring::ScoringParameters;
 use crate::precursor::Precursor;
 
 /// Fragments with at most this ion number are short ions
@@ -36,6 +38,8 @@ const NOISE_MAX_FRAGMENT_CHARGE: u8 = 2;
 const CORRELATION_BINS: usize = 100;
 /// The chance of a fragment hit is floored here: one fragment adds at most -ln(MIN_CHANCE) surprise
 const MIN_CHANCE: f64 = 1e-4;
+/// Below this total pair weight, the pair correlation is 0
+const MIN_PAIR_WEIGHT: f64 = 1e-9;
 /// Number of ion kinds: b, y, other
 const ION_KINDS: usize = 3;
 const BASE_CLASSES: usize =
@@ -78,6 +82,15 @@ feature_block! {
         pub xic_libweighted: f32,
         /// fragment correlations averaged with the observed intensity shares as weights
         pub xic_obsweighted: f32,
+        /// mean correlation between the XICs of each pair of fragments, weighted with the product of their library
+        /// intensities. Unlike the correlations with the median profile, it needs no consensus of the fragments.
+        pub pair_correlation_lib: f32,
+        /// absolute mass error (ppm) averaged with the library intensity shares as weights. A fragment without signal
+        /// has the mass tolerance as its error.
+        pub mass_error_penalized: f32,
+        /// library intensity share of the co-eluting fragments, each weighted down with its mass error by a Gaussian
+        /// with a third of the mass tolerance as its standard deviation
+        pub mass_accuracy_lib: f32,
         /// surprise of the co-eluting fragments under the noise model, see `IonNoiseModel::fisher`. It needs all
         /// scored candidates, so it is 0 until the noise model is fitted.
         pub ion_fisher_lib: f32,
@@ -145,12 +158,12 @@ fn ion_class(
 
 /// The ion-coverage features of one candidate and the evidence of its fragments for the noise model.
 ///
-/// `top_k_fragments` is the maximum number of scored fragments per candidate. It is at least the number of fragments of
-/// `precursor`.
+/// `params.top_k_fragments` is the maximum number of scored fragments per candidate. It is at least the number of
+/// fragments of `precursor`.
 pub fn calculate_ion_coverage_features(
     observation: &PeakGroupObservation,
     precursor: &Precursor,
-    top_k_fragments: usize,
+    params: &ScoringParameters,
 ) -> (IonCoverageFeatures, Vec<IonEvidence>) {
     let PeakGroupObservation {
         observation_intensities,
@@ -228,10 +241,22 @@ pub fn calculate_ion_coverage_features(
         .map(|i| observed_share[i] * correlations[i] as f64)
         .sum::<f64>() as f32;
 
+    features.pair_correlation_lib = pair_correlation(&observation.dense_xic, library_share);
+    let tolerance = params.mass_tolerance;
+    for (i, error) in observation.mass_errors.iter().enumerate() {
+        let library_share = library_share[i] as f32;
+        features.mass_error_penalized +=
+            library_share * error.map_or(tolerance, |error| error.abs().min(tolerance));
+        if let Some(error) = error.filter(|_| coeluting[i]) {
+            features.mass_accuracy_lib +=
+                library_share * (-0.5 * (3.0 * error / tolerance).powi(2)).exp();
+        }
+    }
+
     // library intensity ranks: fragments by descending library intensity, ties in their scored order
     let mut by_intensity: Vec<usize> = (0..n).collect();
     by_intensity.sort_by(|&a, &b| library_intensities[b].total_cmp(&library_intensities[a]));
-    let n_rank_groups = top_k_fragments.div_ceil(INTENSITY_RANK_GROUP).max(1);
+    let n_rank_groups = params.top_k_fragments.div_ceil(INTENSITY_RANK_GROUP).max(1);
     let mut evidence: Vec<IonEvidence> = Vec::with_capacity(n);
     for (intensity_rank, &i) in by_intensity.iter().enumerate() {
         let hit = observation_intensities[i] > 0.0;
@@ -250,6 +275,32 @@ pub fn calculate_ion_coverage_features(
         });
     }
     (features, evidence)
+}
+
+/// The mean Pearson correlation of all pairs of rows of `xic`, weighted by the product of their `weights`. A constant row
+/// has the correlation 0 with every row.
+pub fn pair_correlation(xic: &Array2<f32>, weights: &[f64]) -> f32 {
+    // For rows z_i with mean 0 and norm 1, the pair sum is |sum_i w_i z_i|^2 - sum_i w_i^2 |z_i|^2.
+    let mut weighted_sum = vec![0.0f64; xic.ncols()];
+    let (mut own, mut weight_sum, mut weight_sq) = (0.0, 0.0, 0.0);
+    for (row, &weight) in xic.rows().into_iter().zip(weights) {
+        weight_sum += weight;
+        weight_sq += weight * weight;
+        let mean = row.iter().map(|&x| x as f64).sum::<f64>() / row.len() as f64;
+        let norm = (row.iter().map(|&x| (x as f64 - mean).powi(2)).sum::<f64>()).sqrt();
+        if norm > 0.0 {
+            own += weight * weight;
+            for (sum, &x) in weighted_sum.iter_mut().zip(row) {
+                *sum += weight * (x as f64 - mean) / norm;
+            }
+        }
+    }
+    let all_pairs = weight_sum * weight_sum - weight_sq;
+    if all_pairs > MIN_PAIR_WEIGHT {
+        ((weighted_sum.iter().map(|x| x * x).sum::<f64>() - own) / all_pairs) as f32
+    } else {
+        0.0
+    }
 }
 
 /// Label-blind noise model of fragment hits per ion class: how often a fragment of the class has signal and how its

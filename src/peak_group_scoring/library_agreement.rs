@@ -8,7 +8,8 @@
 //! The fitted spread (`fit_`) fits each fragment XIC as `a_i * m` to the candidate's median elution profile `m`
 //! (`a_i >= 0`, least squares), so `a_i * sum(m)` is its co-eluting intensity and a peak borrowed from another
 //! precursor drops out. Its features describe how |fitted - library| is spread over the fragments after scaling both
-//! to unit sum: evenly small for a correct candidate, a few large misses for a wrong one.
+//! to unit sum: evenly small for a correct candidate, a few large misses for a wrong one. `fit_hyperscore` and
+//! `fit_explained_share` read the fits themselves.
 
 use numpy::ndarray::Array2;
 use smallvec::smallvec;
@@ -17,7 +18,8 @@ use crate::constants::FragmentType;
 use crate::peak_group_scoring::feature_block::feature_block;
 use crate::peak_group_scoring::observation::PeakGroupObservation;
 use crate::peak_group_scoring::utils::{
-    apex_window, calculate_correlation_safe, finite_or_zero, shares, FragmentValues,
+    apex_window, calculate_correlation_safe, calculate_hyperscore, finite_or_zero, shares,
+    FragmentValues,
 };
 use crate::precursor::Precursor;
 use crate::utils::calculate_std;
@@ -41,7 +43,9 @@ feature_block! {
         pub lib_cosine_over_50: f32,
         /// spectral entropy similarity (Li et al. 2021) of observed and library intensities
         pub ent_sim: f32,
-        /// the same with each observed intensity weighted by its (non-negative) correlation
+        /// spectral entropy similarity of the apex spectrum and the library intensities
+        pub ent_sim_apex: f32,
+        /// `ent_sim` with each observed intensity weighted by its (non-negative) correlation
         pub ent_sim_corrweighted: f32,
         /// mean of |fitted - library| over all fragments, both scaled to unit sum
         pub fit_intensity_abs_diff_mean: f32,
@@ -51,6 +55,10 @@ feature_block! {
         pub fit_intensity_abs_diff_max: f32,
         /// sample standard deviation of |fitted - library| over the y ions, scaled to unit sum over all fragments
         pub fit_y_intensity_abs_diff_std: f32,
+        /// hyperscore of the fitted intensities of the co-eluting fragments
+        pub fit_hyperscore: f32,
+        /// share of the squared signal of the XICs that the fits explain
+        pub fit_explained_share: f32,
     }
 }
 
@@ -69,6 +77,15 @@ pub fn calculate_library_agreement_features(
         .zip(&observation.correlations)
         .map(|(&intensity, &correlation)| intensity as f64 * (correlation as f64).max(0.0))
         .collect();
+    let dense_xic = &observation.dense_xic;
+    let (start, stop) = apex_window(
+        observation.apex_col,
+        LIB_COSINE_APEX_HALF_WIDTH,
+        dense_xic.ncols(),
+    );
+    let apex_intensities: FragmentValues<f32> = (dense_xic.rows().into_iter())
+        .map(|xic| (start..stop).map(|cycle| xic[cycle]).sum())
+        .collect();
     LibraryAgreementFeatures {
         log_ratio_std: log_ratio_std(library_intensities, observation_intensities),
         y_intensity_correlation: y_intensity_correlation(
@@ -83,10 +100,18 @@ pub fn calculate_library_agreement_features(
             library_intensities,
         ),
         ent_sim: entropy_similarity(&observation.library_share, &observation.observed_share) as f32,
+        ent_sim_apex: entropy_similarity(&observation.library_share, &shares(&apex_intensities))
+            as f32,
         ent_sim_corrweighted: entropy_similarity(
             &observation.library_share,
             &shares(&corrweighted_intensities),
         ) as f32,
+        fit_hyperscore: calculate_hyperscore(
+            &precursor.fragment_type,
+            &observation.fitted_intensities,
+            &observation.coeluting,
+        ),
+        fit_explained_share: explained_share(observation),
         ..fitted_spread(
             &observation.fitted_intensities,
             library_intensities,
@@ -248,6 +273,18 @@ fn lib_cosine_over_50(
     } else {
         0.0
     }
+}
+
+/// Share of the squared signal of the XICs that the fits `a_i * profile` explain; 0 without signal.
+fn explained_share(observation: &PeakGroupObservation) -> f32 {
+    let profile = &observation.median_profile_filtered;
+    let square_sum = |values: &[f32]| values.iter().map(|x| x * x).sum::<f32>();
+    let profile_sum: f32 = profile.iter().sum();
+    // the fitted intensity is a_i * profile_sum
+    let explained =
+        square_sum(&observation.fitted_intensities) / profile_sum.powi(2) * square_sum(profile);
+    let total: f32 = observation.dense_xic.iter().map(|x| x * x).sum();
+    finite_or_zero(explained / total)
 }
 
 fn entropy(p: &[f64]) -> f64 {

@@ -129,7 +129,7 @@ mod apex {
     #[test]
     fn missing_values_are_all_zero() {
         assert!(Ms1Features::default().values().iter().all(|&v| v == 0.0));
-        assert_eq!(Ms1Features::NAMES.len(), 10);
+        assert_eq!(Ms1Features::NAMES.len(), 11);
     }
 }
 
@@ -143,7 +143,7 @@ mod profile {
         apex: usize,
     ) -> Ms1Features {
         let mut features = Ms1Features::default();
-        set_profile_features(&mut features, xic, abundance, profile, apex);
+        set_profile_features(&mut features, xic, abundance, profile, 0.0, apex);
         features
     }
 
@@ -158,6 +158,19 @@ mod profile {
             [0.0, 0.0, 0.5, 1.5, 0.5, 0.0, 0.0],
         ]);
         (xic, [1.0, 0.6, 0.2, 0.05], profile)
+    }
+
+    #[test]
+    fn ms1_ms2_ratio_compares_the_fitted_intensities() {
+        // Given: M0 fits to an intensity of 50, the fragments to 5
+        let (xic, abundance, profile) = coeluting();
+        let mut features = Ms1Features::default();
+
+        // When: the profile features are set
+        set_profile_features(&mut features, &xic, &abundance, &profile, 5.0, 3);
+
+        // Then: the ratio has 1 added to both
+        assert!((features.ms1_ms2_ratio - (51.0f32 / 6.0).log2()).abs() < 1e-5);
     }
 
     #[test]
@@ -401,6 +414,7 @@ mod scans {
             &[0.0, 1.0],
             &[1.0, 0.5],
             &[1.0, 2.0],
+            3.0,
             1,
             0.5,
             1.0,

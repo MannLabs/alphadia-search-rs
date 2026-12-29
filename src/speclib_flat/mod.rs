@@ -18,7 +18,8 @@ use alphabase_core::spectral_library::flat::{
 };
 use alphabase_core::spectral_library::Targets;
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    Element, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -310,6 +311,37 @@ pub fn decoy_precursors<'py>(
         .detach(|| decoy::decoy_precursors(&targets, &patterns, &constants, decoy_type))
         .map_err(PyValueError::new_err)?;
     Ok((keep.into_pyarray(py), mz.into_pyarray(py)))
+}
+
+/// The decoy sequence of each target as ASCII codes, in rows as `sequence`, and whether the decoy is kept.
+///
+/// `sequence` holds one target per row, padded with zeros, and `naa` the number of amino acids. A decoy that
+/// is the sequence of a target is not kept.
+#[pyfunction]
+pub fn decoy_sequences<'py>(
+    py: Python<'py>,
+    sequence: PyReadonlyArray2<'py, u8>,
+    naa: PyReadonlyArray1<'py, u8>,
+    decoy_type: &str,
+) -> PyResult<(Bound<'py, PyArray2<u8>>, Bound<'py, PyArray1<bool>>)> {
+    let decoy_type = DecoyType::parse(decoy_type).map_err(PyValueError::new_err)?;
+    require_c_contiguous(&*sequence, "sequence")?;
+    let [num_targets, sequence_width] = [sequence.shape()[0], sequence.shape()[1]];
+    let targets = Targets {
+        sequences: sequence.as_slice()?,
+        sequence_width,
+        naa: naa.as_slice()?,
+        // `decoy::decoy_sequences` does not use the charge and the modifications
+        charge: &[],
+        modification: &[],
+    };
+    let (sequences, keep) = py
+        .detach(|| decoy::decoy_sequences(&targets, decoy_type))
+        .map_err(PyValueError::new_err)?;
+    let sequences = sequences
+        .into_pyarray(py)
+        .reshape([num_targets, sequence_width])?;
+    Ok((sequences, keep.into_pyarray(py)))
 }
 
 /// Returns a copy of the column `name` of `dict`, see `dict_array`. A contiguous column is one memcpy.

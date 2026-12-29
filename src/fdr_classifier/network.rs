@@ -6,17 +6,15 @@
 //! Each batch is split into units of rows. The units run forward and backward in parallel, and
 //! their gradients are summed in a fixed order.
 
-use crate::mlp::{AlignedBuf, Network, TrainWorkspace, TRAIN_ROW_BLOCK};
+use crate::mlp::{Adam, AlignedBuf, Loss, Network, TrainWorkspace, TRAIN_ROW_BLOCK};
 use crate::simd::SimdBackend;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::SeedableRng;
 use rayon::prelude::*;
 use std::sync::Mutex;
 
 const ADAM_BETA_1: f32 = 0.9;
-const ADAM_BETA_2: f32 = 0.999;
-const ADAM_EPS: f32 = 1e-8;
 /// Rows per task of the parallel row shuffle.
 const GATHER_ROWS: usize = 8192;
 /// Rows of a unit of parallel gradient work. Small units balance the load on cores of different
@@ -62,54 +60,6 @@ impl Layout {
         dims.push(1);
         let size = Network::param_count(&dims);
         Ok(Layout { dims, size })
-    }
-
-    /// torch nn.Linear default: U(-1/sqrt(fan_in), 1/sqrt(fan_in)) for weights and biases.
-    fn init_params(&self, rng: &mut StdRng) -> Vec<f32> {
-        let mut params = vec![0.0f32; self.size];
-        let mut offset = 0;
-        for d in self.dims.windows(2) {
-            let bound = 1.0 / (d[0] as f32).sqrt();
-            let len = d[0] * d[1] + d[1];
-            for p in &mut params[offset..offset + len] {
-                *p = rng.random_range(-bound..bound);
-            }
-            offset += len;
-        }
-        params
-    }
-}
-
-/// Adam with torch semantics: L2 weight decay added to the gradient.
-struct Adam {
-    m: Vec<f32>,
-    v: Vec<f32>,
-    steps: i32,
-    weight_decay: f32,
-}
-
-impl Adam {
-    fn new(n_params: usize, weight_decay: f32) -> Self {
-        Adam {
-            m: vec![0.0; n_params],
-            v: vec![0.0; n_params],
-            steps: 0,
-            weight_decay,
-        }
-    }
-
-    /// One step with `learning_rate` on `params` with their gradient `grad`.
-    fn step(&mut self, learning_rate: f32, params: &mut [f32], grad: &[f32]) {
-        self.steps += 1;
-        let step_size = learning_rate / (1.0 - ADAM_BETA_1.powi(self.steps));
-        let inv_bias_c2_sqrt = 1.0 / (1.0 - ADAM_BETA_2.powi(self.steps)).sqrt();
-        let moments = self.m.iter_mut().zip(self.v.iter_mut());
-        for ((p, (m, v)), &g) in params.iter_mut().zip(moments).zip(grad) {
-            let g = g + self.weight_decay * *p;
-            *m = ADAM_BETA_1 * *m + (1.0 - ADAM_BETA_1) * g;
-            *v = ADAM_BETA_2 * *v + (1.0 - ADAM_BETA_2) * g * g;
-            *p -= step_size * *m / (v.sqrt() * inv_bias_c2_sqrt + ADAM_EPS);
-        }
     }
 }
 
@@ -177,7 +127,8 @@ impl Chunks {
                 let thread = rayon::current_thread_index().unwrap_or(0) % workspaces.len();
                 let mut ws = workspaces[thread].lock().unwrap();
                 unit_grad.fill(0.0);
-                net.train_chunk(backend, x, y, loss_scale, &mut ws, unit_grad);
+                let loss = Loss::BceWithLogits;
+                net.train_chunk(backend, loss, x, y, loss_scale, &mut ws, unit_grad, None);
             });
         let grads = &*grads;
         grad.par_chunks_mut(REDUCE_PARAMS)
@@ -281,7 +232,7 @@ pub(crate) fn train_with_backend(
                 layout.size
             ))
         }
-        None => layout.init_params(&mut rng),
+        None => Network::init_params(&layout.dims, &mut rng),
     };
     let mut net = Network::new(&layout.dims, &params);
 
@@ -306,7 +257,7 @@ pub(crate) fn train_with_backend(
             chunks.gradient(backend, &net, x_batch, &y[rows], &mut grad);
             let learning_rate = learning_rate(config, step, steps);
             step += 1;
-            net.update(|params| adam.step(learning_rate, params, &grad));
+            net.update(|params| adam.step(learning_rate, ADAM_BETA_1, params, &grad));
             if config.average_last_epoch && epoch + 1 == config.epochs {
                 average.add(net.params());
             }

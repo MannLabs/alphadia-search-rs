@@ -8,7 +8,7 @@
 //! The result is the library of the alphaDIA steps `DecoyGenerator`, `FlattenLibrary` and
 //! `InitFlatColumns`, with the same floating point values.
 
-use super::decoy::DecoyType;
+use super::decoy::{DecoyGenerator, DecoyType};
 use super::Targets;
 use crate::compat::numba_argsort;
 use crate::peptide::fragment::{fragment_mz, FragmentType};
@@ -71,6 +71,7 @@ struct Inputs<'a> {
     dense: &'a DenseFragments<'a>,
     constants: &'a MassConstants,
     parameters: FlattenParameters,
+    decoys: DecoyGenerator,
 }
 
 /// Buffers of one thread.
@@ -108,10 +109,7 @@ impl Inputs<'_> {
                 mz.clear();
                 mz.extend_from_slice(&self.dense.mz[rows.start * t..rows.end * t]);
             } else {
-                let decoy = self
-                    .parameters
-                    .decoy_type
-                    .decoy(self.targets.sequence(target))?;
+                let decoy = self.decoys.decoy(self.targets.sequence(target))?;
                 fragment_mz(
                     &decoy,
                     self.targets.charge[target],
@@ -256,6 +254,7 @@ pub fn flatten(
         dense,
         constants,
         parameters,
+        decoys: DecoyGenerator::new(targets, parameters.decoy_type),
     };
 
     // Chunks of whole elution groups, for the threads

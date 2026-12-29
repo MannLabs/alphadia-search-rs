@@ -4,10 +4,12 @@ mod noise;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_background;
+#[cfg(test)]
 mod tests_censored;
 
 use crate::utils::require_c_contiguous;
-use algorithm::{fit, validate_correlation, validate_shapes, FitConfig};
+use algorithm::{fit, validate_background, validate_correlation, validate_shapes, FitConfig};
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -38,6 +40,9 @@ impl VarModelQuantification {
     /// `correlation` has the shape of `intensity` and values in [0, 1]; it is required with, and
     /// only used by, `fragment_censoring_correction`.
     ///
+    /// `background` has the shape of `intensity`: the background that each intensity contains.
+    /// Without it, or where it is 0, an intensity is all peptide signal.
+    ///
     /// This method borrows the arrays and does not copy them. The arrays must therefore be
     /// C-contiguous.
     ///
@@ -52,6 +57,7 @@ impl VarModelQuantification {
         correlation=None,
         *,
         fragment_censoring_correction=false,
+        background=None,
     ))]
     fn fit(
         &self,
@@ -62,6 +68,7 @@ impl VarModelQuantification {
         n_precursors: usize,
         correlation: Option<PyReadonlyArray2<'_, f32>>,
         fragment_censoring_correction: bool,
+        background: Option<PyReadonlyArray2<'_, f32>>,
     ) -> PyResult<Py<PyAny>> {
         let shape = intensity.shape();
         let n_runs = shape[0];
@@ -88,6 +95,16 @@ impl VarModelQuantification {
             }
             require_c_contiguous(&**correlation, "correlation")?;
         }
+        if let Some(background) = &background {
+            if background.shape() != shape {
+                return Err(PyValueError::new_err(format!(
+                    "background has shape {:?}, intensity {:?}",
+                    background.shape(),
+                    shape
+                )));
+            }
+            require_c_contiguous(&**background, "background")?;
+        }
         require_c_contiguous(&*intensity, "intensity")?;
         let intensity = intensity.as_slice()?;
         let intensity_library = intensity_library.as_slice()?;
@@ -96,11 +113,17 @@ impl VarModelQuantification {
             None => &[],
         };
         validate_correlation(correlation).map_err(PyValueError::new_err)?;
+        let background = match &background {
+            Some(background) => background.as_slice()?,
+            None => &[],
+        };
+        validate_background(background).map_err(PyValueError::new_err)?;
         let result = fit(
             intensity,
             intensity_library,
             precursor,
             correlation,
+            background,
             n_runs,
             n_precursors,
             &FitConfig {

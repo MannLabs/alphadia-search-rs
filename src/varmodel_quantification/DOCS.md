@@ -75,6 +75,7 @@ a library intensity (0 or not finite) are ignored.
 | `intensity_library` | `(n_ions,)` | library intensity of every fragment                |
 | `precursor` | `(n_ions,)`        | precursor (group) index of every fragment, `< n_precursors` |
 | `correlation` | `(n_runs, n_ions)` | XIC correlation of every fragment measurement, in [0, 1] |
+| `background` | `(n_runs, n_ions)` | background in every fragment intensity, optional |
 
 The arrays are run-major and C-contiguous like those of the intensity drift correction. The
 fragments of a precursor need not be adjacent.
@@ -130,6 +131,30 @@ The loss scale and the shrinkage are derived from the data, not tuned:
 
 `sigma` is floored at a small value so that data whose majority of residuals is exactly zero
 still downweights its outliers.
+
+# Background
+
+Interference and chemical noise add to the intensity of every run. The added part is a larger fraction of a low
+abundance, so it compresses ratios, most of all those of faint precursors. The quantification measures this background
+`B[f, r]` next to the peak, and the model expects it on top of the peptide signal:
+
+```text
+log2(I[f, r] / s[f]) = log2(2 ** (q[g, r] + c[f]) + B[f, r] / s[f]) + e[f, r]
+```
+
+The background is not subtracted from the intensity, so a measurement never becomes negative. With `eta = q + c`
+and the signal fraction `d = 2 ** eta / (2 ** eta + B / s)`, a Gauss-Newton step keeps the reweighted least squares:
+
+```text
+y = eta + e / d,   w = d ** 2 / (v + (sigma / tau) ** 2 * e ** 2)
+```
+
+A measurement that is mostly background thus says little about the abundance and loses its weight. `v` stays the
+variance at the total intensity, the noise of which does not depend on where the ions come from. With `B = 0` the fit is
+the one above.
+
+The correction restores fold changes but adds the noise of the background, so the replicate precision falls. This pays
+off where compression is the larger error, as in timsTOF data.
 
 # Censored missing fragments
 

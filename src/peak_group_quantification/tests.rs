@@ -289,3 +289,53 @@ fn test_fragment_centroids_are_the_peaks_of_each_cycle_of_the_coeluting_fragment
         assert!((error.abs() - 5.0).abs() < 1.0, "{error} ppm");
     }
 }
+
+#[cfg(test)]
+mod background {
+    use super::quantify;
+    use crate::dia_data::DIAData;
+    use crate::peak_group_scoring::tests::feature_sets::{APEX_CYCLE, FRAGMENTS};
+
+    const PEDESTAL: f32 = 0.1;
+    /// Stored intensities are at least 1.
+    const SCALE: f32 = 100.0;
+
+    /// Every fragment has a constant pedestal, a box peak in the quantified cycles and `neighbour` right after it.
+    fn run(neighbour: f32) -> DIAData {
+        let spectra: Vec<_> = (0..2 * APEX_CYCLE)
+            .map(|cycle| {
+                let level = PEDESTAL
+                    + match cycle {
+                        c if (APEX_CYCLE - 3..APEX_CYCLE + 3).contains(&c) => 1.0,
+                        c if (APEX_CYCLE + 3..APEX_CYCLE + 6).contains(&c) => neighbour,
+                        _ => 0.0,
+                    };
+                let peaks = FRAGMENTS
+                    .iter()
+                    .map(|&(mz, intensity)| (mz, intensity * level * SCALE))
+                    .collect();
+                (cycle as f32, peaks)
+            })
+            .collect();
+        DIAData::from_spectra(&[[490.0, 510.0]], &spectra)
+    }
+
+    #[test]
+    fn test_background_is_the_pedestal_under_the_peak() {
+        for neighbour in [0.0, 5.0] {
+            // Given: a peak on a pedestal, without and with a neighbouring peak on one side
+            // When
+            let quantified = quantify(&run(neighbour), false);
+
+            // Then: the neighbouring peak does not count
+            for (background, intensity) in quantified
+                .fragment_background
+                .iter()
+                .zip(&quantified.fragment_intensity)
+            {
+                let expected = PEDESTAL / (1.0 + PEDESTAL);
+                assert!((background / intensity - expected).abs() < 1e-3);
+            }
+        }
+    }
+}

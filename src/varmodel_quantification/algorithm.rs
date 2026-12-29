@@ -6,6 +6,9 @@ use super::noise::{FitParameters, NoiseModel, VarianceCurve};
 const DEFAULT_MAX_SWEEPS: usize = 60;
 const DEFAULT_MIN_IONS: usize = 2;
 const DEFAULT_TOLERANCE: f64 = 1e-4;
+/// Bounds of the Gauss-Newton step of a measurement that is almost only background.
+const MIN_SIGNAL_FRACTION: f64 = 0.02;
+const MAX_STEP: f64 = 3.0;
 
 /// `tau` and `lambda` are derived from the data unless set.
 pub struct FitConfig {
@@ -68,18 +71,31 @@ pub fn validate_correlation(correlation: &[f32]) -> Result<(), String> {
     }
 }
 
-/// `correlation` is run-major like `intensity`; it may be empty without quality weights.
+pub fn validate_background(background: &[f32]) -> Result<(), String> {
+    match background.iter().find(|b| !(b.is_finite() && **b >= 0.0)) {
+        Some(b) => Err(format!(
+            "background must be finite and not negative, found {b}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `correlation` and `background` are run-major like `intensity`. They may be empty: `correlation`
+/// without quality weights, `background` for a fit without background.
+#[allow(clippy::too_many_arguments)]
 pub fn fit(
     intensity: &[f32],
     intensity_library: &[f32],
     precursor: &[usize],
     correlation: &[f32],
+    background: &[f32],
     n_runs: usize,
     n_precursors: usize,
     config: &FitConfig,
 ) -> FitResult {
     let groups = build_groups(
         intensity,
+        background,
         intensity_library,
         precursor,
         n_runs,
@@ -126,6 +142,8 @@ pub fn fit(
 pub struct Group {
     ions: Vec<usize>,
     values: Vec<f64>,
+    /// `B / s`, ion-major; empty without background.
+    background: Vec<f64>,
     pub share: Vec<f64>,
     pub log_share: Vec<f64>,
     pub n_ions: usize,
@@ -158,6 +176,13 @@ impl Group {
         (y.is_finite() && q.is_finite()).then_some(y - q)
     }
 
+    /// Peptide share of the expected intensity `2 ** eta + B / s` of a measurement.
+    fn signal_fraction(&self, index: usize, eta: f64) -> f64 {
+        self.background
+            .get(index)
+            .map_or(1.0, |b| 1.0 / (1.0 + b * (-eta).exp2()))
+    }
+
     fn correlation(&self, correlation: &[f32], ion: usize, run: usize) -> f64 {
         correlation[run * self.n_total_ions + self.ions[ion]] as f64
     }
@@ -174,6 +199,7 @@ impl Group {
 
 pub fn build_groups(
     intensity: &[f32],
+    background: &[f32],
     intensity_library: &[f32],
     precursor: &[usize],
     n_runs: usize,
@@ -207,7 +233,18 @@ pub fn build_groups(
                     });
                 }
             }
+            let scaled_background = if background.is_empty() {
+                Vec::new()
+            } else {
+                ions.iter()
+                    .zip(&share)
+                    .flat_map(|(&ion, &s)| {
+                        (0..n_runs).map(move |run| background[run * n_total_ions + ion] as f64 / s)
+                    })
+                    .collect()
+            };
             Group {
+                background: scaled_background,
                 n_ions: ions.len(),
                 log_share: share.iter().map(|s| s.log2()).collect(),
                 ions,
@@ -347,8 +384,8 @@ impl Sweep<'_> {
     }
 
     /// Observed measurements get their inverse variance, downweighted by the Cauchy loss of
-    /// their residual; missing ones of a quantified run a censored pseudo-observation of the
-    /// run's dropout curve, if any.
+    /// their residual and by the square of their signal fraction (Gauss-Newton); missing ones of a
+    /// quantified run a censored pseudo-observation of the run's dropout curve, if any.
     fn update_weights(&mut self, state: &State) {
         let group = self.group;
         for ion in 0..group.n_ions {
@@ -357,8 +394,12 @@ impl Sweep<'_> {
                 let q = state.quantity[run];
                 let y = group.value(ion, run);
                 (self.values[index], self.weights[index]) = if y.is_finite() {
-                    let e = y - q - state.offset[ion];
-                    (y, 1.0 / (self.variance[index] + self.loss * e * e))
+                    let eta = q + state.offset[ion];
+                    let signal = group.signal_fraction(index, eta).max(MIN_SIGNAL_FRACTION);
+                    let e = y - (eta - signal.log2());
+                    let step = (e / signal).clamp(-MAX_STEP, MAX_STEP);
+                    let precision = 1.0 / (self.variance[index] + self.loss * e * e);
+                    (eta + step, signal * signal * precision)
                 } else {
                     match self
                         .dropout

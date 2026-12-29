@@ -1,6 +1,7 @@
 use super::*;
 use crate::constants::{FragmentType, Loss};
 use crate::isotope::MONOISOTOPIC;
+use crate::peak_group_scoring::utils::coeluting;
 use numpy::ndarray::{array, Array2};
 
 const FRAGMENT_MZ: [f32; 2] = [1001.0, 1001.0];
@@ -55,7 +56,7 @@ fn calculate(
     calculate_fragment_isotope_features(
         &isotope_xics(mplus1_xic, mminus1_xic, &[true, true]),
         &precursor(),
-        correlations,
+        &coeluting(correlations),
     )
 }
 
@@ -70,11 +71,9 @@ fn test_mplus1_at_the_expected_ratio_confirms_every_fragment() {
 
     // Then: the M+1 features confirm both fragments and the M-1 features are 0
     assert!(features.mplus1_correlation > 0.99);
-    assert_eq!(features.mplus1_count, 2.0);
     assert!((features.mplus1_lib_share - 1.0).abs() < 1e-6);
     assert!(features.mplus1_ratio_error < 0.05);
     assert_eq!(features.mminus1_correlation, 0.0);
-    assert_eq!(features.mminus1_count, 0.0);
     assert_eq!(features.mminus1_lib_share, 0.0);
     assert_eq!(features.mminus1_intensity_share, 0.0);
 }
@@ -88,7 +87,6 @@ fn test_missing_mplus1_gives_the_maximum_ratio_error() {
     let features = calculate(&empty_xic, &empty_xic, &[0.9, 0.9]);
 
     // Then: no fragment is confirmed and the ratio error is at its maximum
-    assert_eq!(features.mplus1_count, 0.0);
     assert_eq!(features.mplus1_lib_share, 0.0);
     assert_eq!(features.mplus1_ratio_error, MAX_LOG_RATIO_ERROR);
 }
@@ -102,8 +100,7 @@ fn test_coeluting_mminus1_flags_the_fragment() {
     // When: the features are calculated
     let features = calculate(&mplus1_xic, &mminus1_xic, &[0.9, 0.9]);
 
-    // Then: the M-1 features count the first fragment and its share of the intensity
-    assert_eq!(features.mminus1_count, 1.0);
+    // Then: the M-1 features hold the first fragment and its share of the intensity
     assert!((features.mminus1_lib_share - 0.5).abs() < 1e-6);
     let first_fragment_weight = OBSERVED[0] / (OBSERVED[0] + OBSERVED[1]);
     assert!((features.mminus1_correlation - first_fragment_weight).abs() < 1e-3);
@@ -127,10 +124,10 @@ fn test_fragments_that_do_not_coelute_are_left_out() {
 #[test]
 fn test_only_eligible_coeluting_fragments_with_signal_count_for_the_isotope_features() {
     // Given: an eligible, co-eluting fragment with signal, and fragments that miss one condition each
-    let counts = counts_for_isotope_features(true, 0.9, 10.0);
-    let ineligible = counts_for_isotope_features(false, 0.9, 10.0);
-    let not_coeluting = counts_for_isotope_features(true, 0.1, 10.0);
-    let without_signal = counts_for_isotope_features(true, 0.9, 0.0);
+    let counts = counts_for_isotope_features(true, true, 10.0);
+    let ineligible = counts_for_isotope_features(false, true, 10.0);
+    let not_coeluting = counts_for_isotope_features(true, false, 10.0);
+    let without_signal = counts_for_isotope_features(true, true, 0.0);
 
     // When / Then: only the first fragment counts
     assert!(counts);
@@ -148,12 +145,10 @@ fn test_fragment_isotopes_of_an_ineligible_fragment_do_not_count() {
     let features = calculate_fragment_isotope_features(
         &isotope_xics(&isotope_xic, &isotope_xic, &[true, false]),
         &precursor(),
-        &[0.9, 0.9],
+        &[true, true],
     );
 
     // Then: only the first fragment counts, also in the library-intensity total
-    assert_eq!(features.mplus1_count, 1.0);
-    assert_eq!(features.mminus1_count, 1.0);
     assert!((features.mplus1_lib_share - 1.0).abs() < 1e-6);
     assert!((features.mminus1_intensity_share - 0.5).abs() < 1e-6);
 }

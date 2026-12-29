@@ -4,9 +4,8 @@
 //! library, how the fragments co-elute, their mass errors, the b and y ladders, the MS1 isotopes and how crowded the
 //! scan is. Unlike the dot-product score, most of them do not grow with the intensity of the fragments.
 //!
-//! The ranker was trained on these features as alphadiafast measures them, with all b and y ions of charge 1 and 2
-//! and predicted intensities. Here they are measured on the fragments that selection extracts, with their library
-//! intensities. The ranker is fitted to the run (`ranker`), which takes up part of that difference.
+//! They are measured on the fragments that selection extracts, with their library intensities. The ranker was trained
+//! on these values, so a change to a feature needs a new training.
 
 use std::sync::{Arc, OnceLock, RwLock};
 

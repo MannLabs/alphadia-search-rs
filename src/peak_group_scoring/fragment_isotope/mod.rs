@@ -34,8 +34,6 @@ feature_block! {
         pub mplus1_correlation: f32,
         /// library-intensity share of the co-eluting fragments whose M+1 co-elutes
         pub mplus1_lib_share: f32,
-        /// number of co-eluting fragments whose M+1 co-elutes
-        pub mplus1_count: f32,
         /// observed-intensity weighted mean |ln(observed M+1 / M ratio / expected ratio)| over the co-eluting
         /// fragments, at most MAX_LOG_RATIO_ERROR per fragment
         pub mplus1_ratio_error: f32,
@@ -43,8 +41,6 @@ feature_block! {
         pub mminus1_correlation: f32,
         /// library-intensity share of the co-eluting fragments whose M-1 co-elutes
         pub mminus1_lib_share: f32,
-        /// number of co-eluting fragments whose M-1 co-elutes
-        pub mminus1_count: f32,
         /// M-1 intensity as a share of the M-1 and M intensity, summed over the co-eluting fragments
         pub mminus1_intensity_share: f32,
     }
@@ -65,10 +61,10 @@ impl FragmentIsotopeFeatures {
 /// and its monoisotopic XIC has signal. Only these fragments get an M-1 XIC.
 pub fn counts_for_isotope_features(
     eligible: bool,
-    correlation: f32,
+    coeluting: bool,
     monoisotopic_intensity: f32,
 ) -> bool {
-    eligible && correlation > COELUTION_MIN_CORRELATION && monoisotopic_intensity > 0.0
+    eligible && coeluting && monoisotopic_intensity > 0.0
 }
 
 /// Row `i` of `xic`, borrowed if the row is contiguous.
@@ -80,13 +76,11 @@ fn row_slice<'a>(xic: ArrayView2<'a, f32>, i: usize) -> Cow<'a, [f32]> {
     }
 }
 
-/// The fragment-isotope features of one candidate, from its isotope XICs, its precursor and the correlation of each
-/// fragment with the median profile. Fragments that are not eligible do not count, also not in the library-intensity
-/// total.
+/// The fragment isotope features of one candidate. Only eligible fragments count, also in the library intensity total.
 pub fn calculate_fragment_isotope_features(
     isotopes: &IsotopeXics,
     precursor: &Precursor,
-    correlations: &[f32],
+    coeluting: &[bool],
 ) -> FragmentIsotopeFeatures {
     let mut features = FragmentIsotopeFeatures::no_evidence();
     let n = precursor.fragment_mz.len();
@@ -118,7 +112,7 @@ pub fn calculate_fragment_isotope_features(
 
     for i in 0..n {
         let observed = observation_intensities[i];
-        if !counts_for_isotope_features(eligible[i], correlations[i], observed) {
+        if !counts_for_isotope_features(eligible[i], coeluting[i], observed) {
             continue;
         }
         let trace = row_slice(dense_xic, i);
@@ -142,11 +136,9 @@ pub fn calculate_fragment_isotope_features(
         mminus1_correlation_sum += observed * mminus1_correlation;
         mminus1_observed_total += mminus1_intensities[i];
         if mplus1_correlation > COELUTION_MIN_CORRELATION {
-            features.mplus1_count += 1.0;
             mplus1_library += library_intensities[i];
         }
         if mminus1_correlation > COELUTION_MIN_CORRELATION {
-            features.mminus1_count += 1.0;
             mminus1_library += library_intensities[i];
         }
     }

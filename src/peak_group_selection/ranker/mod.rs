@@ -1,5 +1,5 @@
-//! The selection score of a run with high-confidence precursors: a small network pretrained on many labelled runs
-//! (alphadiafast's second-stage ranker without its first-stage inputs), fitted to the run.
+//! The selection score of a run with high-confidence precursors: a small network pretrained on these features of
+//! precursors that alphaDIA identified in many runs, against decoys, and fitted to the run.
 //!
 //! The network scores every peak from its apex features (`apex_features`) and two retention time inputs, the
 //! distance of the apex to the precursor RT in units of the run's RT spread and its square. The features are put on

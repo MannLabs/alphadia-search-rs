@@ -9,8 +9,8 @@ use crate::peak_group_scoring::core::calculate_core_features;
 use crate::peak_group_scoring::cross_candidate::{
     has_cross_candidate_blocks, set_cross_candidate_features, CrossCandidateInput,
 };
-use crate::peak_group_scoring::detection::{calculate_detection_features, is_background_sample};
-use crate::peak_group_scoring::feature_set::FeatureBlockId;
+use crate::peak_group_scoring::detection::calculate_detection_features;
+use crate::peak_group_scoring::features::FeatureBlockId;
 use crate::peak_group_scoring::features::{CandidateFeature, CandidateFeatureCollection};
 use crate::peak_group_scoring::fragment_isotope::calculate_fragment_isotope_features;
 use crate::peak_group_scoring::ion_coverage::calculate_ion_coverage_features;
@@ -102,31 +102,39 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
     run: &RunInputs,
 ) -> CandidateFeatureCollection {
     let start_time = Instant::now();
-    let num_candidates = candidates.len();
 
-    let sums_isotopes = params.feature_set.sums_fragment_isotopes();
+    // The candidates of one precursor are adjacent, so one library entry serves all of them.
+    let candidates_of_precursors: Vec<&[Candidate]> = candidates
+        .as_slice()
+        .chunk_by(|a, b| a.precursor_idx == b.precursor_idx)
+        .collect();
 
-    // Parallel iteration over candidates to score each one
     // each candidate's feature, with the cross-candidate fields at 0, and the input to fill them
     let feature_input_pairs =
-        candidates
+        candidates_of_precursors
             .par_iter()
-            .enumerate()
-            .filter_map(|(position, candidate)| {
-                // Find precursor by idx (not array position)
-                match lib.get_precursor_by_idx_filtered(
-                    candidate.precursor_idx,
+            .flat_map_iter(|of_precursor| {
+                let precursor_idx = of_precursor[0].precursor_idx;
+                let Some(precursor) = lib.get_precursor_by_idx_filtered(
+                    precursor_idx,
                     ShortIons::Keep,
                     params.top_k_fragments,
-                ) {
-                    Some(precursor) => {
-                        let isotope_eligible = sums_isotopes.then(|| {
-                            isotope_eligible_fragments(
-                                &precursor,
-                                lib.elution_group_members(precursor.precursor_idx),
-                                params.mass_tolerance,
-                            )
-                        });
+                ) else {
+                    eprintln!(
+                        "Warning: Candidate precursor_idx {precursor_idx} not found in library. Skipping."
+                    );
+                    return Vec::new();
+                };
+                let isotope_eligible = params.feature_set.sums_fragment_isotopes().then(|| {
+                    isotope_eligible_fragments(
+                        &precursor,
+                        lib.elution_group_members(precursor_idx),
+                        params.mass_tolerance,
+                    )
+                });
+                of_precursor
+                    .iter()
+                                        .filter_map(|candidate| {
                         score_candidate_generic(
                             params,
                             dia_data,
@@ -134,17 +142,9 @@ pub(super) fn score_generic<T: DIADataTrait + Sync>(
                             candidate,
                             isotope_eligible.as_deref(),
                             run,
-                            is_background_sample(position, num_candidates),
                         )
-                    }
-                    None => {
-                        eprintln!(
-                            "Warning: Candidate precursor_idx {} not found in library. Skipping.",
-                            candidate.precursor_idx
-                        );
-                        None
-                    }
-                }
+                    })
+                    .collect()
             });
 
     let scored_candidates: Vec<CandidateFeature> = if has_cross_candidate_blocks(params.feature_set)
@@ -185,11 +185,10 @@ fn rt_slice(rt: &numpy::ndarray::Array1<f32>) -> &[f32] {
     rt.as_slice().expect("an owned Array1 is contiguous")
 }
 
-/// Scores one candidate with the blocks of the feature set, all from one `PeakGroupObservation`. The cross-candidate
-/// fields stay 0; the returned input holds what `set_cross_candidate_features` needs to fill them. `isotope_eligible`
-/// holds one value per fragment (see `isotope_eligible_fragments`) if the feature set sums fragment isotopes. `run`
-/// holds the whole-run inputs (`run.window_share` also with the scan-context block alone); `background_sample` marks the candidates whose detection evidence keeps the flank hit
-/// intensities for the run-wide background.
+/// Score one candidate with the blocks of the feature set. The cross-candidate fields stay 0. The returned input holds
+/// what `set_cross_candidate_features` needs to fill them.
+///
+/// `isotope_eligible` has one value per fragment if the feature set sums fragment isotopes.
 fn score_candidate_generic<T: DIADataTrait + Sync>(
     params: &ScoringParameters,
     dia_data: &T,
@@ -197,7 +196,6 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     candidate: &Candidate,
     isotope_eligible: Option<&[bool]>,
     run: &RunInputs,
-    background_sample: bool,
 ) -> Option<(CandidateFeature, CrossCandidateInput)> {
     let feature_set = params.feature_set;
 
@@ -228,16 +226,8 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
     let mut cross_candidate_input = CrossCandidateInput::default();
 
     let ion_coverage = if feature_set.has_block(FeatureBlockId::IonCoverage) {
-        let (ion_coverage, ion_evidence) = calculate_ion_coverage_features(
-            &precursor.fragment_intensity,
-            &observation.observation_intensities,
-            &observation.correlations,
-            &precursor.fragment_type,
-            &precursor.fragment_number,
-            &precursor.fragment_charge,
-            precursor.naa,
-            params.top_k_fragments,
-        );
+        let (ion_coverage, ion_evidence) =
+            calculate_ion_coverage_features(&observation, precursor, params.top_k_fragments);
         cross_candidate_input.ion_evidence = ion_evidence;
         Some(ion_coverage)
     } else {
@@ -246,20 +236,10 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
 
     let library_agreement = feature_set
         .has_block(FeatureBlockId::LibraryAgreement)
-        .then(|| {
-            calculate_library_agreement_features(
-                &observation.dense_xic,
-                &observation.median_profile_filtered,
-                observation.apex_col,
-                &precursor.fragment_intensity,
-                &observation.observation_intensities,
-                &observation.correlations,
-                &precursor.fragment_type,
-            )
-        });
+        .then(|| calculate_library_agreement_features(&observation, precursor));
 
     let fragment_isotope = observation.isotope_xics.as_ref().map(|isotopes| {
-        calculate_fragment_isotope_features(isotopes, precursor, &observation.correlations)
+        calculate_fragment_isotope_features(isotopes, precursor, &observation.coeluting)
     });
 
     if let Some(window_share_run) = &run.window_share {
@@ -286,7 +266,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         .context_xic
         .as_ref()
         .filter(|_| feature_set.has_block(FeatureBlockId::ApexCoincidence))
-        .map(|context| calculate_apex_coincidence_features(context, &precursor.fragment_intensity));
+        .map(|context| calculate_apex_coincidence_features(context, &observation.library_share));
 
     // the MS1 slice with the precursor's isotopes, read by the MS1 and the MS1 apex block; None without MS1 data
     let ms1_slice = observation
@@ -327,12 +307,7 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         })
     });
 
-    let detection =
-        calculate_detection_features(&observation, precursor, candidate.score, background_sample)
-            .map(|(features, evidence)| {
-                cross_candidate_input.detection = evidence;
-                features
-            });
+    let detection = calculate_detection_features(&observation, precursor);
 
     let mass_accuracy = observation.apex_wide_peaks.as_ref().map(|wide_peaks| {
         let (features, evidence) = calculate_mass_accuracy_features(
@@ -379,7 +354,6 @@ fn score_candidate_generic<T: DIADataTrait + Sync>(
         window_share: None,
         fragment_isotope,
         ms1,
-        // faint terms set by set_cross_candidate_features
         detection,
         ms1_apex,
         apex_coincidence,
